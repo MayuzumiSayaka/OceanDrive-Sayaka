@@ -124,8 +124,12 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     book.added += 1;
 }
 
-/// Writes what was noted.
-fn flush() {
+/// One writer publishes shader bytes before the pipeline records referring to them.
+static FLUSHING: Mutex<()> = Mutex::new(());
+
+/// Writes what was noted, including the last partial batch at shutdown.
+pub(super) fn flush() {
+    let _publishing = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(book)) = BOOK.get() else { return };
     let (dir, new, added) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());

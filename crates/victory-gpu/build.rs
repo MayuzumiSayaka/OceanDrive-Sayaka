@@ -40,6 +40,15 @@ fn main() {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);
     }
+    let mut pipeline = blake3::Hasher::new();
+    for name in ["src/pipeline/host.rs", "src/pipeline/samplers.rs"] {
+        let path = here.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
+        pipeline.update(name.as_bytes());
+        pipeline.update(&bytes);
+    }
+    println!("cargo:rustc-env=VICTORY_PIPELINE_ABI={}", pipeline.finalize().to_hex());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
 }

@@ -203,9 +203,22 @@ pub fn keys(dir: &Path) -> Vec<String> {
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
+    h.update(b"same-process-startup-v1");
+    h.update(env!("VICTORY_PIPELINE_ABI").as_bytes());
     h.update(&crate::shader_cache::translation());
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
+        for value in host.adapter_identity() {
+            h.update(&value.to_le_bytes());
+        }
+    }
+    // Runtime replacement can invalidate native blobs without a display-driver update.
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from);
+    let local = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("D3D12")));
+    for dir in [local, system.map(|p| p.join("System32"))] {
+        if let Some(bytes) = dir.and_then(|p| std::fs::read(p.join("D3D12Core.dll")).ok()) {
+            h.update(blake3::hash(&bytes).as_bytes());
+        }
     }
     h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
@@ -241,6 +254,8 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
+    // Device and static-sampler initialization are process costs, not PSO costs.
+    let _ = crate::host::host();
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
@@ -250,6 +265,63 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+}
+
+/// Materialize previously used pipelines on this process's device before title
+/// execution. Driver-cache receipts are not treated as live GPU objects.
+/// The archive remains local; no title code is executed by this operation.
+pub fn preload_used(dir: &Path, jobs: usize, limit: Option<usize>, progress: impl Fn(usize, usize, usize) + Sync) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let used: HashSet<String> = std::fs::read_to_string(dir.join("early-pipelines.txt"))
+        .unwrap_or_default().lines().map(str::to_owned).collect();
+    if used.is_empty() { progress(0, 0, 0); return 0; }
+    let fingerprint = fingerprint();
+    let bad: HashSet<String> = std::fs::read_to_string(dir.join("warm-bad.txt"))
+        .unwrap_or_default().lines().filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next()? == fingerprint).then(|| words.next().map(str::to_owned)).flatten()
+        }).collect();
+    let mut entries = Vec::new();
+    walk_pipelines(dir, |_, entry| {
+        let key: String = entry.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        if used.contains(&key) && !bad.contains(&key) { entries.push(entry.to_vec()); }
+    });
+    entries.truncate(limit.unwrap_or(usize::MAX));
+    let total = entries.len();
+    progress(0, total, 0);
+    if total == 0 { return 0; }
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| { places.insert(hash, (stage, at, len)); });
+    let _ = crate::host::host();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let ready = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.clamp(1, 8).min(total) {
+            let (entries, places, next, done, ready, progress) = (&entries, &places, &next, &done, &ready, &progress);
+            scope.spawn(move || {
+                let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+                let mut read = |hash: &[u8; 32]| {
+                    let &(_, at, len) = places.get(hash)?;
+                    let mut bytes = vec![0; len as usize];
+                    file.seek(SeekFrom::Start(at)).ok()?;
+                    file.read_exact(&mut bytes).ok()?;
+                    Some(bytes)
+                };
+                while let Some(entry) = entries.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let made = parse(entry, &mut read).is_some_and(|(shaders, g)| super::make::preload(shaders, g));
+                    if made { ready.fetch_add(1, Ordering::Relaxed); }
+                    let count = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count.is_multiple_of(32) || count == total {
+                        progress(count, total, ready.load(Ordering::Relaxed));
+                    }
+                }
+            });
+        }
+    });
+    let made = ready.load(Ordering::Relaxed);
+    progress(done.load(Ordering::Relaxed), total, made);
+    made
 }
 
 #[allow(clippy::type_complexity)]
@@ -423,6 +495,50 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Opt-in local integration: the archive stays outside the repository.
+    // No game is run, and the second pass must reuse the same live objects.
+    #[test]
+    fn startup_preparation_reuses_live_pipelines_without_driver_calls() {
+        let Some(dir) = std::env::var_os("VICTORY_TEST_PIPELINE_CACHE") else { return };
+        let dir = PathBuf::from(dir);
+        use_translations(dir.with_file_name("shaders"));
+        let ready = preload_used(&dir, 1, Some(4), |_, _, _| {});
+        assert!(ready > 0, "the provided local archive must contain usable pipelines");
+        let before = super::super::library::MADE.load(std::sync::atomic::Ordering::Relaxed);
+        let again = preload_used(&dir, 1, Some(4), |_, _, _| {});
+        assert_eq!(again, ready);
+        assert_eq!(super::super::library::MADE.load(std::sync::atomic::Ordering::Relaxed), before,
+            "the second preparation must not call the driver's PSO creation path");
+        // The serialized title key must also match what normal pipeline creation computes.
+        let used: HashSet<String> = std::fs::read_to_string(dir.join("early-pipelines.txt"))
+            .unwrap().lines().map(str::to_owned).collect();
+        let mut entries = Vec::new();
+        walk_pipelines(&dir, |_, entry| {
+            let key: String = entry[..16].iter().map(|b| format!("{b:02x}")).collect();
+            if used.contains(&key) && entries.len() < 4 { entries.push((key, entry.to_vec())); }
+        });
+        let mut places = HashMap::new();
+        walk_shaders(&dir, |_, hash, at, len| { places.insert(hash, (at, len)); });
+        let mut file = std::fs::File::open(dir.join(SHADERS)).unwrap();
+        let mut read = |hash: &[u8; 32]| {
+            let &(at, len) = places.get(hash)?;
+            let mut bytes = vec![0; len as usize];
+            file.seek(SeekFrom::Start(at)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+            Some(bytes)
+        };
+        let mut handed_over = 0;
+        for (key, entry) in entries {
+            let Some((shaders, graphics)) = parse(&entry, &mut read) else { continue };
+            let pending = Arc::new(super::super::make::Pending::new(shaders, graphics));
+            assert_eq!(pending.key(), key);
+            if super::super::make::ready(&pending).is_some() { handed_over += 1; }
+        }
+        assert_eq!(handed_over, ready);
+        assert_eq!(super::super::library::MADE.load(std::sync::atomic::Ordering::Relaxed), before,
+            "normal pipeline requests must reuse the prepared object too");
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

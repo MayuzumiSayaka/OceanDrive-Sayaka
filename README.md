@@ -48,3 +48,9 @@ The release bundles the signed Microsoft Direct3D 12 Agility runtime in `D3D12/`
 Frame Generation now also offers AMD FSR 3 and an external Lossless Scaling setup. FSR needs AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` (FidelityFX SDK 2.3.0 or 2.4.0) in `fidelityfx/` beside `victory.exe`; those optional AMD files and the separate Lossless Scaling application are not bundled. DLSS still uses the bundled Streamline runtime.
 
 Upstream performance measurements are not measurements of this integrated build. RX 9070 XT driver-compiler crashes remain under investigation; this release does not claim to fix them.
+
+## Ocean Drive 0.1.2
+
+Previously used pipelines are now materialized on the game's own device before title execution and kept for reuse by normal pipeline creation. The loading window reports preparation progress. Static samplers retain their correct in-process state; the cross-process library bypass is unchanged. A first visit can still discover pipelines that no earlier session recorded.
+
+Driver warm-up now prioritizes previously used pipelines, marks only successful creations complete, identifies adapter/runtime/backend changes, and excludes device initialization from timing. New slow-pipeline classifications use slow-pipelines-v2.txt so initialization-contaminated older timings are not reused. Cache and game files remain outside the release.

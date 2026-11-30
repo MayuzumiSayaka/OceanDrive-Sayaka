@@ -406,6 +406,13 @@ pub fn run(
     }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    #[cfg(windows)]
+    {
+        let pipelines = cfg.cache_subdir("pipelines")?;
+        victory_hle::known_pipelines::preload_used(&pipelines, 4, None, |done, total, ready| {
+            println!("startup-pipelines {done} {total} {ready}");
+        });
+    }
     victory_hle::runtime::use_console_timers();
     #[cfg(windows)]
     settings_dump(image.base(), image.info().size_of_image as usize);

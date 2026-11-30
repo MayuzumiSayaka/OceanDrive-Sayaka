@@ -36,8 +36,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Ocean Drive launcher by SpaYco, with VIctory compatibility runtime")]
 [assembly: AssemblyCompany("SpaYco")]
 [assembly: AssemblyCopyright("SpaYco and upstream contributors; see Credits. GPL-3.0-or-later.")]
-[assembly: AssemblyVersion("0.1.1.0")]
-[assembly: AssemblyFileVersion("0.1.1.0")]
+[assembly: AssemblyVersion("0.1.2.0")]
+[assembly: AssemblyFileVersion("0.1.2.0")]
 
 namespace OceanDrive
 {
@@ -2467,7 +2467,7 @@ namespace OceanDrive
                 Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of the compatibility layer or graphics driver.", -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool("warm", toolEnv, prepLog, delegate(string line)
+                RunTool("warm --used", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);
@@ -2584,6 +2584,13 @@ namespace OceanDrive
                     {
                         string key = e.Data.Substring(12).Trim();
                         Ui(delegate { GameKey(key); });
+                    }
+                    Match startup = Regex.Match(e.Data, @"^startup-pipelines (\d+) (\d+) (\d+)$");
+                    if (startup.Success)
+                    {
+                        int done = int.Parse(startup.Groups[1].Value), total = int.Parse(startup.Groups[2].Value);
+                        if (done == total) Stage("Starting the title", startup.Groups[3].Value + " pipelines ready for this session. Waiting for the game window.", -1, 0);
+                        else Stage("Preparing pipelines for this session", done + " of " + total + "; " + startup.Groups[3].Value + " ready. The game starts after preparation.", done, total);
                     }
                     lock (w) { try { w.WriteLine(e.Data); } catch (ObjectDisposedException) { } }
                 };

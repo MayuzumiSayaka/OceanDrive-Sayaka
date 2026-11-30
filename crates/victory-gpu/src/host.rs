@@ -1284,6 +1284,13 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
+    /// Stable hardware identity for disk warm-up receipts, queried at startup.
+    pub(crate) fn adapter_identity(&self) -> [u32; 4] {
+        self.adapter.as_ref().and_then(|a| a.cast::<IDXGIAdapter1>().ok())
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or([0; 4], |d| [d.VendorId, d.DeviceId, d.SubSysId, d.Revision])
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();

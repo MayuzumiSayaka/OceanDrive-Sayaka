@@ -36,7 +36,7 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
-    made: OnceLock<Option<HostPipeline>>,
+    made: OnceLock<Option<Arc<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -48,6 +48,27 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+}
+
+// Only startup preparation writes this map, before title threads run. The
+// retained objects belong to this device/process, including static samplers.
+static STARTUP_HITS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn startup_hits() -> u64 { STARTUP_HITS.load(Ordering::Relaxed) }
+
+static STARTUP: OnceLock<Mutex<std::collections::HashMap<String, Arc<Pending>>>> = OnceLock::new();
+
+pub(super) fn preload(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> bool {
+    let pending = Arc::new(Pending::new(shaders, graphics));
+    if pending.left_out.is_some() { return false; }
+    pending.make();
+    if pending.made.get().is_some_and(|p| p.is_some()) {
+        STARTUP.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+            .insert(pending.key.clone(), pending);
+        true
+    } else {
+        false
+    }
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -141,6 +162,15 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let key = key.finalize().to_hex()[..32].to_owned();
+        let made = OnceLock::new();
+        if let Some(prepared) = STARTUP.get().and_then(|cache| {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+                .and_then(|p| p.made.get()).and_then(|p| p.as_ref()).cloned()
+        }) {
+            let _ = made.set(Some(prepared));
+            STARTUP_HITS.fetch_add(1, Ordering::Relaxed);
+        }
         Pending {
             screen,
             scene_input,
@@ -149,8 +179,8 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
-            made: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            made,
+            key,
             used: AtomicBool::new(false),
         }
     }
@@ -162,7 +192,7 @@ impl Pending {
     fn make(&self) {
         self.made.get_or_init(|| {
             let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref()).map(Arc::new);
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
@@ -271,7 +301,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    p.made.get()?.as_deref()
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -288,6 +318,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
+    if p.made.get().is_some() { return; }
     if p.left_out.is_some() {
         return;
     }

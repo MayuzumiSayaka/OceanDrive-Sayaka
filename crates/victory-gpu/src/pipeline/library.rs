@@ -771,6 +771,7 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            startup_reused = super::make::startup_hits(),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -827,7 +828,8 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 
 /// How long each title pipeline that took long to make took, in ms (beside
 /// the early list; a key may be there more than once).
-const SLOW_FILE: &str = "slow-pipelines.txt";
+// v2 excludes helper/device startup time; old classifications stay unused.
+const SLOW_FILE: &str = "slow-pipelines-v2.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);

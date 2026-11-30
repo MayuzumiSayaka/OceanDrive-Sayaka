@@ -40,6 +40,8 @@ mod upcopies;
 pub const CLAMP: &str = "victory: argument clamp";
 /// The name of the pipeline that compares and hashes card buffers.
 pub const COMPARE: &str = "victory: card compare";
+/// The name of the batched card compare/hash pipeline.
+pub const COMPARE_BATCH: &str = "victory: card compare batch";
 
 /// An upload buffer contents come back through.
 const STAGING: u64 = 256 << 20;
@@ -1504,6 +1506,19 @@ impl Player {
     }
 
     fn load_contents(&mut self) -> Result<()> {
+        // `VICTORY_REPLAY_WHERE=<res>,...`: where in `contents.bin` and `deltas.bin` the bytes of
+        // these resources lie (to change a value of the captured frame in a copy of its files).
+        if let Ok(v) = std::env::var("VICTORY_REPLAY_WHERE") {
+            let wanted: HashSet<u32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            for c in self.frame.contents.iter().filter(|c| wanted.contains(&c.res)) {
+                println!("where {} contents first {} count {} len {} file {}", c.res, c.first, c.count, c.len, c.file);
+            }
+            for (i, s) in self.frame.submits.iter().enumerate() {
+                for d in s.deltas.iter().filter(|d| wanted.contains(&d.res)) {
+                    println!("where {} delta submission {i} at {} len {} file {}", d.res, d.at, d.len, d.file);
+                }
+            }
+        }
         // Idle aliases first: a change of their state may write memory the
         // one in use holds.
         let known: HashSet<u32> = self.frame.contents.iter().map(|c| c.res).collect();
@@ -2113,7 +2128,8 @@ impl Player {
                 .notes
                 .push(format!("{} pipelines match --skip-shader", skip.len()));
         }
-        let hash = self.pipelines_named(COMPARE);
+        let mut hash = self.pipelines_named(COMPARE);
+        hash.extend(self.pipelines_named(COMPARE_BATCH));
         let clamp = self.pipelines_named(CLAMP);
         let compute: HashSet<u32> = self
             .frame
@@ -2528,7 +2544,8 @@ impl Player {
         let version = self.version_of.get(submit).copied().unwrap_or(0);
         let mut clamps = self.pipelines_named(CLAMP);
         clamps.insert(edit::BATCH);
-        let compares = self.pipelines_named(COMPARE);
+        let mut compares = self.pipelines_named(COMPARE);
+        compares.extend(self.pipelines_named(COMPARE_BATCH));
         let mesh: HashSet<u32> = self
             .frame
             .pipelines
@@ -3140,7 +3157,7 @@ impl Player {
                     continue;
                 }
                 for l in all {
-                    self.worker.queue.ExecuteCommandLists(&[l.clone()]);
+                    self.worker.queue.ExecuteCommandLists(std::slice::from_ref(l));
                     self.worker.idle()?;
                 }
             }

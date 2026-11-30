@@ -10,8 +10,8 @@ No game files are included, and none will be: bring your own copy.
 What you need
 -------------
 - Your own copy of the title (its folder with the .exe).
-- Windows 11, 64-bit (Windows 10's Direct3D 12 lacks Shader Model 6.6; the
-  program says so and stops), a DirectX 12 graphics card with current drivers.
+- Windows 10 (supported Agility SDK build) or Windows 11, 64-bit, with a
+  DirectX 12 graphics card and current drivers. Keep the bundled D3D12 folder.
 - 32 GB of RAM (the tested run has 27 GB committed: keep the page file on), an
   SSD for the title's files.
 - 12 GB of video memory for the Series X profile at 1440p. Less: choose the
@@ -129,3 +129,6 @@ Bindings   %LOCALAPPDATA%\OceanDrive\ocean-drive-action-bindings.txt
 Camera     %LOCALAPPDATA%\OceanDrive\ocean-drive-controls.txt
 
 Known problems are listed in the release notes and the repository's README.
+
+Ocean Drive 0.1.1 includes the Foxhound v0.8.2 integration described in source/README.md.
+Optional AMD FSR 3 generation needs AMD's signed FidelityFX runtime DLLs in fidelityfx/ beside victory.exe.

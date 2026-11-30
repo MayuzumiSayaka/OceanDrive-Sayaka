@@ -1,8 +1,10 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! (host slots 0-3) and from Sony pads on raw HID (DualShock 4, DualSense,
+//! DualSense Edge: [`hid`], in the slots XInput leaves free;
+//! `VICTORY_HID_PADS=0`: XInput only); while none is connected, the keyboard
+//! drives one stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device
+//! of its own too. A poll thread turns host state into readings (a new one
+//! per change) and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -20,6 +22,8 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+
+mod hid;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -330,11 +334,6 @@ fn mouse_stick(vx: f32, vy: f32, c: &Controls) -> (f32, f32) {
     let m = c.deadzone + (1.0 - c.deadzone) * push.min(1.0);
     let flip = if c.invert_y { 1.0 } else { -1.0 };
     (m * vx / speed, flip * m * vy / speed)
-}
-
-#[cfg(test)]
-fn fallback(keys: &[KeyState]) -> PadState {
-    fallback_with(keys, &Mouse::default(), &Controls::default())
 }
 
 fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
@@ -1568,20 +1567,47 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         /// The mouse's velocity (counts a second) and when it was last read.
         mouse: (f32, f32, Option<Instant>),
+        /// Sony pads on raw HID, in the slots XInput leaves free.
+        hid: hid::devices::Pads,
+        /// Which slots a HID pad answered last, so rumble reaches it.
+        hid_slot: [bool; PADS],
+    }
+
+    impl Host {
+        /// A Sony pad in `slot`, when XInput has none there and
+        /// `VICTORY_HID_PADS` allows them.
+        fn hid_pad(&mut self, slot: usize) -> Option<PadState> {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*ON.get_or_init(|| std::env::var_os("VICTORY_HID_PADS").is_none_or(|v| v != "0")) {
+                return None;
+            }
+            let mut pad = self.hid.pad(slot)?;
+            self.hid_slot[slot] = true;
+            if slot == 0 {
+                for vk in scripted() {
+                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                        pad.buttons |= button;
+                    }
+                }
+            }
+            Some(pad)
+        }
     }
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            if super::script_input_only() || self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                return None;
+            if super::script_input_only() { return None; }
+            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
+                return self.hid_pad(slot);
             }
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return None;
+                return self.hid_pad(slot);
             }
             self.empty_until[slot] = None;
+            self.hid_slot[slot] = false;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             // The scripted keys (`VICTORY_KEYS`) also press the first
@@ -1651,6 +1677,10 @@ mod host {
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             if super::script_input_only() {
+                return;
+            }
+            if self.hid_slot[slot] {
+                self.hid.rumble(slot, (low >> 8) as u8, (high >> 8) as u8);
                 return;
             }
             let speeds = XINPUT_VIBRATION {

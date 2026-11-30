@@ -36,8 +36,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Ocean Drive launcher by SpaYco, with VIctory compatibility runtime")]
 [assembly: AssemblyCompany("SpaYco")]
 [assembly: AssemblyCopyright("SpaYco and upstream contributors; see Credits. GPL-3.0-or-later.")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.1.1.0")]
+[assembly: AssemblyFileVersion("0.1.1.0")]
 
 namespace OceanDrive
 {
@@ -184,6 +184,36 @@ namespace OceanDrive
     // commit limit). While the game runs the test PC commits about 48 GB in all (31 GB of RAM, the rest
     // in its page file); past the limit allocations fail and the title stops ("Failed to allocate ...").
     // A page file whose size Windows manages grows as needed: no warning then.
+    // Windows 10's own Direct3D 12 refuses the root signatures every translated shader uses (descriptor
+    // heaps indexed directly); victory.exe then loads Microsoft's newer runtime (the D3D12 Agility SDK)
+    // from a D3D12 folder beside it (apps\victory\src\agility.rs). `victory get-d3d12` fetches it.
+    static class D3d12Check
+    {
+        static bool Windows10()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    int build;
+                    return k != null && int.TryParse(Convert.ToString(k.GetValue("CurrentBuildNumber", "")), out build) && build < 22000;
+                }
+            }
+            catch (Exception) { return false; }
+        }
+
+        // True on Windows 10 while D3D12\D3D12Core.dll is not beside victory.exe.
+        public static bool Missing(string here)
+        {
+            return Windows10() && !File.Exists(Path.Combine(Path.Combine(here, "D3D12"), "D3D12Core.dll"));
+        }
+
+        public const string Question =
+            "This is Windows 10. Its own Direct3D 12 refuses the root signatures the game's translated shaders need, and the game would stop at the start.\n\n" +
+            "Microsoft's newer runtime (the D3D12 Agility SDK, D3D12Core.dll) takes them. Download it now from nuget.org (about 20 MB, once)?\n\n" +
+            "It goes into the D3D12 folder beside victory.exe and is kept only when Microsoft signed it. It is Microsoft's, under Microsoft's licence (saved beside it).";
+    }
+
     static class MemoryCheck
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -439,11 +469,14 @@ namespace OceanDrive
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
                     "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Uses the bundled NVIDIA Streamline runtime, or a compatible folder selected above. A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
                 new Opt("framegen", "Frame Generation", false, "1",
-                    card.Rtx50 ? new string[] { "0", "1", "3", "4" } : new string[] { "0", "1" },
+                    card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
                     card.Rtx50
-                        ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)" }
-                        : new string[] { "Off", "On (RTX 40 or later, needs DLSS)" },
-                    "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on and hardware-accelerated GPU scheduling in Windows. 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
+                        ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
+                        : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
+                    "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. " +
+                    "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
+                    "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
+                    "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
                 new Opt("display", "Display", false, "fullscreen",
                     new string[] { "fullscreen", "borderless", "windowed" },
                     new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
@@ -456,13 +489,17 @@ namespace OceanDrive
                     new string[] { "auto", "sharp", "ondemand" },
                     new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
                     "All detail loaded: every texture level is put on the card. On demand: levels are loaded as they are needed; less memory, but on a full card textures stay blurry or missing (Series S test at 6 GB, 2026-11-28). Auto: all detail on every card."),
+                new Opt("water", "Water", false, "light",
+                    new string[] { "light", "nopatches" },
+                    new string[] { "With its light (dark patches can show)", "No dark patches (darker water, faster)" },
+                    "The water's see-through light is made tile by tile by two of the game's programs whose translation for NVIDIA cards leaves some tiles black: dark patches around boats, people and floating objects. Leaving them out removes every patch and about 15 ms of the card's work a frame in water scenes, and the water looks darker and bluer (no teal glow). A real fix of the translation would bring the light back without the patches."),
                 new Opt("ambient", "Dark areas", false, "0.8",
                     new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
                     new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
                     "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
                 new Opt("fps", "Frame rate", false, "title",
                     new string[] { "title", "40", "60" },
-                    new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (experimental: can stall)" },
+                    new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
                     "The rate the title is told to run at (its own setting is 30; its frame time, its limiter and its simulation step follow, so the game is not faster, only smoother). The layer needs about 26 ms a frame in gameplay on the tested PC, so 40 is near what it reaches and 60 is not reached yet; frames then come as fast as they are made. Frame Generation doubles what is shown. Experimental: with 60 fps and DLSS two runs stopped where the world first loads (\"Failed to allocate upload buffer\", issue #9); at 30 fps one PC did too, with its memory for programs (RAM and page file) nearly used up."),
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
@@ -495,6 +532,9 @@ namespace OceanDrive
             "VICTORY_SHOW_NEW_LATER=1", "VICTORY_POOL_SMALL=0", "VICTORY_TABLED_REREAD=1", "VICTORY_QUEUE_HOST_TEXTURES=0",
             // A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13).
             "VICTORY_TEXSPK_PASS_MS=8", "VICTORY_PASSES_HOT=1",
+            // Submissions prepared while the one before is sent, the write watch asked beside the first steps,
+            // card steps' slots on the sender (v0.8.2; measured with DLSS Balanced and 60 fps on an RTX 4070 SUPER).
+            "VICTORY_SUBMIT_SPLIT=1", "VICTORY_ASK_FIRST=1", "VICTORY_OFF_LINE=1",
             // Write faults open guarded blocks without the guards' lock (issue #8): the title's threads
             // waited 13-17 ms a frame for it; frame time 2-3 % lower (runs mem5/mem6).
             "VICTORY_FAULT_UNLOCKED=1",
@@ -539,6 +579,7 @@ namespace OceanDrive
             "VICTORY_STREAM_UPLOADS",
             "VICTORY_STREAM_TIMING",
             "VICTORY_TEXTURE_REUSE_FULL",
+            "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1080") == "1080"; }
@@ -600,6 +641,29 @@ namespace OceanDrive
             if (textures == "ondemand") env["VICTORY_LEVELS_ON_DEMAND"] = "1";
             env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
+            // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
+            if (s.Get("water", "light") == "nopatches") env["VICTORY_LEAVE_OUT"] = env["VICTORY_LEAVE_OUT"] + ",5dc3b25986622949,6f225b641c5b0708";
+            // Lossless Scaling (an app the player starts): DLSS Frame Generation off (the DLSS block above sets it only
+            // for 1, 3 and 4), borderless full screen, and frames shown at the next refresh, so its capture of the
+            // window gets whole frames.
+            // AMD FSR 3 frame generation (the layer checks AMD's signatures; without the files it stays off and says so).
+            if (s.Get("framegen", "0") == "fsr")
+            {
+                env["VICTORY_FSR_FRAMEGEN"] = "1";
+                // Generation kept inside the picture, the letterbox and binocular bars cleared (VIctory-NVIDIA 12e9a1c9).
+                env["VICTORY_FG_RECT"] = "auto";
+                env["VICTORY_FG_BARS_CLEAR"] = "1";
+            }
+            if (s.Get("framegen", "0") == "lossless")
+            {
+                // As in the one Lossless Scaling session that did not freeze the development PC (2026-11-30): a window
+                // (the app scales it), our helper threads at normal priority, frames at the next refresh, and 2.5 GB of
+                // the card left to the app when the card's memory is set to automatic.
+                env["VICTORY_DISPLAY"] = "windowed";
+                env["VICTORY_TEARING"] = "0";
+                env["VICTORY_HELPER_PRIORITY"] = "0";
+                if (!env.ContainsKey("VICTORY_VRAM_BUDGET_MB") && card.Gb > 4) env["VICTORY_VRAM_BUDGET_MB"] = ((int)((card.Gb - 2.5) * 1024)).ToString();
+            }
             env["VICTORY_LAUNCHER_KEYS"] = "1";
             if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
             env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
@@ -740,15 +804,15 @@ namespace OceanDrive
             // The console profile and the output: by the card's memory, then by the monitor.
             string res = store.Get("resolution", "1080");
             if (card.Gb <= 0) notes.Add("No graphics card was found: the resolution is left as it is.");
-            else if (card.Gb < 11)
+            else if (card.Gb < 10)
             {
                 res = "1080";
-                notes.Add("Under 11 GB of card memory: the Series S profile (the Series X profile uses about 11.6 GB at 1440p).");
+                notes.Add(string.Format("{0:0} GB of card memory: the Series S profile (1080p inside), the lightest on memory. Close other programs that use the graphics card.", card.Gb));
             }
             else if (card.Gb >= 15.5 && height >= 2160)
             {
                 res = "4k";
-                notes.Add("4K monitor and 16 GB or more of card memory: 4K output with DLSS Performance (scene at 1080p). Not tested on the development PC, which has a 1440p monitor.");
+                notes.Add("4K monitor and 16 GB or more of card memory: 4K output. Not tested on the development PC, which has a 1440p monitor.");
             }
             else
             {
@@ -763,28 +827,35 @@ namespace OceanDrive
             bool generate = false;
             if (usable)
             {
-                picks.Add(new KeyValuePair<string, string>("dlss", res == "4k" ? "performance" : card.Gb > 0 && card.Gb < 8 ? "balanced" : "quality"));
-                // Frame Generation: RTX 40 and later, with memory to spare and GPU scheduling on.
+                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced (4K: Performance); 20 GB and more: Quality (4K: Balanced).
+                string mode = card.Gb > 0 && card.Gb < 10 ? "performance"
+                    : card.Gb >= 19.5 ? (res == "4k" ? "balanced" : "quality")
+                    : res == "4k" ? "performance" : "balanced";
+                picks.Add(new KeyValuePair<string, string>("dlss", mode));
+                // Frame Generation: left off. On the tested PC (2026-11-29) it held the title at 14 fps (the present
+                // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
+                // the picture without it was missing.
                 if (series >= 40)
-                {
-                    int scheduling = GpuScheduling();
-                    if (card.Gb < 10) notes.Add("Frame Generation is left off under 10 GB of card memory: it needs memory of its own.");
-                    else if (scheduling == 0) notes.Add("Frame Generation is left off: turn on \"Hardware-accelerated GPU scheduling\" in Windows (Settings, System, Display, Graphics, Default graphics settings), restart Windows, then press this button again.");
-                    else
-                    {
-                        generate = true;
-                        if (hz > 1 && hz < 60) notes.Add(string.Format("The monitor runs at {0} Hz: of Frame Generation's 60 frames a second it shows {0}.", hz));
-                    }
-                }
+                    notes.Add("Frame Generation is left off: on the tested PC it dropped the game to 14 fps and smeared the interface. It can still be turned on by hand.");
                 picks.Add(new KeyValuePair<string, string>("framegen", generate ? "1" : "0"));
             }
             else if (card.Nvidia && series >= 20 && Settings.StreamlineDir(store).Length == 0)
                 notes.Add("DLSS is not set up: choose the Streamline folder above, then press this button again.");
-            // 30 is the rate the layer holds; 40 and 60 are experimental (60 can stall).
+            // 60: the title's limit lifted. On the tested PC (2026-11-30, 300 s from the bench save) gameplay went from
+            // 30.0 to 38.8 fps median (never under 33.5 there), busy scenes from 30.0 to 31.7, the picture the same.
+            // The two stops with 60 (issue #9) were PCs short of memory for programs: 60 only with 30 GB of RAM or
+            // more and 12 processor threads or more.
+            // v0.8.2 (user's choice, 2026-11-30): a steady 30 is recommended for everyone; 60 raises light scenes
+            // only and makes the rate swing between them and busy ones.
             picks.Add(new KeyValuePair<string, string>("fps", "title"));
+            if (ram >= 30 && threads >= 12) notes.Add("Frame rate 30, steady. 60 can be chosen by hand: more frames in light scenes (about 39 fps tested), busy city scenes stay near 20-30, so the rate swings.");
+            else notes.Add("Frame rate 30, steady (60 also needs 30 GB of RAM and 12 processor threads or more).");
             picks.Add(new KeyValuePair<string, string>("vram", "auto"));
             picks.Add(new KeyValuePair<string, string>("textures", "auto"));
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
+            // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
+            picks.Add(new KeyValuePair<string, string>("water", "light"));
+            if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
             if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
             if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
             if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
@@ -838,7 +909,73 @@ namespace OceanDrive
         public const string Name = "Ocean Drive";
         public const string Title = Name + " by SpaYco";
         public static readonly Icon AppIcon = Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
-        public static readonly Font Wordmark = new Font("Bahnschrift", 27f, FontStyle.Bold);
+        public static readonly Font Wordmark = Scaling.Font("Bahnschrift", 27f, FontStyle.Bold);
+    }
+
+    // Display scaling (issue #38). The forms are laid out by hand in pixels of a 96-DPI screen, while their
+    // fonts, given in points, grow with the display's scaling; at 150 % the text no longer fitted its places.
+    // Each form's finished layout is scaled once by the display's DPI before it is shown (WinForms' own
+    // automatic scaling is off, so nothing is scaled twice). OCEANDRIVE_TEST_DPI=<dpi> lays the windows out as
+    // at that DPI on any screen (fonts made bigger to match), to check them without changing Windows.
+    static class Scaling
+    {
+        static readonly float screen = ScreenDpi();
+        public static readonly float Dpi = TestDpi() > 0 ? TestDpi() : screen;
+
+        static float ScreenDpi()
+        {
+            try { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX > 0 ? g.DpiX : 96f; }
+            catch (Exception) { return 96f; }
+        }
+
+        static float TestDpi()
+        {
+            float v;
+            string t = Environment.GetEnvironmentVariable("OCEANDRIVE_TEST_DPI");
+            return t != null && float.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out v) && v >= 72f && v <= 480f ? v : 0f;
+        }
+
+        // A font of `points` as it looks at Dpi (the screen's own unless testing).
+        public static Font Font(string name, float points)
+        {
+            return new Font(name, points * Dpi / screen);
+        }
+
+        public static Font Font(string name, float points, FontStyle style)
+        {
+            return new Font(name, points * Dpi / screen, style);
+        }
+
+        public static void Fit(Form f)
+        {
+            float k = Dpi / 96f;
+            if (Math.Abs(k - 1f) < 0.01f) return;
+            Point at = f.Location;
+            Size before = f.ClientSize;
+            f.Scale(new SizeF(k, k));
+            f.Location = at;
+            // Windows keeps a window within the screen: what does not fit is reached by scrolling.
+            Size full = new Size((int)Math.Round(before.Width * k), (int)Math.Round(before.Height * k));
+            Rectangle work = Screen.FromPoint(at).WorkingArea;
+            int chromeW = f.Width - f.ClientSize.Width, chromeH = f.Height - f.ClientSize.Height;
+            if (full.Width + chromeW > work.Width || full.Height + chromeH > work.Height)
+            {
+                f.Size = new Size(Math.Min(full.Width + chromeW, work.Width), Math.Min(full.Height + chromeH, work.Height));
+                f.AutoScroll = true;
+                f.AutoScrollMinSize = full;
+            }
+        }
+    }
+
+    class ScaledForm : Form
+    {
+        bool fitted;
+
+        protected override void OnLoad(EventArgs e)
+        {
+            if (!fitted) { fitted = true; Scaling.Fit(this); }
+            base.OnLoad(e);
+        }
     }
 
     static class Theme
@@ -849,9 +986,9 @@ namespace OceanDrive
         public static readonly Color Dim = Color.FromArgb(191, 176, 194);
         public static readonly Color Accent = Color.FromArgb(255, 82, 142);
         public static readonly Color Good = Color.FromArgb(120, 200, 130);
-        public static readonly Font Body = new Font("Segoe UI", 9.5f);
-        public static readonly Font Small = new Font("Segoe UI", 8.5f);
-        public static readonly Font Head = new Font("Segoe UI Semibold", 17f);
+        public static readonly Font Body = Scaling.Font("Segoe UI", 9.5f);
+        public static readonly Font Small = Scaling.Font("Segoe UI", 8.5f);
+        public static readonly Font Head = Scaling.Font("Segoe UI Semibold", 17f);
 
         public static void StyleWindow(Form form)
         {
@@ -875,7 +1012,7 @@ namespace OceanDrive
             b.ForeColor = accent ? Back : Text;
             b.FlatAppearance.MouseOverBackColor = accent ? Color.FromArgb(255, 126, 172) : Color.FromArgb(50, 39, 61);
             b.FlatAppearance.MouseDownBackColor = accent ? Color.FromArgb(237, 68, 128) : Color.FromArgb(61, 43, 67);
-            b.Font = accent ? new Font("Segoe UI Semibold", 10.5f) : Body;
+            b.Font = accent ? Scaling.Font("Segoe UI Semibold", 10.5f) : Body;
             b.Height = 34;
             return b;
         }
@@ -981,7 +1118,8 @@ namespace OceanDrive
             }
             bool dlss = Settings.DlssUsable(store, card);
             boxes["dlss"].Enabled = dlss;
-            boxes["framegen"].Enabled = dlss && store.Get("dlss", "balanced") != "off";
+            // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
+            boxes["framegen"].Enabled = true;
             boxes["build"].Enabled = Settings.DiagThere();
             filling = false;
         }
@@ -998,7 +1136,7 @@ namespace OceanDrive
         void ShowHint(Opt o)
         {
             string more = "";
-            if ((o.Key == "dlss" || o.Key == "framegen") && !Settings.DlssUsable(store, card))
+            if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless" && store.Get("framegen", "0") != "fsr")
                 more = Settings.SeriesS(store) ? " (Not with the Series S profile.)"
                     : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
             Hint.Text = o.Hint + more;
@@ -1011,6 +1149,9 @@ namespace OceanDrive
             Opt o = (Opt)c.Tag;
             if (c.SelectedIndex < 0) return;
             store.Set(o.Key, o.Values[c.SelectedIndex]);
+            // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
+            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
+            if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
             store.Save();
             Fill();
             ShowHint(o);
@@ -1018,7 +1159,7 @@ namespace OceanDrive
         }
     }
 
-    class LoadingForm : Form
+    class LoadingForm : ScaledForm
     {
         readonly Label stage, detail;
         readonly ProgressBar bar;
@@ -1033,7 +1174,7 @@ namespace OceanDrive
             MaximizeBox = false; MinimizeBox = false; ControlBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
-            AutoScaleDimensions = new SizeF(96f, 96f); AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleMode = AutoScaleMode.None;
             ClientSize = new Size(560, 236);
             Label head = Theme.Label("Getting ready", Theme.Head, Theme.Text);
             head.Location = new Point(24, 18);
@@ -1464,7 +1605,7 @@ namespace OceanDrive
     }
 
     // Each game action has two keys. Camera settings stay in the legacy mouse profile.
-    class ControlsForm : Form
+    class ControlsForm : ScaledForm
     {
         readonly ControlSet set = ControlSet.Load();
         readonly ActionBindings bindings = ActionBindings.Load();
@@ -1487,7 +1628,7 @@ namespace OceanDrive
             ShowInTaskbar = false; TopMost = overGame; KeyPreview = true;
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Theme.Back; ForeColor = Theme.Text; Font = Theme.Body;
-            AutoScaleDimensions = new SizeF(96f, 96f); AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleMode = AutoScaleMode.None;
             Label head = Theme.Label("Controls: keyboard and mouse", Theme.Head, Theme.Text);
             head.Location = new Point(24, 16);
             hint = Theme.Label("Click a key, then press a key or a mouse button for it. Delete clears it. A gamepad works beside these.", Theme.Small, Theme.Dim);
@@ -1736,7 +1877,7 @@ namespace OceanDrive
         }
     }
 
-    class MenuForm : Form
+    class MenuForm : ScaledForm
     {
         readonly OptionsPanel panel;
         readonly Label waiting;
@@ -1751,7 +1892,7 @@ namespace OceanDrive
             ShowInTaskbar = false; TopMost = true; KeyPreview = true;
             StartPosition = FormStartPosition.Manual;
             BackColor = Theme.Back;
-            AutoScaleDimensions = new SizeF(96f, 96f); AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleMode = AutoScaleMode.None;
             ClientSize = new Size(680, 520);
             Padding = new Padding(1);
             Label head = Theme.Label("Settings", Theme.Head, Theme.Text);
@@ -1808,7 +1949,7 @@ namespace OceanDrive
         public void Refill() { panel.Fill(); Count(); }
     }
 
-    class CreditsForm : Form
+    class CreditsForm : ScaledForm
     {
         public CreditsForm()
         {
@@ -1845,7 +1986,7 @@ namespace OceanDrive
         }
     }
 
-    class MainForm : Form
+    class MainForm : ScaledForm
     {
         readonly Store store = Store.Load();
         readonly Card card = Card.Detect();
@@ -1940,7 +2081,7 @@ namespace OceanDrive
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
-            AutoScaleDimensions = new SizeF(96f, 96f); AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleMode = AutoScaleMode.None;
             const int w = 600, x = 28;
             PictureBox mark = new PictureBox();
             mark.Image = Brand.AppIcon.ToBitmap();
@@ -1972,7 +2113,7 @@ namespace OceanDrive
             extraBox = new TextBox();
             extraBox.Multiline = true; extraBox.ScrollBars = ScrollBars.Vertical;
             extraBox.BackColor = Theme.Panel; extraBox.ForeColor = Theme.Text; extraBox.BorderStyle = BorderStyle.FixedSingle;
-            extraBox.Font = new Font("Consolas", 9f);
+            extraBox.Font = Scaling.Font("Consolas", 9f);
             extraBox.Location = new Point(x + 130, y); extraBox.Size = new Size(w - 130, 50);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
             extraBox.Enter += delegate { panel.Hint.Text = "One NAME=value a line, for example AMBIENT=0.6 (VICTORY_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."; };
@@ -2163,7 +2304,7 @@ namespace OceanDrive
                     return;
                 }
                 store.Set("streamline_dir", found);
-                if (store.Get("dlss", "off") == "off") store.Set("dlss", "quality");
+                if (store.Get("dlss", "off") == "off") store.Set("dlss", "balanced");
                 store.Save();
                 ShowPaths();
                 panel.Fill();
@@ -2197,6 +2338,12 @@ namespace OceanDrive
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
             string memory = MemoryCheck.Warning();
             if (memory != null && MessageBox.Show(this, memory, Brand.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            bool fetchD3d12 = D3d12Check.Missing(here);
+            if (fetchD3d12 && MessageBox.Show(this, D3d12Check.Question, Brand.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            {
+                status.Text = "On Windows 10 the game needs Microsoft's Direct3D 12 runtime beside victory.exe.";
+                return;
+            }
             Dictionary<string, string> env = Settings.Environment_(store, card);
             if (titleBindings) env["VICTORY_TITLE_BINDINGS"] = "1";
             if (directRendering) env["VICTORY_DIRECT_RENDERING"] = "1";
@@ -2252,7 +2399,7 @@ namespace OceanDrive
             loading.Cancelled += delegate { cancelled = true; EndProcess(tool); EndProcess(game); };
             loading.Show();
             Hide();
-            Thread t = new Thread(delegate() { Prepare(exe, console, env); });
+            Thread t = new Thread(delegate() { Prepare(exe, console, env, fetchD3d12); });
             t.IsBackground = true;
             t.Start();
         }
@@ -2269,11 +2416,18 @@ namespace OceanDrive
         }
 
         // (Worker thread.) Shaders, pipelines, then the title.
-        void Prepare(string exe, string console, Dictionary<string, string> env)
+        void Prepare(string exe, string console, Dictionary<string, string> env, bool fetchD3d12)
         {
             try
             {
                 Directory.CreateDirectory(Store.LogDir);
+                if (fetchD3d12)
+                {
+                    Stage("Fetching Microsoft's Direct3D 12 runtime", "Windows 10 needs it: about 20 MB from nuget.org, once.", -1, 0);
+                    int got = RunTool("get-d3d12", env, Path.Combine(Store.LogDir, "get-d3d12.log"), delegate(string line) { });
+                    if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
+                    if (got != 0 || D3d12Check.Missing(here)) { Ui(delegate { BackToLauncher("Microsoft's Direct3D 12 runtime could not be fetched (see get-d3d12.log under Logs)."); }); return; }
+                }
                 Dictionary<string, string> toolEnv = new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase);
                 // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
                 // 32 lanes, AMD cards the console's 64.

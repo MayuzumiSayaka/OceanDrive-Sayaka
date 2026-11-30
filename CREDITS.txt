@@ -37,6 +37,9 @@ https://github.com/FQY55kai/ZJOU-VICTORY
 myokex and victory-amd contributors
 https://github.com/myokex/victory-amd
 
+Additional v0.8.2 integration contributors:
+Grein, kc01-8, kibagami-nc, DoubleGhosty, Biskwit, Manley.B and Yoshi-233.
+
 Additional credited contributors:
 Ahyildiz, lichenlang89, CuteBooty/victory-8gb, LucaruluDev,
 Yve, qlfu, Ethan Anderson, Wiktorxd-1, 0xkn0wh3r3,
@@ -47,4 +50,4 @@ Joshua Odom, Geckomacabre, cxy0072019-sketch and JokerAttack.
 
 Thank you to the upstream maintainers and contributors whose work made this port possible.
 
-License notices are included separately in LICENSE, THIRD_PARTY_NOTICES.txt and streamline/.
+License notices are included separately in LICENSE, THIRD_PARTY_NOTICES.txt streamline/ and D3D12/.

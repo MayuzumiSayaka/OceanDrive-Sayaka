@@ -76,3 +76,6 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Optional app-local Microsoft runtime fetched by get-d3d12.ps1.
+/agility/

@@ -232,6 +232,7 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    keep_awake();
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -239,6 +240,23 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+}
+
+/// The console does not sleep while a title runs; Windows does, and a
+/// gamepad alone does not reset its idle timer (the keyboard and mouse do),
+/// so a pad-only session slept mid-game. Keep the system and the display
+/// awake on the title's own thread, which lives as long as the title does;
+/// the process's end clears it (`VICTORY_KEEP_AWAKE=0`: as before).
+fn keep_awake() {
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_AWAKE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    // SAFETY: a plain power request on the calling thread.
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
 }
 
 /// `VICTORY_DISPLAY` (the launcher's "Display"): `fullscreen`, a window

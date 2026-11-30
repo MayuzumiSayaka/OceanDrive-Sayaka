@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$StreamlineDir,
     [string]$OutputDirectory,
-    [string]$ReleaseName = 'OceanDrive-0.1.0-by-SpaYco-windows-x64',
+    [string]$ReleaseName = 'OceanDrive-0.1.1-by-SpaYco-windows-x64',
     [string]$SourceRevision
 )
 $ErrorActionPreference = 'Stop'
@@ -47,6 +47,15 @@ try {
             }
         }
     }
+    $agility = Join-Path $repo 'target\agility-runtime'
+    $agilityDll = Join-Path $agility 'D3D12\D3D12Core.dll'
+    if (-not (Test-Path -LiteralPath $agilityDll)) {
+        & (Join-Path $PSScriptRoot 'get-d3d12.ps1') -Dir $agility
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $agilityDll
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+        throw 'The bundled Direct3D 12 runtime is not validly signed by Microsoft.'
+    }
     $metadataText = & cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Dependency metadata failed.' }
     $metadata = $metadataText | ConvertFrom-Json
@@ -83,6 +92,8 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $package 'streamline\bin\x64') -Force | Out-Null
     foreach ($name in $dlls) { Copy-Item -LiteralPath (Join-Path $bin $name) -Destination (Join-Path $package 'streamline\bin\x64') }
     foreach ($name in $licenses) { Copy-Item -LiteralPath (Join-Path $streamline $name) -Destination (Join-Path $package (Join-Path 'streamline' $name)) }
+    New-Item -ItemType Directory -Path (Join-Path $package 'D3D12') -Force | Out-Null
+    Copy-Item -LiteralPath $agilityDll, (Join-Path $agility 'D3D12\LICENSE.txt') -Destination (Join-Path $package 'D3D12')
     # Dependency copyright/license texts, not registry caches or build artifacts.
     $notices = New-Object Text.StringBuilder
     [void]$notices.AppendLine('Ocean Drive - Rust dependency notices')

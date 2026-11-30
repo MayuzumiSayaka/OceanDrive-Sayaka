@@ -1,0 +1,12 @@
+resolution=1080
+dlss=balanced
+framegen=1
+display=fullscreen
+vram=auto
+textures=auto
+ambient=0.8
+fps=title
+profile=1
+priority=normal
+build=release
+log=full

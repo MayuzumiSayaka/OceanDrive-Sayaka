@@ -1,0 +1,50 @@
+Ocean Drive by SpaYco
+
+Follow me on X: https://x.com/SpaYco
+
+PORT CONTRIBUTORS
+
+Foxhound - readmet3xt-lab and contributors
+https://github.com/readmet3xt-lab/foxhound
+
+VIctory - Marvisak and contributors
+https://github.com/Marvisak/VIctory
+
+fxceless and victory-fork contributors
+https://github.com/fxceless/victory-fork
+
+avatarmanz - VIctory-7900XTX
+https://github.com/avatarmanz/VIctory-7900XTX
+
+codec-d - cool_fox
+https://github.com/codec-d/cool_fox
+
+DexNom - VIctory
+https://github.com/DexNom/VIctory
+
+Belobug - VIctory-Belobug-AMD
+https://github.com/Belobug/VIctory-Belobug-AMD
+
+trustno1-coder and VIctory-NVIDIA contributors
+https://github.com/trustno1-coder/VIctory-NVIDIA
+
+advantyx - VIctyx
+https://github.com/advantyx/VIctyx
+
+FQY55kai - ZJOU-VICTORY
+https://github.com/FQY55kai/ZJOU-VICTORY
+
+myokex and victory-amd contributors
+https://github.com/myokex/victory-amd
+
+Additional credited contributors:
+Ahyildiz, lichenlang89, CuteBooty/victory-8gb, LucaruluDev,
+Yve, qlfu, Ethan Anderson, Wiktorxd-1, 0xkn0wh3r3,
+harrisotiropoulos-jpg, mint17, BE29ZZ, ToolxMaster,
+Miquella135, adrianmjim, Robotniq, Capt-Speed,
+henriazz10, shawn, Spexivus, joroyt, tightfall,
+Joshua Odom, Geckomacabre, cxy0072019-sketch and JokerAttack.
+
+Thank you to the upstream maintainers and contributors whose work made this port possible.
+
+License notices are included separately in LICENSE, THIRD_PARTY_NOTICES.txt and streamline/.

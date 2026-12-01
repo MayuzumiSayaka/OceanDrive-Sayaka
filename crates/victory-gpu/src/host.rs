@@ -7404,7 +7404,7 @@ impl Host {
         // thread of its own, beside the planning and the look at flights
         // below; it is waited for where it was made before.
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
-            batch.copy_spans(runs, false);
+            batch.copy_spans(runs, disjoint_watch_ranges() && disjoint_refresh_front() && refresh_front());
             let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
             let first = crate::watch::ask_first(ranges);
@@ -7531,7 +7531,15 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the refreshed ranges.
         if crate::watch::once() {
             let disjoint = disjoint_watch_ranges() && disjoint_refresh_front() && refresh_front();
-            batch.copy_spans(runs, disjoint);
+            if asked_first.is_some() {
+                // Original lists were already gathered for ask_first. Only
+                // the generated prelude can add reads before this point.
+                if let Some(own) = &own {
+                    batch.append_copy_spans(&[own.list()], disjoint);
+                }
+            } else {
+                batch.copy_spans(runs, disjoint);
+            }
             batch.watch_ranges(disjoint);
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -10394,7 +10402,7 @@ fn journal_batches() -> bool {
         }
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_JOURNAL_BATCHES"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOURNAL_BATCHES").is_none_or(|v| v != "0"))
 }
 
 fn journal_prefilter() -> bool {
@@ -10409,7 +10417,7 @@ fn journal_prefilter() -> bool {
         }
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_JOURNAL_PREFILTER"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOURNAL_PREFILTER").is_none_or(|v| v != "0"))
 }
 
 /// Per copy what is refreshed in front of a submission's steps, as
@@ -11109,6 +11117,10 @@ impl Batch {
         self.spans.clear();
         self.spans_at.clear();
         self.watch_spans.clear();
+        self.append_copy_spans(runs, disjoint_watch);
+    }
+
+    fn append_copy_spans(&mut self, runs: &[&HostList], disjoint_watch: bool) {
         // (Most come several times on end.)
         let mut last = (0, 0);
         let compiled = compiled_refresh();

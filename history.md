@@ -1,5 +1,13 @@
 # Ocean Drive history
 
+## Unreleased: submission preparation
+
+Reuse the resource-range plan gathered for background write-watch queries;
+only append reads from the generated prelude. Refresh workers now batch
+journal lookups by default instead of taking a shared journal lock for each
+unchanged range. Existing write, remap and GPU dependency tracking is retained.
+These CPU-path changes do not establish a measured gameplay FPS improvement.
+
 ## Unreleased: NVIDIA memory dependencies
 
 Shader write declarations now honor GPU-read-only sub-ranges, including

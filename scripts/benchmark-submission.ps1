@@ -20,7 +20,7 @@ try {
     $binary = $artifacts[-1].executable
     if (-not $binary) { throw 'No benchmark executable found.' }
     $checks = @()
-    foreach ($filter in @('host::refresh_tests::', 'host::batch::', 'watch::tests::', 'queue::behind::tests::', 'watch::query::tests::', 'host::late_tests::batched_shared_reads_preserve_every_list_boundary')) {
+    foreach ($filter in @('host::refresh_tests::', 'host::batch::', 'watch::tests::', 'queue::behind::tests::', 'watch::query::tests::', 'host::late_tests::batched_shared_reads_preserve_every_list_boundary', 'residency::tests::', 'pool::tests::packing_leaves_the_emptier_block_to_drain', 'pool::tests::budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces', 'resource::tests::fragmented_free_space_cannot_hide_physical_pressure')) {
         $result = @(& $binary $filter --test-threads=1 2>&1)
         $code = $LASTEXITCODE
         $summary = @($result | Where-Object { "$_" -match '^test result:' })
@@ -63,7 +63,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Write-watch experiment failed correctness checks.' }
     }
     $revision = (& git rev-parse HEAD).Trim()
-    $files = @('crates/victory-gpu/src/host.rs', 'crates/victory-gpu/src/shadow.rs', 'crates/victory-gpu/src/watch.rs', 'crates/victory-gpu/src/host/preparation_bench.rs', 'crates/victory-gpu/src/watch/query.rs', 'scripts/benchmark-submission.ps1')
+    $files = @('crates/victory-gpu/src/host.rs', 'crates/victory-gpu/src/shadow.rs', 'crates/victory-gpu/src/watch.rs', 'crates/victory-gpu/src/residency.rs', 'crates/victory-gpu/src/resource.rs', 'crates/victory-gpu/src/pool.rs', 'crates/victory-gpu/src/host/send.rs', 'crates/victory-gpu/src/host/preparation_bench.rs', 'crates/victory-gpu/src/watch/query.rs', 'scripts/benchmark-submission.ps1')
     $fingerprint = ($files | ForEach-Object { "$_ $((Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash)" }) -join "`n"
     $hasher = [Security.Cryptography.SHA256]::Create()
     try { $suiteHash = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($fingerprint))).Replace('-', '').ToLowerInvariant() } finally { $hasher.Dispose() }

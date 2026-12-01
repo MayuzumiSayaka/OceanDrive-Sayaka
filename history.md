@@ -1,5 +1,14 @@
 # Ocean Drive history
 
+## Unreleased: NVIDIA memory dependencies
+
+Shader write declarations now honor GPU-read-only sub-ranges, including
+placeholder replacements, protection changes and whole-reservation frees.
+Descriptor shapes use a separate lock and faster lookup maps. The launcher
+no longer enables synthetic GPU keep-awake work. Existing shared-memory work,
+controls, frame generation settings and pipeline discovery caches are retained.
+See [implementation notes and upstream credits](docs/nvidia-performance.md).
+
 ## Ocean Drive 0.1.1
 
 Integrated Foxhound v0.8.2 (7281175): NVIDIA float lowering, water tile lighting, terrain UAV backing, particle shader translation, batched card comparisons and guards, split submissions, deferred slot writes, texture-pool packing, DLSS override handling, ocean height read-back, Sony HID controllers, keep-awake support and Wine pipeline-library initialization.

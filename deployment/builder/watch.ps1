@@ -66,7 +66,7 @@ try {
         $visualStudio = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
         if (-not $visualStudio) { throw 'Visual Studio C++ build tools are missing.' }
         $dev = Join-Path $visualStudio 'Common7\Tools\VsDevCmd.bat'
-        $variables = & $env:ComSpec /d /s /c ('""' + $dev + '" -no_logo -arch=x64 -host_arch=x64 && set"')
+        $variables = & $env:ComSpec /d /s /c ('call "' + $dev + '" -no_logo -arch=x64 -host_arch=x64 >nul && set')
         if ($LASTEXITCODE -ne 0) { throw 'Visual C++ environment initialization failed.' }
         foreach ($line in $variables) { if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1],$matches[2],'Process') } }
         $agility = Join-Path $repo 'target\agility-runtime\D3D12'

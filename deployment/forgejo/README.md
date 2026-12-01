@@ -6,6 +6,12 @@ Windows download button. `www.oceanport.site` redirects to the primary domain.
 The previous VPS hostname redirects while preserving the path, so existing
 launcher update URLs and source links continue to work.
 
+The repository, source viewer, diffs and releases share the Ocean Drive dark/pink
+palette. The global Explore/Help/Sign in bar is replaced by the branded header.
+Visitors can clone the HTTPS repository or use the Source ZIP link; public Git
+uploads remain disabled. Keep Forgejo's `[ui]` `DEFAULT_THEME` and `THEMES` set to
+`forgejo-dark`; the custom stylesheet supplies the Ocean Drive palette.
+
 ## Files on the VPS
 
 - `Caddyfile` goes to `/etc/caddy/Caddyfile`.

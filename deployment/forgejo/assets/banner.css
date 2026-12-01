@@ -1,6 +1,113 @@
-/* Login endpoints are blocked by the server; omit their navigation links too. */
-a[href^="/user/"] {
+/* Shared Forgejo tokens keep every repository page in the Ocean Drive palette. */
+html[data-theme] {
+    color-scheme: dark;
+    --steel-50: #fff4fa;
+    --steel-100: #f5eaf1;
+    --steel-150: #e4d4df;
+    --steel-200: #d8c3d1;
+    --steel-250: #cbb5c3;
+    --steel-300: #bca3b3;
+    --steel-350: #ac91a1;
+    --steel-400: #9a7c8f;
+    --steel-450: #876c7d;
+    --steel-500: #715767;
+    --steel-550: #5c4353;
+    --steel-600: #493441;
+    --steel-650: #372936;
+    --steel-700: #2b202c;
+    --steel-750: #211a25;
+    --steel-800: #151119;
+    --steel-850: #100d14;
+    --steel-900: #0c0a10;
+    --color-primary: #ff69a0;
+    --color-primary-contrast: #100d14;
+    --color-primary-dark-1: #ff82b0;
+    --color-primary-dark-2: #ff96bd;
+    --color-primary-dark-3: #ffadc9;
+    --color-primary-dark-4: #ffbdd5;
+    --color-primary-dark-5: #ffccde;
+    --color-primary-dark-6: #ffdeeb;
+    --color-primary-dark-7: #fff0f6;
+    --color-primary-light-1: #ff5793;
+    --color-primary-light-2: #f74586;
+    --color-primary-light-3: #ed3b7d;
+    --color-primary-light-4: #ff96bd;
+    --color-primary-light-5: #ff82b0;
+    --color-primary-light-6: #ff69a0;
+    --color-primary-light-7: #ff5793;
+    --color-primary-alpha-10: #ff69a019;
+    --color-primary-alpha-20: #ff69a033;
+    --color-primary-alpha-30: #ff69a04b;
+    --color-primary-alpha-40: #ff69a066;
+    --color-primary-alpha-50: #ff69a080;
+    --color-primary-alpha-60: #ff69a099;
+    --color-primary-alpha-70: #ff69a0b3;
+    --color-primary-alpha-80: #ff69a0cc;
+    --color-primary-alpha-90: #ff69a0e1;
+    --color-body: #151119;
+    --color-text: #f5eaf1;
+    --color-text-dark: #fff4fa;
+    --color-text-light: #e4d4df;
+    --color-text-light-1: #d8c3d1;
+    --color-text-light-2: #cbb5c3;
+    --color-text-light-3: #bca3b3;
+    --color-input-text: #f5eaf1;
+    --color-box-header: #261e2c;
+    --color-box-body: #1b1521;
+    --color-box-body-highlight: #302337;
+    --color-header-wrapper: #19131f;
+    --color-header-wrapper-transparent: #19131f00;
+    --color-menu: #211a27;
+    --color-card: #211a27;
+    --color-input-background: #18121e;
+    --color-input-toggle-background: #302337;
+    --color-input-border: #614657;
+    --color-input-border-hover: #ac718d;
+    --color-button: #392b3e;
+    --color-hover: #392b3e;
+    --color-active: #302337;
+    --color-code-bg: #18121e;
+    --color-markup-code-block: #120e18;
+    --color-markup-code-inline: #302337;
+    --color-footer: #100d14;
+    --color-nav-bg: #100d14;
+    --color-nav-hover-bg: #392b3e;
+    --color-caret: #ff96bd;
+    --color-selection-bg: #71354f;
+    --color-selection-fg: #fff4fa;
+    scrollbar-color: #715767 #151119;
+}
+
+/* The branded header replaces global navigation and unavailable account actions. */
+#navbar,
+a[href^="/user/"],
+.repository .repo-buttons,
+#new-pull-request {
     display: none !important;
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+summary:focus-visible {
+    outline: 2px solid #ff96bd;
+    outline-offset: 3px;
+}
+
+::selection {
+    background: #71354f;
+    color: #fff4fa;
+}
+
+.ui.tabular.menu .active.item,
+.repository .overflow-menu-items > .active.item {
+    border-bottom-color: var(--color-primary) !important;
+    color: var(--color-primary) !important;
+}
+
+.repository.file.list #repo-files-table tr:hover {
+    background: var(--color-box-body-highlight);
 }
 
 .od-banner {
@@ -11,9 +118,10 @@ a[href^="/user/"] {
 }
 
 .od-banner-inner {
-    max-width: 1440px;
+    max-width: 1280px;
+    width: calc(100% - 64px);
     margin: 0 auto;
-    padding: 28px 32px;
+    padding: 28px 0;
     display: flex;
     align-items: center;
     gap: 40px;
@@ -69,6 +177,13 @@ a[href^="/user/"] {
     gap: 9px;
 }
 
+.od-download-links {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 16px;
+}
+
 .od-download {
     display: inline-flex;
     align-items: center;
@@ -117,7 +232,7 @@ a[href^="/user/"] {
 }
 
 @media (max-width: 800px) {
-    .od-banner-inner { flex-wrap: wrap; padding: 22px 20px; gap: 18px; }
+    .od-banner-inner { width: 100%; flex-wrap: wrap; padding: 22px 20px; gap: 18px; }
     .od-brand { flex: 1; }
     .od-description { order: 3; flex-basis: 100%; }
 }

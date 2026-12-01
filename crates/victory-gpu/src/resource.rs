@@ -83,7 +83,7 @@ pub(crate) struct HeapDesc {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ResourceDesc {
     dimension: u32,
     alignment: u64,
@@ -149,7 +149,29 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`victory-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<texture::Texture>> {
+    // Layout is a pure function of the descriptor. Cache metadata only,
+    // never texture bytes or mappings; remaps and content writes need no invalidation.
+    thread_local! {
+        static LAYOUTS: std::cell::RefCell<(std::collections::HashMap<ResourceDesc, Option<std::sync::Arc<texture::Texture>>>,
+            std::collections::VecDeque<ResourceDesc>)> = std::cell::RefCell::new(Default::default());
+    }
+    LAYOUTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(layout) = cache.0.get(desc) { return layout.clone(); }
+        let layout = texture_layout_uncached(desc).map(std::sync::Arc::new);
+        if cache.0.len() == 64 {
+            let oldest = cache.1.pop_front().unwrap();
+            cache.0.remove(&oldest);
+        }
+        cache.1.push_back(*desc);
+        cache.0.insert(*desc, layout.clone());
+        layout
+    })
+}
+
+#[cfg(windows)]
+fn texture_layout_uncached(desc: &ResourceDesc) -> Option<texture::Texture> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -3761,7 +3783,8 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let [plane] = t.planes.as_slice() else { return None };
+    let mut plane = plane.clone();
     let at = r.data() as usize;
     const R32_FLOAT: u32 = 41;
     if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) {
@@ -4096,6 +4119,37 @@ mod tests {
     use super::*;
 
     #[cfg(windows)]
+    #[test]
+    #[ignore = "offline texture layout metadata benchmark"]
+    fn bench_console_layout_cache() {
+        let desc = texture(2048, 2048, 98, 0);
+        let reference = texture_layout(&desc).unwrap();
+        let began = std::time::Instant::now();
+        for _ in 0..10000 { std::hint::black_box(texture_layout_uncached(&desc)); }
+        let uncached = began.elapsed().as_secs_f64() * 100.0;
+        let began = std::time::Instant::now();
+        for _ in 0..10000 { assert!(std::sync::Arc::ptr_eq(&reference, &texture_layout(&desc).unwrap())); }
+        let cached = began.elapsed().as_secs_f64() * 100.0;
+        println!("OD_BENCH console_layout uncached_us={uncached:.3} cached_us={cached:.3}");
+    }
+
+    #[test]
+    fn cached_console_layouts_match_full_descriptors_and_keep_xor_changes_private() {
+        let desc = texture(256, 256, 28, 0);
+        let first = texture_layout(&desc).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &texture_layout(&desc).unwrap()));
+        assert_eq!(*first, texture_layout_uncached(&desc).unwrap());
+        for changed in [ResourceDesc { width: 512, ..desc }, ResourceDesc { format: 98, ..desc },
+            ResourceDesc { mip_levels: 1, ..desc }, ResourceDesc { layout: 1, ..desc }] {
+            let cached = texture_layout(&changed);
+            let actual = texture_layout_uncached(&changed);
+            assert_eq!(cached.as_deref(), actual.as_ref());
+            if let Some(cached) = cached { assert!(!std::sync::Arc::ptr_eq(&first, &cached)); }
+        }
+        for width in 1..130 { texture_layout(&ResourceDesc { width, ..desc }); }
+        assert_eq!(*first, texture_layout_uncached(&desc).unwrap(), "eviction cannot alter in-flight layouts");
+    }
+
     #[test]
     fn fragmented_free_space_cannot_hide_physical_pressure() {
         const MIB: u64 = 1 << 20;

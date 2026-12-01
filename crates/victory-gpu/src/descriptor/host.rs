@@ -4670,12 +4670,11 @@ impl HostHeap {
     /// last few frames before `frame` ([`HostHeap::tabled`]): what it holds
     /// is such a draw's to make.
     pub(crate) fn copied_tabled(&self, index: u32, frame: u64) -> bool {
-        if !self.copied_waits() {
-            return false;
-        }
-        let stamp = self.tabled_stamp(index) & !TABLED_READ;
-        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
-        stamp != 0 && now.wrapping_sub(stamp) & !TABLED_READ <= COPIED_FRAMES
+        self.copied_policy(frame).tabled(index)
+    }
+
+    pub(crate) fn copied_policy(&self, frame: u64) -> CopiedPolicy<'_> {
+        CopiedPolicy { waits: self.copied_waits(), now: (frame as u32).wrapping_add(1) & !TABLED_READ, stamps: &self.tabled }
     }
 
     /// New records the title copied into slots `slots` in `frame` wait for
@@ -6149,6 +6148,24 @@ pub(crate) fn pop_causes() -> [u64; 4] {
 fn quick_mirror() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_MIRROR").is_none_or(|v| v != "0"))
+}
+
+/// Frame and configuration are constant throughout one heap scan. Slot
+/// stamps remain live atomic reads, so concurrent draws are still observed.
+pub(crate) struct CopiedPolicy<'a> {
+    waits: bool,
+    now: u32,
+    stamps: &'a [std::sync::atomic::AtomicU32],
+}
+
+impl CopiedPolicy<'_> {
+    pub(crate) fn waits(&self) -> bool { self.waits }
+
+    pub(crate) fn tabled(&self, index: u32) -> bool {
+        if !self.waits { return false; }
+        let stamp = self.stamps.get(index as usize).map_or(0, |s| s.load(Ordering::Relaxed)) & !TABLED_READ;
+        stamp != 0 && self.now.wrapping_sub(stamp) & !TABLED_READ <= COPIED_FRAMES
+    }
 }
 
 /// The records last seen of a heap, held ([`HostHeap::copied_begin`]).

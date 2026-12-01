@@ -1,12 +1,17 @@
-# One outbound-only build tick. Installed outside the checkout; invoked by Task Scheduler.
-param([Parameter(Mandatory = $true)][string]$ConfigPath, [switch]$Once, [switch]$RetryFailed)
+# One outbound-only build run. Installed outside the checkout; invoked after source publication.
+param([Parameter(Mandatory = $true)][string]$ConfigPath, [switch]$Once, [switch]$RetryFailed, [switch]$WaitForLock)
 $ErrorActionPreference = 'Stop'
 $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
 $root = [IO.Path]::GetFullPath($config.WorkDirectory)
 [IO.Directory]::CreateDirectory($root) | Out-Null
 $lock = $null
-try { $lock = [IO.File]::Open((Join-Path $root 'builder.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
-catch [IO.IOException] { exit 0 }
+while (-not $lock) {
+    try { $lock = [IO.File]::Open((Join-Path $root 'builder.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch [IO.IOException] {
+        if (-not $WaitForLock) { exit 0 }
+        Start-Sleep -Seconds 1
+    }
+}
 $transcript = $false
 function Set-BuildStatus([string]$Revision, [string]$Status, [string]$Description, [string]$Link) {
     try {

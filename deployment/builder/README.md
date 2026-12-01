@@ -13,10 +13,11 @@ a shell, allocate a terminal or forward ports. Git commit signing protects again
 Git server substituting build scripts. This is not an operating-system sandbox;
 code the owner intentionally signs is trusted to run during the build.
 
-The task runs once a minute while the account is signed in. It uses below-normal
-priority and four Cargo jobs. The PC can be locked, but must be on, awake and
-online. Pushes wait in Git history until it returns. No additional build-hosting
-subscription is needed.
+Source publication starts the builder immediately in the publishing console,
+with below-normal priority and four Cargo jobs. There is no polling task or
+periodic PowerShell window. The PC must be on, awake and online when publishing.
+Concurrent publications wait for the active build before checking for remaining
+commits. No additional build-hosting subscription is needed.
 
 ## Publication
 
@@ -38,14 +39,17 @@ version, path, size, hash and notes, while allowing the same paths on a new doma
 
 Keep the watcher, SSH key/config and host pins, DPAPI-protected release key, and Git
 allowed-signers file outside Git. Point the config at the independent builder
-workspace and licensed NVIDIA/Microsoft runtimes. `install.ps1` registers the
-current-user task; it never stores a Windows password or requires elevation.
+workspace and licensed NVIDIA/Microsoft runtimes. `install.ps1` copies the fixed
+watcher and source publisher outside the checkout and removes the old
+`Ocean Drive automatic releases` task. It never stores a Windows password or
+requires elevation. Pass the private config as `-ConfigPath` and the destination
+watcher path as `-InstalledAgent`; keep both in the same private directory.
 Configure commit signing in the publishing checkout so ordinary local commits
 are signed automatically. Another PC needs its public signing key explicitly
 added to the local allowlist before its commits can trigger builds.
 
-Task: `Ocean Drive automatic releases`. Build transcripts and state live in the
-configured builder workspace. Review failures there; they are never included in
+Build transcripts and state live in the configured builder workspace.
+Review failures there; they are never included in
 public packages. Updating the local watcher or resetting a rewritten history is
 an explicit operator action, not something instructed by the remote Git server.
 
@@ -74,7 +78,10 @@ only. It is used solely against Forgejo on loopback; no public API writes or PC
 copy of that token are required. Published releases are immutable.
 
 Publish signed source with `publish-source.ps1 -ConfigPath <private builder config>
--Repository <sanitized public checkout>`. It sends a Git bundle through SSH;
-ordinary HTTPS Git pushes are disabled. The local watcher then notices the new
-revision through its read-only fetch and builds/publishes the release over SSH.
+-Repository <sanitized public checkout>`. Use the installed publisher beside the
+private config and watcher. It sends a Git bundle through SSH; ordinary HTTPS
+Git pushes are disabled. Only after successful source publication does it run
+the installed watcher, which fetches, verifies, builds and publishes the release
+over SSH. The command waits for completion and reports build failures. A failed
+source push never starts a build. `-InstalledAgent` can override the watcher path.
 Never pass the development checkout containing private Git history.

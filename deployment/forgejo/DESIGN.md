@@ -14,5 +14,5 @@ the published release; game files are never included.
 
 The banner uses Forgejo's supported custom header/body template slots, scoped
 CSS and a dedicated asset route. No third-party scripts or image services are
-needed. `/download` serves a publisher-controlled `downloads/latest.zip` alias;
+needed. `/download` redirects to the latest signature-verified Git release ZIP;
 its response must not be cached as an immutable versioned archive.

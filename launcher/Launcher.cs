@@ -36,8 +36,10 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Ocean Drive launcher by SpaYco, with VIctory compatibility runtime")]
 [assembly: AssemblyCompany("SpaYco")]
 [assembly: AssemblyCopyright("SpaYco and upstream contributors; see Credits. GPL-3.0-or-later.")]
-[assembly: AssemblyVersion("0.1.4.0")]
-[assembly: AssemblyFileVersion("0.1.4.0")]
+#if !AUTOMATED_RELEASE
+[assembly: AssemblyVersion("0.1.5.0")]
+[assembly: AssemblyFileVersion("0.1.5.0")]
+#endif
 
 namespace OceanDrive
 {
@@ -2136,6 +2138,10 @@ namespace OceanDrive
             controls.Location = new Point(16, 446); controls.Size = new Size(176, 36);
             controls.Click += delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); };
             sidebar.Controls.Add(controls);
+            Button uploadLogs = Theme.Button("Upload logs", false);
+            uploadLogs.Location = new Point(16, 492); uploadLogs.Size = new Size(176, 36);
+            uploadLogs.Click += delegate { using (UploadLogsForm f = new UploadLogsForm(store, card)) f.ShowDialog(this); };
+            sidebar.Controls.Add(uploadLogs);
             Button creditsButton = Theme.Button("Credits", false);
             creditsButton.Location = new Point(16, 550); creditsButton.Size = new Size(176, 34);
             creditsButton.Click += delegate { ShowCredits(); }; sidebar.Controls.Add(creditsButton);
@@ -2240,7 +2246,7 @@ namespace OceanDrive
             Label feedLabel = Theme.Label("Update feed", Theme.Body, Theme.Text);
             feedLabel.Location = new Point(0, 315); pages[3].Controls.Add(feedLabel);
             feedBox = new TextBox { Location = new Point(0, 343), Size = new Size(684, 26), BackColor = Theme.Panel,
-                ForeColor = Theme.Text, Font = Theme.Body, Text = store.Get("update_feed", Updates.DefaultFeed), AccessibleName = "Trusted HTTPS update feed" };
+                ForeColor = Theme.Text, Font = Theme.Body, Text = Updates.CurrentFeed(store), AccessibleName = "Trusted HTTPS update feed" };
             pages[3].Controls.Add(feedBox);
             Label feedHint = new Label { Text = "Use SpaYco's official feed, or a mirror you trust. The feed controls which software is installed.",
                 Font = Theme.Small, ForeColor = Theme.Dim, Location = new Point(0, 381), Size = new Size(684, 38) };
@@ -2347,6 +2353,17 @@ namespace OceanDrive
             return t;
         }
 
+        void RecoverDomain(string feed, string problem)
+        {
+            if (game != null || loading != null || !Visible) return;
+            using (DomainRecoveryForm form = new DomainRecoveryForm(feed, problem))
+                if (form.ShowDialog(this) == DialogResult.OK)
+                {
+                    store.Set("update_feed", form.Feed); store.Save(); feedBox.Text = form.Feed;
+                    BeginInvoke(new Action(delegate { CheckForUpdates(false); }));
+                }
+        }
+
         void CheckForUpdates(bool quiet)
         {
             if (updateBusy || game != null || loading != null) return;
@@ -2354,36 +2371,34 @@ namespace OceanDrive
             try { Updates.Https(feed); }
             catch (Exception error) { updateStatus.Text = error.Message; return; }
             store.Set("update_feed", feed); store.Save();
-            updateBusy = true;
-            availableUpdate = null;
+            updateBusy = true; availableUpdate = null;
             checkUpdates.Enabled = false; installUpdate.Enabled = false;
             updateStatus.Text = "Checking for a new release...";
             ThreadPool.QueueUserWorkItem(delegate
             {
-                try
+                ReleaseUpdate release = null;
+                Exception failure = null;
+                try { release = Updates.Check(feed); }
+                catch (Exception error) { failure = error; }
+                Ui(delegate
                 {
-                    ReleaseUpdate release = Updates.Check(feed);
-                    Ui(delegate
+                    updateBusy = false; checkUpdates.Enabled = true;
+                    if (failure != null)
                     {
-                        bool newer = new Version(release.version) > new Version(Updates.Version);
-                        availableUpdate = newer ? release : null;
-                        updateVersion.Text = "Installed: " + Updates.Version + (newer ? "  /  Available: " + release.version : "  /  Up to date");
-                        updateStatus.Text = newer ? "A new release is ready. Download it when you are done playing; the launcher will restart after installation."
-                            : "You have the latest version on this feed.";
-                        releaseNotes.Text = string.IsNullOrEmpty(release.notes) ? "No release notes provided." : release.notes.Replace("\n", "\r\n");
-                        installUpdate.Enabled = newer;
-                        if (newer) { navigation[3].Text = "Updates (new)"; if (quiet) status.Text = "Ocean Drive " + release.version + " is available in Updates."; }
-                    });
-                }
-                catch (Exception error)
-                {
-                    string message = error is System.Net.WebException && ((System.Net.WebException)error).Response is System.Net.HttpWebResponse &&
-                        ((System.Net.HttpWebResponse)((System.Net.WebException)error).Response).StatusCode == System.Net.HttpStatusCode.NotFound
-                        ? "No update feed has been published at this address yet. You can keep playing, or enter the published feed URL below."
-                        : "Could not check for updates: " + error.Message + " You can keep playing and try again later.";
-                    Ui(delegate { updateStatus.Text = message; });
-                }
-                finally { Ui(delegate { updateBusy = false; checkUpdates.Enabled = true; }); }
+                        updateStatus.Text = "Could not check for updates: " + failure.Message;
+                        if (failure is System.Net.WebException || failure is TimeoutException)
+                            RecoverDomain(feed, failure.Message);
+                        return;
+                    }
+                    bool newer = new Version(release.version) > new Version(Updates.Version);
+                    availableUpdate = newer ? release : null;
+                    updateVersion.Text = "Installed: " + Updates.Version + (newer ? "  /  Available: " + release.version : "  /  Up to date");
+                    updateStatus.Text = newer ? "A signed release is ready. Download it when you are done playing; the launcher will restart after installation."
+                        : "You have the latest version on this feed.";
+                    releaseNotes.Text = string.IsNullOrEmpty(release.notes) ? "No release notes provided." : release.notes.Replace("\n", "\r\n");
+                    installUpdate.Enabled = newer;
+                    if (newer) { navigation[3].Text = "Updates (new)"; if (quiet) status.Text = "Ocean Drive " + release.version + " is available in Updates."; }
+                });
             });
         }
 
@@ -2422,7 +2437,14 @@ namespace OceanDrive
                     handoff = true;
                     Ui(delegate { updateBusy = false; installingUpdate = false; quitting = true; Close(); });
                 }
-                catch (Exception error) { Ui(delegate { updateStatus.Text = "Update not installed: " + error.Message; }); }
+                catch (Exception error)
+                {
+                    Ui(delegate
+                    {
+                        updateStatus.Text = "Update not installed: " + error.Message;
+                        if (error is System.Net.WebException) RecoverDomain(feedBox.Text.Trim(), error.Message);
+                    });
+                }
                 finally
                 {
                     if (!handoff && stage != null)

@@ -23,7 +23,7 @@ An interrupted installation due to power loss may require extracting the ZIP aga
 
 The default feed is:
 
-https://vps-3a0340d4.vps.ovh.ca/updates/stable.json
+https://oceanport.site/updates/stable.json
 
 The default feed is hosted on the Ocean Drive VPS starting with version 0.1.4.
 The canonical feed is now https://oceanport.site/updates/stable.json . The
@@ -31,9 +31,11 @@ previous default VPS address redirects there, so installed launchers keep workin
 Publish a new feed only after its ZIP is available.
 Until then, the launcher explains that the feed is not published. Changing the
 feed URL on the Updates page supports GitHub, Bunny, R2, or another HTTPS host.
-Only use feeds you trust: HTTPS protects transport, and hashes detect damaged
-downloads; the feed publisher is trusted to supply the correct software. There
-is no independent release-signing key in this version.
+Starting with 0.1.5, the launcher also requires the publisher's RSA signature.
+The private signing key stays on the build PC. A replacement domain must serve
+the same signed release paths; changing a URL cannot substitute another package.
+Connection failures open a dialog where the player can replace just the domain
+and retry, or keep playing. Invalid signatures are rejected.
 
 Download staging and previous-version backups are stored under
 `%LOCALAPPDATA%\OceanDrive\updates`. A failure before installation leaves the
@@ -48,7 +50,8 @@ update folders can be removed when no updater is running and the new build works
 2. Upload the final ZIP to the chosen public HTTPS host. Never upload game files
    or the development checkout's `.git`, logs, shader caches, or credentials.
 3. Run `scripts/new-update-feed.ps1` with `-ZipPath`, `-PackageUrl`, `-OutputPath`,
-   and optionally `-Notes`. It reads the version from the launcher inside the ZIP
+   `-SigningKeyPath` (the local DPAPI-protected RSA key), and optionally `-Notes`.
+   It reads the version from the launcher inside the ZIP
    and calculates the exact archive hash and byte length.
 4. Publish the resulting `stable.json` at the feed address **after** the ZIP is
    available. The JSON can live on Codeberg while the ZIP is hosted elsewhere.
@@ -56,9 +59,24 @@ update folders can be removed when no updater is running and the new build works
    the feed a short cache lifetime so users see a new release promptly.
 5. In a disposable extracted release, check for the newer version and install it.
 
-The feed schema is `version`, `url`, `sha256`, `size` (bytes), and `notes`.
+The feed schema is `version`, `url`, `sha256`, `size` (bytes), `notes` and `signature`.
 The generator never requires an API key. Uploading remains the publisher's step;
 the launcher and source contain no hosting credentials.
+
+## Automatic releases and support
+
+The installed local builder polls `main` over HTTPS once a minute. Only commits
+signed by a locally pinned key may run build scripts. It builds a complete ZIP,
+creates a draft Git release, uploads the ZIP and signed feed, then publishes it.
+The gateway automatically switches `/download` and the update feed to the latest
+completed signed release. No SSH connection, incoming port or remote runner is
+needed on the PC. See [builder setup](../deployment/builder/README.md).
+
+The Upload logs button sends a selected, bounded and redacted diagnostic report
+only after the player clicks Send logs. The destination follows the update
+domain. Reports are private, and storage has a hard 10 GB capacity. When full,
+new reports are refused; existing reports are not silently deleted. See
+[support service](../deployment/support/README.md).
 
 ## Hosting options checked on 1 December 2026
 

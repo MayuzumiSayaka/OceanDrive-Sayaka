@@ -2,11 +2,18 @@
 param(
     [Parameter(Mandatory = $true)][string]$StreamlineDir,
     [string]$OutputDirectory,
-    [string]$ReleaseName = 'OceanDrive-0.1.4-by-SpaYco-windows-x64',
-    [string]$SourceRevision
+    [string]$ReleaseName,
+    [string]$SourceRevision,
+    [string]$ReleaseVersion
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+if (-not $ReleaseVersion) {
+    $ReleaseVersion = if (Test-Path -LiteralPath (Join-Path $repo 'BUILD-VERSION.txt')) {
+        ([IO.File]::ReadAllText((Join-Path $repo 'BUILD-VERSION.txt'))).Trim()
+    } else { '0.1.5' }
+}
+if (-not $ReleaseName) { $ReleaseName = "OceanDrive-$ReleaseVersion-by-SpaYco-windows-x64" }
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repo 'target\releases' }
 if ($ReleaseName -notmatch '^[A-Za-z0-9._-]+$') { throw 'ReleaseName must be a plain folder name.' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
@@ -31,7 +38,7 @@ foreach ($name in $licenses) {
 Push-Location $repo
 $oldFlags = $env:RUSTFLAGS
 try {
-    & (Join-Path $PSScriptRoot 'build-launcher.ps1')
+    & (Join-Path $PSScriptRoot 'build-launcher.ps1') -ReleaseVersion $ReleaseVersion
     $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$repo=. -C target-cpu=x86-64-v3"
     & cargo build --profile dist --locked -p victory --target-dir (Join-Path $repo 'target\dist')
     if ($LASTEXITCODE -ne 0) { throw 'The optimized runtime did not build.' }
@@ -88,7 +95,8 @@ try {
         Copy-Item -LiteralPath (Join-Path $repo $relative) -Destination $dest
     }
     $utf8 = New-Object Text.UTF8Encoding($false)
-    [IO.File]::WriteAllLines((Join-Path $package 'source\SOURCE-MANIFEST.txt'), [string[]]$files, $utf8)
+    [IO.File]::WriteAllText((Join-Path $package 'source\BUILD-VERSION.txt'), $ReleaseVersion, $utf8)
+    [IO.File]::WriteAllLines((Join-Path $package 'source\SOURCE-MANIFEST.txt'), [string[]]@($files + 'BUILD-VERSION.txt'), $utf8)
     New-Item -ItemType Directory -Path (Join-Path $package 'streamline\bin\x64') -Force | Out-Null
     foreach ($name in $dlls) { Copy-Item -LiteralPath (Join-Path $bin $name) -Destination (Join-Path $package 'streamline\bin\x64') }
     foreach ($name in $licenses) { Copy-Item -LiteralPath (Join-Path $streamline $name) -Destination (Join-Path $package (Join-Path 'streamline' $name)) }

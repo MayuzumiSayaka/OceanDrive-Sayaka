@@ -2,16 +2,25 @@
     encode zstd gzip
     header X-Content-Type-Options nosniff
     header Referrer-Policy same-origin
+    handle /api/logs {
+        request_body {
+            max_size 8MiB
+        }
+        reverse_proxy 127.0.0.1:8081 {
+            header_up X-Forwarded-For {remote_host}
+        }
+    }
     handle /assets/ocean-drive/* {
         root * /srv/ocean-drive
         file_server
     }
     handle /download {
-        root * /srv/ocean-drive
-        rewrite * /downloads/latest.zip
-        header Content-Disposition "attachment; filename=OceanDrive-windows-x64.zip"
         header Cache-Control "no-store"
-        file_server
+        reverse_proxy 127.0.0.1:8081
+    }
+    handle /updates/stable.json {
+        header Cache-Control "no-store"
+        reverse_proxy 127.0.0.1:8081
     }
     handle /updates/* {
         root * /srv/ocean-drive
@@ -29,6 +38,7 @@
         file_server
     }
     @home path /
+    header @home Cache-Control "no-store"
     redir @home /SpaYco/OceanDrive 302
     handle {
         reverse_proxy 127.0.0.1:3000

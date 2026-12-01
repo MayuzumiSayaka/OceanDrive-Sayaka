@@ -22,6 +22,7 @@ namespace OceanDrive
         public string sha256 { get; set; }
         public long size { get; set; }
         public string notes { get; set; }
+        public string signature { get; set; }
     }
 
     class UpdatePlan
@@ -35,7 +36,7 @@ namespace OceanDrive
 
     static class Updates
     {
-        public const string DefaultFeed = "https://vps-3a0340d4.vps.ovh.ca/updates/stable.json";
+        public const string DefaultFeed = "https://oceanport.site/updates/stable.json";
         const long MaxArchive = 512L * 1024 * 1024;
         const long MaxExpanded = 1536L * 1024 * 1024;
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 65536 };
@@ -47,6 +48,56 @@ namespace OceanDrive
             if (!Uri.TryCreate(value, UriKind.Absolute, out uri) || uri.Scheme != Uri.UriSchemeHttps || uri.UserInfo.Length > 0)
                 throw new InvalidDataException("Use a public HTTPS address without a username or password.");
             return uri;
+        }
+
+        public static string DomainFeed(string domain)
+        {
+            string value = domain.Trim();
+            if (value.IndexOf("://", StringComparison.Ordinal) < 0) value = "https://" + value;
+            Uri uri = Https(value);
+            if (uri.Query.Length > 0 || uri.Fragment.Length > 0 || (uri.AbsolutePath != "/" && uri.AbsolutePath != "/updates/stable.json"))
+                throw new InvalidDataException("Enter only the domain, such as oceanport.site.");
+            return uri.GetLeftPart(UriPartial.Authority) + "/updates/stable.json";
+        }
+
+        public static string Origin(Store store)
+        {
+            return Https(CurrentFeed(store)).GetLeftPart(UriPartial.Authority);
+        }
+
+        public static string CurrentFeed(Store store)
+        {
+            string feed = store.Get("update_feed", DefaultFeed);
+            return feed == "https://vps-3a0340d4.vps.ovh.ca/updates/stable.json" ||
+                feed == "https://codeberg.org/SpaYco/OceanDrive/raw/branch/main/updates/stable.json" ? DefaultFeed : feed;
+        }
+
+        public static byte[] SigningPayload(ReleaseUpdate release)
+        {
+            return Encoding.UTF8.GetBytes("OceanDrive release v1\n" + release.version + "\n" + release.sha256.ToLowerInvariant() + "\n" +
+                release.size.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\n" + Https(release.url).AbsolutePath + "\n" +
+                (release.notes ?? "").Replace("\r\n", "\n"));
+        }
+
+        public static void VerifySignature(ReleaseUpdate release)
+        {
+            try
+            {
+                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("OceanDrive.UpdatePublicKey"))
+                using (StreamReader reader = new StreamReader(stream))
+                using (RSACryptoServiceProvider rsa = new RSACryptoServiceProvider())
+                {
+                    rsa.PersistKeyInCsp = false;
+                    rsa.FromXmlString(reader.ReadToEnd());
+                    if (!rsa.VerifyData(SigningPayload(release), CryptoConfig.MapNameToOID("SHA256"), Convert.FromBase64String(release.signature ?? "")))
+                        throw new CryptographicException();
+                }
+            }
+            catch (Exception error)
+            {
+                if (!(error is CryptographicException) && !(error is FormatException)) throw;
+                throw new InvalidDataException("This release is not signed by Ocean Drive's trusted publisher. It will not be installed.", error);
+            }
         }
 
         static HttpWebResponse Open(string address)
@@ -85,6 +136,8 @@ namespace OceanDrive
                 Https(release.url);
                 if (!Regex.IsMatch(release.sha256 ?? "", "\\A[0-9a-fA-F]{64}\\z") || release.size <= 0 || release.size > MaxArchive)
                     throw new InvalidDataException("The feed needs the release ZIP's SHA-256 and size (up to 512 MB).");
+                VerifySignature(release);
+                release.url = Https(feed).GetLeftPart(UriPartial.Authority) + Https(release.url).PathAndQuery;
                 return release;
             }
         }

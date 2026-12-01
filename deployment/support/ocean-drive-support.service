@@ -1,0 +1,25 @@
+[Unit]
+Description=Ocean Drive private diagnostic uploads
+After=network.target
+RequiresMountsFor=/var/lib/ocean-drive-logs
+ConditionPathIsMountPoint=/var/lib/ocean-drive-logs
+
+[Service]
+Type=simple
+User=oceandrive-support
+Group=oceandrive-support
+WorkingDirectory=/var/lib/ocean-drive-logs
+ExecStart=/usr/bin/python3 /opt/ocean-drive-support/server.py
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ocean-drive-logs
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

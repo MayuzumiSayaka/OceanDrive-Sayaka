@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory = $true)][string]$ZipPath,
     [Parameter(Mandatory = $true)][string]$PackageUrl,
     [Parameter(Mandatory = $true)][string]$OutputPath,
+    [Parameter(Mandatory = $true)][string]$SigningKeyPath,
     [string]$Notes = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -31,6 +32,15 @@ $feed = [ordered]@{
     size = $zip.Length
     notes = $Notes
 }
+Add-Type -AssemblyName System.Security
+$keyBytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($SigningKeyPath), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+$rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+$rsa.PersistKeyInCsp = $false
+try {
+    $rsa.FromXmlString([Text.Encoding]::UTF8.GetString($keyBytes))
+    $payload = [string]::Join("`n", @('OceanDrive release v1', $feed.version, $feed.sha256, [string]$feed.size, $url.AbsolutePath, $Notes.Replace("`r`n", "`n")))
+    $feed.signature = [Convert]::ToBase64String($rsa.SignData([Text.Encoding]::UTF8.GetBytes($payload), [Security.Cryptography.CryptoConfig]::MapNameToOID('SHA256')))
+} finally { $rsa.Dispose(); [Array]::Clear($keyBytes, 0, $keyBytes.Length) }
 $output = [IO.Path]::GetFullPath($OutputPath)
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($output)) | Out-Null
 [IO.File]::WriteAllText($output, ($feed | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))

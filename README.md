@@ -81,3 +81,14 @@ Source and releases are available at
 https://vps-3a0340d4.vps.ovh.ca/SpaYco/OceanDrive .
 This release changes the default hosting address; game rendering, controls and
 performance settings are unchanged.
+
+## Ocean Drive 0.1.5
+
+Updates require a publisher signature. If the update host cannot be reached,
+the launcher offers a domain replacement dialog. Upload logs sends a selected
+diagnostic report with the player's consent to private storage capped at 10 GB.
+
+Signed pushes to `main` trigger the local Windows builder over outbound HTTPS.
+It publishes a complete source-and-runtime ZIP and automatically updates the
+website download and launcher feed. The server has no login or incoming build
+connection to the PC. See [automatic releases](deployment/builder/README.md).

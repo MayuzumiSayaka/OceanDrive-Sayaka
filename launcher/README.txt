@@ -149,3 +149,12 @@ and publishing the feed; no hosting passwords are included in this package.
 Ocean Drive 0.1.4 uses the self-hosted update feed by default:
 https://vps-3a0340d4.vps.ovh.ca/updates/stable.json
 Source and releases: https://vps-3a0340d4.vps.ovh.ca/SpaYco/OceanDrive
+
+Ocean Drive 0.1.5
+-----------------
+The official site and update host is https://oceanport.site/ . Updates require
+a publisher signature. A connection failure offers a dialog to change just
+the domain, keeping the same update and report paths.
+Upload logs lets you select a run and send a private diagnostic report, with
+optional notes. Common user paths and secret fields are redacted. Nothing is
+sent until you click Send logs. Keep the report ID for follow-up.

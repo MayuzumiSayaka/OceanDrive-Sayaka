@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.IO.Compression;
@@ -40,7 +41,10 @@ namespace OceanDrive
             };
             Button cancel = Theme.Button("Keep playing", false);
             cancel.Location = new Point(24, 263); cancel.Size = new Size(138, 40); cancel.DialogResult = DialogResult.Cancel;
-            Controls.AddRange(new Control[] { title, detail, domain, error, retry, cancel });
+            Button follow = Theme.Button("Follow SpaYco on X", false);
+            follow.Location = new Point(174, 263); follow.Size = new Size(158, 40);
+            follow.Click += delegate { Process.Start(new ProcessStartInfo("https://x.com/SpaYco") { UseShellExecute = true }); };
+            Controls.AddRange(new Control[] { title, detail, domain, error, retry, cancel, follow });
             AcceptButton = retry; CancelButton = cancel;
         }
     }

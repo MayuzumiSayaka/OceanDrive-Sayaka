@@ -158,7 +158,12 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    place: Option<(PlaceOwner, u64)>,
+}
+
+enum PlaceOwner {
+    Heap { _heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap },
+    Shared { _buffer: crate::shared::Buffer },
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4068,7 +4073,20 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.place = Some((PlaceOwner::Heap { _heap: placed.heap }, placed.bias));
+        shadow
+    }
+
+    fn shared(buffer: crate::shared::Buffer, start: u64, len: u64) -> Shadow {
+        // SAFETY: a live resource opened on the title's own bytes.
+        let gpu = unsafe { buffer.buffer.GetGPUVirtualAddress() } + buffer.bias;
+        let bias = buffer.bias;
+        let mut shadow = Shadow::new(buffer.buffer.clone(), start as *mut u8, gpu, start, len);
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        crate::inplace::counted(false, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.place = Some((PlaceOwner::Shared { _buffer: buffer }, bias));
         shadow
     }
 
@@ -6141,6 +6159,7 @@ struct Entry {
     end: u64,
     generation: u64,
     shadow: Option<Arc<Shadow>>,
+    source: Option<crate::shared::Source>,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -6215,6 +6234,10 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_source(resource, start, len, None);
+}
+
+pub(crate) fn register_source(resource: usize, start: u64, len: u64, source: Option<crate::shared::Source>) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     buffers().insert(
         (start, resource),
@@ -6222,6 +6245,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             end: start + len,
             generation: NEXT.fetch_add(1, Ordering::Relaxed),
             shadow: None,
+            source,
         },
     );
 }
@@ -6451,7 +6475,7 @@ fn lookup(address: u64, len: u64, any: bool, hint: Option<&mut IndirectBufferHin
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
-        let shadow = Arc::new(make_registered_shadow(key.0, entry.end - key.0)?);
+        let shadow = Arc::new(make_registered_shadow(key.0, entry.end - key.0, entry.source.as_ref())?);
         if shadow.card.is_some() {
             carded(&shadow);
         }
@@ -6469,7 +6493,7 @@ fn indirect_buffer_hint_preserves_overlap_priority_and_registration_changes() {
     {
         let mut map = buffers();
         for (id, ((start, len), shadow)) in entries.into_iter().zip(copies.iter()).enumerate() {
-            map.insert((start, id), Entry { end: start + len, generation: 0, shadow: Some(shadow.clone()) });
+            map.insert((start, id), Entry { end: start + len, generation: 0, shadow: Some(shadow.clone()), source: None });
         }
     }
     let mut hint = IndirectBufferHint::default();
@@ -6508,7 +6532,7 @@ pub(crate) fn warm_streamed(arrival: crate::streaming::Arrival, budget: usize) -
             break;
         }
         spent += cost;
-        let Some(mut shadow) = make_registered_shadow(key.0, len) else {
+        let Some(mut shadow) = make_registered_shadow(key.0, len, None) else {
             crate::streaming::release_buffer(cost);
             break;
         };
@@ -6538,7 +6562,12 @@ pub(crate) fn warm_streamed(arrival: crate::streaming::Arrival, budget: usize) -
     (spent, installed)
 }
 
-fn make_registered_shadow(start: u64, len: u64) -> Option<Shadow> {
+fn make_registered_shadow(start: u64, len: u64, source: Option<&crate::shared::Source>) -> Option<Shadow> {
+    if let Some(source) = source
+        && let Some(buffer) = crate::shared::Buffer::open(&host()?.device, source)
+    {
+        return Some(Shadow::shared(buffer, start, len));
+    }
     // Rounded up so that views ending in the buffer's last 256 bytes fit.
     // Shaders write some buffers (unordered access), so not upload memory.
     let size = len.next_multiple_of(1 << 16);

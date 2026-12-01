@@ -1009,7 +1009,13 @@ fn place<'a>(
 }
 
 /// Zeroed host memory standing in for GPU memory.
+#[derive(Clone)]
 pub(crate) struct Memory {
+    ptr: NonNull<u8>,
+    owner: std::sync::Arc<MemoryOwner>,
+}
+
+struct MemoryOwner {
     ptr: NonNull<u8>,
     storage: MemoryStorage,
 }
@@ -1080,6 +1086,10 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
 }
 
 impl Memory {
+    fn owned(ptr: NonNull<u8>, storage: MemoryStorage) -> Self {
+        Self { ptr, owner: std::sync::Arc::new(MemoryOwner { ptr, storage }) }
+    }
+
     /// A committed resource's memory: from the title's allocator if the
     /// runtime named one, else our own; zeroed either way.
     fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
@@ -1093,10 +1103,7 @@ impl Memory {
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
-        Ok(Memory {
-            ptr,
-            storage: MemoryStorage::Title { attributes, free },
-        })
+        Ok(Memory::owned(ptr, MemoryStorage::Title { attributes, free }))
     }
 
     /// `size` zeroed bytes aligned to `alignment` (a power of two).
@@ -1110,7 +1117,7 @@ impl Memory {
 
     #[cfg(feature = "diagnostics")]
     fn attributes(&self) -> Option<u64> {
-        match self.storage {
+        match self.owner.storage {
             MemoryStorage::Title { attributes, .. } => Some(attributes),
             _ => None,
         }
@@ -1128,7 +1135,7 @@ impl Memory {
         } else {
             // SAFETY: the size is non-zero.
             let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
-            Memory { ptr, storage: MemoryStorage::Heap(layout) }
+            Memory::owned(ptr, MemoryStorage::Heap(layout))
         };
         // The big ones are named in the log: the memory line counts our own
         // allocations by size, and these are the title's memory given out
@@ -1143,11 +1150,11 @@ impl Memory {
     fn watched(layout: Layout) -> Result<Memory, HRESULT> {
         let bytes = layout.size();
         let ptr = crate::watch::allocate_private_watched(bytes, layout.align()).ok_or(E_OUTOFMEMORY)?;
-        Ok(Memory { ptr, storage: MemoryStorage::Watched })
+        Ok(Memory::owned(ptr, MemoryStorage::Watched))
     }
 }
 
-impl Drop for Memory {
+impl Drop for MemoryOwner {
     fn drop(&mut self) {
         match self.storage {
             MemoryStorage::Title { attributes, free } => free(self.ptr.as_ptr().cast(), attributes),
@@ -3307,6 +3314,20 @@ impl Resource {
             Backing::Address(at) => at,
         }
     }
+
+    #[cfg(windows)]
+    fn shared_source(&self) -> Option<crate::shared::Source> {
+        if !crate::shared::eligible(self.heap.kind, self.desc.dimension, self.desc.flags) {
+            return None;
+        }
+        let memory = match &self.backing {
+            Backing::Committed(memory) => memory.clone(),
+            // SAFETY: the resource retains its parent heap.
+            Backing::Placed { heap, .. } => unsafe { (*heap.cast::<Heap>()).memory.clone() },
+            Backing::Address(_) => return None,
+        };
+        Some(crate::shared::Source::new(memory, self.data() as u64, self.desc.width))
+    }
 }
 
 fn resource<'a>(this: This) -> &'a Resource {
@@ -3368,7 +3389,7 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        crate::shadow::register_source(at, resource.data() as u64, desc.width, resource.shared_source());
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -5312,6 +5333,121 @@ float4 lit() : SV_Target { return 1.0; }
             let covered = read[i / 4 * 256 + i % 4] != 0;
             let drawn = matches!(class, 65 | 129);
             assert_eq!(covered, drawn, "texel {i}, class {class}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn cpu_visible_buffers_share_storage_and_hold_it_after_resource_release() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device13;
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else { return };
+        if host.device.cast::<ID3D12Device13>().is_err() { return; }
+        for kind in [2, 3] {
+            let mut r = std::ptr::null();
+            let properties = HeapProperties { kind, ..PROPERTIES };
+            assert_eq!(create_committed(std::ptr::null(), &properties, 0, &buffer(KIB_64),
+                0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r), S_OK);
+            let at = gpu_address(r);
+            let memory = match &resource(r).backing {
+                Backing::Committed(memory) => std::sync::Arc::downgrade(&memory.owner),
+                _ => unreachable!(),
+            };
+            let shadow = crate::shadow::find(at, KIB_64).expect("CPU-visible buffer");
+            assert!(shadow.in_place(), "heap {kind} should have one allocation");
+            let mut rig = crate::inplace::Rig::new(&host.device).unwrap();
+            // SAFETY: the resource owns the mapped source, and each GPU
+            // operation below waits for its fence before the CPU accesses it.
+            unsafe { (at as *mut u8).write_bytes(7, KIB_64 as usize) };
+            assert_eq!(shadow.update(at as usize, KIB_64 as usize), 0);
+            assert_eq!(rig.fetch(&shadow.buffer, shadow.offset(at), 64).unwrap(), [7; 64]);
+
+            let list = host.new_list().unwrap();
+            shadow.refresh(&list, at, KIB_64);
+            assert_eq!(resource_release(r), 0);
+            assert!(memory.upgrade().is_some(), "recorded commands retain original backing");
+            rig.store(&shadow.buffer, shadow.offset(at) + 16, &[31; 16]).unwrap();
+            // SAFETY: the shadow/list still own the source and store waited.
+            assert_eq!(unsafe { std::slice::from_raw_parts((at + 16) as *const u8, 16) }, [31; 16]);
+            drop(shadow);
+            assert!(memory.upgrade().is_some(), "the list owns its binding until reset");
+            drop(list);
+            assert!(memory.upgrade().is_none(), "no duplicate allocation or retained owner remains");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shared_buffer_import_preserves_suballocation_offsets() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device13;
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else { return };
+        if host.device.cast::<ID3D12Device13>().is_err() { return; }
+        let memory = Memory::new(AllocationInfo { size: KIB_64, alignment: KIB_64 }, true).unwrap();
+        let at = memory.address() + 256;
+        let source = crate::shared::Source::new(memory, at, 1024);
+        let buffer = crate::shared::Buffer::open(&host.device, &source).expect("shared suballocation");
+        assert_eq!(buffer.bias, 256);
+        // SAFETY: the source owns this range and the GPU work waits below.
+        unsafe { (at as *mut u8).write_bytes(23, 1024) };
+        let mut rig = crate::inplace::Rig::new(&host.device).unwrap();
+        assert_eq!(rig.fetch(&buffer.buffer, buffer.bias, 1024).unwrap(), [23; 1024]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shared_section_buffers_keep_recorded_pages_when_title_views_are_remapped() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device13;
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory as mem;
+        let Some(host) = crate::host::host() else { return };
+        if host.device.cast::<ID3D12Device13>().is_err() { return; }
+        extern "system" fn free_view(pointer: *mut c_void, _: u64) {
+            crate::watch::title_memory_unmapping(pointer as usize, KIB_64 as usize);
+            // SAFETY: the last backing owner releases the title's current view.
+            unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: pointer }) };
+        }
+        // SAFETY: the test owns both sections and the mapped views; GPU accesses
+        // are fenced before resources and their retained mappings are dropped.
+        unsafe {
+            let section = || mem::CreateFileMappingW(-1isize as _, std::ptr::null(),
+                mem::PAGE_READWRITE, 0, KIB_64 as u32, std::ptr::null());
+            let (first, second) = (section(), section());
+            assert!(!first.is_null() && !second.is_null());
+            let view = mem::MapViewOfFile(first, mem::FILE_MAP_WRITE, 0, 0, KIB_64 as usize);
+            assert!(!view.Value.is_null());
+            let at = view.Value as u64;
+            crate::inplace::title_memory_view(at as usize, KIB_64 as usize, first as usize, 0);
+            view.Value.cast::<u8>().write_bytes(7, KIB_64 as usize);
+            let memory = Memory::owned(NonNull::new(view.Value.cast()).unwrap(),
+                MemoryStorage::Title { attributes: 0, free: free_view });
+            let mut r = std::ptr::null();
+            assert_eq!(hand_out_resource(buffer(KIB_64), HeapProperties { kind: 2, ..PROPERTIES },
+                0, Backing::Committed(memory), 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r), S_OK);
+            let old = crate::shadow::find(at, KIB_64).unwrap();
+            assert!(old.in_place());
+            {
+                let _changing = crate::watch::title_memory_remapping();
+                crate::watch::title_memory_unmapping(at as usize, KIB_64 as usize);
+                assert_ne!(mem::UnmapViewOfFile(view), 0, "the GPU must not pin the title's own view");
+                let replacement = mem::MapViewOfFileEx(second, mem::FILE_MAP_WRITE, 0, 0,
+                    KIB_64 as usize, at as *const _);
+                assert_eq!(replacement.Value as u64, at);
+                crate::watch::title_memory_remapped(at as usize, KIB_64 as usize);
+                crate::inplace::title_memory_view(at as usize, KIB_64 as usize, second as usize, 0);
+                replacement.Value.cast::<u8>().write_bytes(23, KIB_64 as usize);
+            }
+            let current = crate::shadow::find(at, KIB_64).unwrap();
+            assert!(current.in_place());
+            let mut rig = crate::inplace::Rig::new(&host.device).unwrap();
+            assert_eq!(rig.fetch(&old.buffer, old.offset(at), 64).unwrap(), [7; 64]);
+            assert_eq!(rig.fetch(&current.buffer, current.offset(at), 64).unwrap(), [23; 64]);
+            assert_eq!(resource_release(r), 0);
+            drop((old, current));
+            crate::inplace::title_memory_section_gone(first as usize);
+            crate::inplace::title_memory_section_gone(second as usize);
+            windows_sys::Win32::Foundation::CloseHandle(first);
+            windows_sys::Win32::Foundation::CloseHandle(second);
         }
     }
 

@@ -5061,6 +5061,7 @@ fn late_line(frames: f64) {
     }
     card_steps::log(frames);
     crate::port::log(frames);
+    crate::shared::log();
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);

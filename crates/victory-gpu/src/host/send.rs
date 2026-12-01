@@ -296,10 +296,8 @@ struct Copy {
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
     memories: Vec<Memory>,
-    copies: Vec<Copy>,
-    // Destination offset, upload offset, bytes. Keep one allocation for
-    // the submission, even when it uploads into many small buffers.
-    runs: Vec<(usize, u64, usize)>,
+    // Immutable geometry can be shared by repeated submission layouts.
+    layout: std::sync::Arc<UploadLayout>,
     scatter: Option<NativeScatter>,
 }
 
@@ -447,6 +445,46 @@ fn upload_layout<'a>(dirty: impl IntoIterator<Item = &'a [(usize, usize)]>, limi
     plan
 }
 
+/// Last four layouts on the submission thread, bounded by input range
+/// count. Only geometry is cached; payload bytes and GPU addresses are
+/// always taken from the current submission's retained shadows.
+struct CachedLayout {
+    limit: u64,
+    ranges: Vec<Vec<(usize, usize)>>,
+    plan: std::sync::Arc<UploadLayout>,
+}
+
+#[derive(Default)]
+struct LayoutCache(std::collections::VecDeque<CachedLayout>);
+
+impl LayoutCache {
+    fn get(&mut self, dirty: &[&[(usize, usize)]], limit: u64) -> std::sync::Arc<UploadLayout> {
+        if let Some(index) = self.0.iter().position(|entry| entry.limit == limit
+            && entry.ranges.len() == dirty.len()
+            && entry.ranges.iter().zip(dirty).all(|(a, b)| a.as_slice() == *b)) {
+            let entry = self.0.remove(index).unwrap();
+            let plan = entry.plan.clone();
+            self.0.push_front(entry);
+            LAYOUT_CACHE[0].fetch_add(1, Ordering::Relaxed);
+            return plan;
+        }
+        let plan = std::sync::Arc::new(upload_layout(dirty.iter().copied(), limit));
+        LAYOUT_CACHE[1].fetch_add(1, Ordering::Relaxed);
+        // Avoid retaining a large one-off streaming burst or empty buffers.
+        if dirty.len() <= 4096 && dirty.iter().map(|r| r.len()).sum::<usize>() <= 4096 {
+            if self.0.len() == 4 { self.0.pop_back(); }
+            self.0.push_front(CachedLayout { limit, ranges: dirty.iter().map(|r| r.to_vec()).collect(), plan: plan.clone() });
+        }
+        plan
+    }
+}
+
+thread_local! {
+    static LAYOUTS: std::cell::RefCell<LayoutCache> = std::cell::RefCell::new(LayoutCache::default());
+}
+
+pub(super) static LAYOUT_CACHE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
@@ -571,14 +609,16 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
 fn take_with_limit(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], limit: u64, native: bool) -> Option<Own> {
     let began = std::time::Instant::now();
     let pass = pass(host)?;
-    let UploadLayout { sizes, copies, runs, pairs, run_bytes: total_run_bytes, pair_words: total_pair_words } =
-        upload_layout(dirty.iter().map(|(_, ranges)| ranges.as_slice()), limit);
+    let ranges: Vec<_> = dirty.iter().map(|(_, ranges)| ranges.as_slice()).collect();
+    let layout = LAYOUTS.with(|cache| cache.borrow_mut().get(&ranges, limit));
+    let UploadLayout { sizes, copies, runs, pairs, run_bytes, pair_words } = layout.as_ref();
+    let (total_run_bytes, total_pair_words) = (*run_bytes, *pair_words);
     if sizes.is_empty() {
         return None;
     }
     let layout_done = std::time::Instant::now();
     let mut memories = Vec::with_capacity(sizes.len());
-    for &size in &sizes {
+    for &size in sizes {
         let Some(part) = memory(host, size, limit) else {
             memories.into_iter().for_each(give_back);
             return None;
@@ -587,7 +627,7 @@ fn take_with_limit(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory_done = std::time::Instant::now();
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(runs.len());
-    for copy in &copies {
+    for copy in copies {
         let from = dirty[copy.shadow].0.card_data() as usize;
         let memory = &memories[copy.part];
         moves.extend(runs[copy.runs.clone()].iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
@@ -663,7 +703,7 @@ fn take_with_limit(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(done.duration_since(began).as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memories, copies, runs, scatter })
+    Some(Own { memories, layout, scatter })
 }
 
 impl Own {
@@ -684,12 +724,12 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        for copies in self.copies.chunk_by(|a, b| a.shadow == b.shadow) {
+        for copies in self.layout.copies.chunk_by(|a, b| a.shadow == b.shadow) {
             let shadow = &dirty[copies[0].shadow].0;
             let has_runs = copies.iter().any(|copy| !copy.runs.is_empty());
             let has_pairs = copies.iter().any(|copy| copy.pairs.1 != 0);
             for copy in copies {
-                for &(a, from, n) in &self.runs[copy.runs.clone()] {
+                for &(a, from, n) in &self.layout.runs[copy.runs.clone()] {
                     // SAFETY: live buffers and disjoint bounded payloads.
                     unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memories[copy.part].buffer, from, n as u64) };
                 }
@@ -715,12 +755,12 @@ impl Own {
                 list.ResourceBarrier(&first);
             }
             if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
+                && self.layout.copies.iter().any(|c| c.pairs.1 > 0)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 let mut bound_part = None;
-                for copy in self.copies.iter().filter(|c| c.pairs.1 > 0) {
+                for copy in self.layout.copies.iter().filter(|c| c.pairs.1 > 0) {
                     let shadow = &dirty[copy.shadow].0;
                     let batch = self.scatter.as_ref().and_then(|native| {
                         let batch = &native.parts[copy.part];
@@ -765,6 +805,44 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "offline upload layout cache benchmark"]
+    fn bench_upload_layout_cache() {
+        let ranges: Vec<Vec<(usize, usize)>> = (0..64).map(|i| {
+            (0..32).map(|n| (i * 4096 + n * 128, i * 4096 + n * 128 + 64)).collect()
+        }).collect();
+        let dirty: Vec<_> = ranges.iter().map(Vec::as_slice).collect();
+        let mut cache = LayoutCache::default();
+        let reference = cache.get(&dirty, 16 << 20);
+        let began = std::time::Instant::now();
+        for _ in 0..1000 { std::hint::black_box(upload_layout(dirty.iter().copied(), 16 << 20)); }
+        let uncached = began.elapsed().as_secs_f64() * 1000.0;
+        let began = std::time::Instant::now();
+        for _ in 0..1000 { assert!(std::sync::Arc::ptr_eq(&reference, &cache.get(&dirty, 16 << 20))); }
+        let cached = began.elapsed().as_secs_f64() * 1000.0;
+        println!("OD_BENCH upload_layout ranges=2048 uncached_us={uncached:.2} cached_us={cached:.2}");
+    }
+
+    #[test]
+    fn cached_layouts_match_offsets_limits_and_buffer_order_without_caching_payloads() {
+        let mut cache = LayoutCache::default();
+        let a = [(0, 128), (256, 264)];
+        let b = [(64, 192)];
+        let first = cache.get(&[&a, &b], 256);
+        assert!(std::sync::Arc::ptr_eq(&first, &cache.get(&[&a, &b], 256)));
+        assert!(!std::sync::Arc::ptr_eq(&first, &cache.get(&[&a, &b], 512)));
+        assert!(!std::sync::Arc::ptr_eq(&first, &cache.get(&[&b, &a], 256)));
+        let changed = [(0, 132), (256, 264)];
+        assert!(!std::sync::Arc::ptr_eq(&first, &cache.get(&[&changed, &b], 256)));
+        for i in 0..16 { cache.get(&[&[(i, i + 4)]], 256); }
+        assert_eq!(cache.0.len(), 4);
+        // In-flight submissions retain their immutable plan after eviction.
+        assert_eq!(first.run_bytes + first.pair_words * 4, 264);
+        let huge = vec![(0, 4); 4097];
+        cache.get(&[&huge], 65536);
+        assert_eq!(cache.0.len(), 4);
+    }
 
     #[test]
     fn layout_bounds_single_buffers_and_preserves_every_source_byte() {

@@ -59,7 +59,9 @@ fn bench_submission_preparation() {
             }
             let start = std::time::Instant::now();
             crate::watch::ask_once(&[(source.0, source.0 + source.1)]);
-            Batch::update_spans(ranges.clone(), Vec::new(), true, Vec::new());
+            let mut pending = ranges.clone();
+            if super::journal_prefilter() && super::prefilter_large() { Batch::prefilter_fresh(&mut pending, true); }
+            Batch::update_spans(pending, Vec::new(), true, Vec::new());
             crate::watch::ask_once_end();
             let us = start.elapsed().as_secs_f64() * 1e6;
             // SAFETY: update_spans waits for every worker; target is live.

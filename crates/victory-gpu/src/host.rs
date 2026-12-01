@@ -5134,6 +5134,8 @@ fn late_line(frames: f64) {
                 pool[2] as f64 / (1048576.0 * frames), pool[3] as f64 / (1048576.0 * frames),
                 pool[4] as f64 / 1048576.0, pool[5] as f64 / (1000.0 * frames),
             );
+            let layouts = send::LAYOUT_CACHE.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+            tracing::info!(reused = layouts[0], built = layouts[1], "submission upload layout cache");
             let parts = send::TAKE_PARTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / (1e6 * frames));
             tracing::info!(
                 "submission send preparation per frame: {:.2} ms layout, {:.2} memory acquisition, {:.2} CPU fill, {:.2} scatter preparation",
@@ -11143,6 +11145,13 @@ fn wide_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+// Early serial classification can lose to parallel workers on mixed writes.
+// Keep the large-batch experiment separate from the established small filter.
+fn prefilter_large() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_PREFILTER_LARGE").is_some_and(|v| v == "1"))
+}
+
 impl Batch {
     const SERIAL_REFRESH_LIMIT: usize = 256;
 
@@ -11335,8 +11344,8 @@ impl Batch {
     /// workers. The short shared reads never cover a copy or a blocking lock.
     fn prefilter_fresh(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>, batched: bool) {
         let all = spans.len();
-        if batched && (8..=Self::SERIAL_REFRESH_LIMIT).contains(&all) {
-            let mut fresh = [None; Self::SERIAL_REFRESH_LIMIT];
+        if batched && all >= 8 {
+            let mut fresh = vec![None; all];
             let (mut batches, mut hits) = (0, 0);
             for (ranges, accepted) in spans.chunks(16).zip(fresh.chunks_mut(16)) {
                 let Some(journal) = crate::watch::try_freshness() else { continue };
@@ -11352,7 +11361,10 @@ impl Batch {
             spans.retain(|(shadow, from, to)| {
                 let known = fresh[next];
                 next += 1;
-                !known.unwrap_or_else(|| shadow.nothing_new(*from, *to - *from))
+                // Large flushes retain unknown ranges for parallel updates.
+                // Only a complete journal proof removes work here.
+                !known.unwrap_or_else(|| all <= Self::SERIAL_REFRESH_LIMIT
+                    && shadow.nothing_new(*from, *to - *from))
             });
         } else {
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
@@ -11819,10 +11831,10 @@ impl Batch {
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
         let mut spans = spans;
-        let many = spans.len() > Self::SERIAL_REFRESH_LIMIT;
-        if !many {
+        if spans.len() <= Self::SERIAL_REFRESH_LIMIT || prefilter_large() && journal_prefilter() {
             Self::prefilter_fresh(&mut spans, journal_prefilter());
         }
+        let many = spans.len() > Self::SERIAL_REFRESH_LIMIT;
         let count = spans.len() + split_count;
         let ahead = count > 1 && crate::watch::ask_ahead(
             spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2))
@@ -11982,7 +11994,7 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         let light = crate::watch::light();
-        if light && refreshes.len() <= Self::SERIAL_REFRESH_LIMIT {
+        if light && (refreshes.len() <= Self::SERIAL_REFRESH_LIMIT || prefilter_large() && journal_prefilter()) {
             let started = std::time::Instant::now();
             Self::prefilter_fresh(refreshes, journal_prefilter());
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -14511,7 +14523,7 @@ mod refresh_tests {
     #[test]
     fn batched_refresh_prefilter_keeps_changed_and_uncopied_ranges() {
         let _one = one_submission();
-        const PAGES: usize = 32;
+        const PAGES: usize = 2048;
         let source = title(PAGES * PAGE, false);
         let target = memory(PAGES * PAGE);
         let shadow = Shadow::unbacked(source as u64, target, (PAGES * PAGE) as u64, false);

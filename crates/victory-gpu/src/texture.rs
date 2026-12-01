@@ -2358,7 +2358,14 @@ impl Fingerprint {
         };
         // Take the proof before comparing to the upload's actual bytes.
         // If the read matches, subsequent rechecks can use this revision.
-        let revision = Self::revision(at, len);
+        let revision = Self::revision(at, len).or_else(|| {
+            // One-shot indexed uploads can finish before any buffer or
+            // staged texture has guarded their backing. Establish the same
+            // alias-aware guards here instead of hashing them every frame.
+            // Unknown backing still has no proof and keeps the byte check.
+            crate::watch::writes(start, start.checked_add(bytes)?, true)?;
+            Self::revision(at, len)
+        });
         (fingerprint(at, len) == before)
             .then(|| revision.unwrap_or(Self::Sample(before)))
     }

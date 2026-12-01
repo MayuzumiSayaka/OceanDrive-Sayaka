@@ -7327,9 +7327,8 @@ mod tests {
                     heap.texture_slot_done(slot, write, None);
                 }
                 assert!(heap.texture_slots_due(u64::MAX, 8).0.is_empty());
-                assert!(crate::watch::writes(one, one + crate::watch::PAGE, true).is_some());
-                assert!(crate::watch::writes(two, two + crate::watch::PAGE, true).is_some());
-                let evidence = crate::texture::Fingerprint::revision(two as u64, crate::watch::PAGE as u64).expect("guarded alias evidence");
+                let sampled = crate::texture::Fingerprint::sample_bytes(two as u64, crate::watch::PAGE as u64);
+                let evidence = sampled.recheck(two as u64, crate::watch::PAGE as u64).expect("guarded alias evidence");
                 assert!(!evidence.needs_write_poll());
                 assert_eq!(heap.texture_slots_remapped(1000), 0);
                 // An atomic instruction must use the ordinary fault path,

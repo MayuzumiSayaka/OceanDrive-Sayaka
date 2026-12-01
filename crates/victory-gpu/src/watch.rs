@@ -5748,6 +5748,55 @@ mod tests {
     }
 
     #[test]
+    fn texture_sample_establishes_guards_before_leaving_byte_polling() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use crate::texture::{Fingerprint, SampleRevision};
+
+        const SIZE: usize = 2 * BLOCK;
+        let (section, at, alias) = two_views(SIZE);
+        let sampled = Fingerprint::sample_bytes(at as u64, SIZE as u64);
+        assert!(published_revision(at, SIZE).is_none());
+        let source = sampled.recheck(at as u64, SIZE as u64).expect("unchanged upload");
+        assert!(matches!(source, Fingerprint::Revision(SampleRevision::Guarded(_))));
+        assert!(!source.needs_write_poll());
+        assert_eq!(source.recheck(at as u64, SIZE as u64), Some(source.clone()));
+
+        // A store through another address must invalidate the clean source,
+        // even after it has stopped reading texture bytes every frame.
+        // SAFETY: both views stay mapped, and the guard handles this write.
+        unsafe { (&*((alias + BLOCK + 8) as *const AtomicU8)).fetch_add(1, Ordering::SeqCst) };
+        assert!(source.recheck(at as u64, SIZE as u64).is_none());
+        assert!(sampled.recheck(at as u64, SIZE as u64).is_none(), "guarding must not bless an older upload");
+        let updated = Fingerprint::sample_bytes(at as u64, SIZE as u64)
+            .recheck(at as u64, SIZE as u64).expect("updated upload");
+        assert!(!updated.needs_write_poll());
+
+        title_memory_remapped(alias, SIZE);
+        crate::inplace::title_memory_view(alias, SIZE, section, 0);
+        assert!(updated.recheck(at as u64, SIZE as u64).is_none());
+        drop_views(section, &[at, alias], SIZE);
+    }
+
+    #[test]
+    fn texture_samples_without_backing_records_keep_byte_polling() {
+        use crate::texture::Fingerprint;
+
+        let (section, at, alias) = two_views(BLOCK);
+        for view in [at, alias] {
+            title_memory_remapped(view, BLOCK);
+            crate::inplace::views_gone(view, BLOCK);
+        }
+        let sampled = Fingerprint::sample_bytes(at as u64, BLOCK as u64);
+        let checked = sampled.recheck(at as u64, BLOCK as u64).expect("unchanged upload");
+        assert!(matches!(checked, Fingerprint::Sample(_)));
+        assert!(checked.needs_write_poll());
+        // SAFETY: the unregistered alias is still mapped and writable.
+        unsafe { ((alias + BLOCK / 2) as *mut u8).write_volatile(31) };
+        assert!(checked.recheck(at as u64, BLOCK as u64).is_none());
+        drop_views(section, &[at, alias], BLOCK);
+    }
+
+    #[test]
     fn texture_revision_tracks_writes_through_guarded_aliases() {
         const SIZE: usize = 2 * BLOCK;
         let (section, at, alias) = two_views(SIZE);

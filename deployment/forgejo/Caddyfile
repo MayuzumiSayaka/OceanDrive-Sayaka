@@ -78,7 +78,7 @@
         }
     }
     handle {
-        respond "This site is read-only. Publishing is available only through SSH." 403
+        respond "This action is not available." 403
     }
 }
 

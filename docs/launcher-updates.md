@@ -69,9 +69,8 @@ The installed local builder polls `main` over HTTPS once a minute. Only commits
 signed by a locally pinned key may run build scripts. It builds a complete ZIP,
 creates a draft Git release, uploads the ZIP and signed feed, then publishes it.
 The gateway automatically switches `/download` and the update feed to the latest
-completed signed release. Publication uses restricted outbound SSH. No incoming
-port or remote runner is needed on the PC. Public web login, Git pushes and API
-writes are disabled. See [builder setup](../deployment/builder/README.md).
+completed signed release. Build and publishing configuration is maintained
+privately. See [release builds](../deployment/builder/README.md).
 
 The Upload logs button sends a selected, bounded and redacted diagnostic report
 only after the player clicks Send logs. The destination follows the update

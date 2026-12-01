@@ -165,7 +165,7 @@ def publish_release(identity, commit):
             raise
         release = api("POST", "/releases", {"tag_name": "v" + version, "target_commitish": commit,
                       "name": "Ocean Drive " + version, "draft": True, "prerelease": False,
-                      "body": "Built from signed source " + commit + ". Published through SSH. Includes source and runtimes; no game files."})
+                      "body": "Built from signed source " + commit + ". Includes source and runtimes; no game files."})
     if release["target_commitish"] != commit:
         raise ValueError("Existing release belongs to another source revision")
     if release["draft"]:

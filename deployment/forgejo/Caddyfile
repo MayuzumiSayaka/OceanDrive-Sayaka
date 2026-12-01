@@ -40,8 +40,45 @@
     @home path /
     header @home Cache-Control "no-store"
     redir @home /SpaYco/OceanDrive 302
+    # Anonymous, read-only Git website. Never forward sessions or credentials.
+    @git_discovery {
+        method GET HEAD
+        path /SpaYco/OceanDrive.git/info/refs
+        query service=git-upload-pack
+        not query service=git-receive-pack
+    }
+    handle @git_discovery {
+        reverse_proxy 127.0.0.1:3000 {
+            header_up -Authorization
+            header_up -Cookie
+            header_down -Set-Cookie
+        }
+    }
+    # Smart-HTTP clones use POST for reads; receive-pack is never exposed.
+    @git_fetch {
+        method POST
+        path /SpaYco/OceanDrive.git/git-upload-pack
+    }
+    handle @git_fetch {
+        reverse_proxy 127.0.0.1:3000 {
+            header_up -Authorization
+            header_up -Cookie
+            header_down -Set-Cookie
+        }
+    }
+    @public_read {
+        method GET HEAD
+        path /SpaYco /SpaYco/OceanDrive /SpaYco/OceanDrive/* /assets/* /avatars/* /repo-avatars/* /robots.txt /favicon.ico /api/v1/repos/SpaYco/OceanDrive /api/v1/repos/SpaYco/OceanDrive/*
+    }
+    handle @public_read {
+        reverse_proxy 127.0.0.1:3000 {
+            header_up -Authorization
+            header_up -Cookie
+            header_down -Set-Cookie
+        }
+    }
     handle {
-        reverse_proxy 127.0.0.1:3000
+        respond "This site is read-only. Publishing is available only through SSH." 403
     }
 }
 

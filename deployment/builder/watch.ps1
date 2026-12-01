@@ -9,16 +9,10 @@ try { $lock = [IO.File]::Open((Join-Path $root 'builder.lock'), 'OpenOrCreate', 
 catch [IO.IOException] { exit 0 }
 $transcript = $false
 function Set-BuildStatus([string]$Revision, [string]$Status, [string]$Description, [string]$Link) {
-    $clear = $null
     try {
-        Add-Type -AssemblyName System.Security
-        $clear = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($config.TokenFile),$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
-        $statusHeaders = @{ Authorization = 'token ' + [Text.Encoding]::UTF8.GetString($clear) }
-        Invoke-RestMethod -Method Post -Uri ($config.Site.TrimEnd('/') + '/api/v1/repos/SpaYco/OceanDrive/statuses/' + $Revision) -Headers $statusHeaders -ContentType 'application/json' -Body (@{
-            state=$Status; context='Ocean Drive / Windows release'; description=$Description; target_url=$Link
-        } | ConvertTo-Json) | Out-Null
+        & $config.PythonExe $config.SshClientScript --config $config.SshConfigPath status $Revision $Status $Description $Link
+        if ($LASTEXITCODE -ne 0) { throw 'SSH status update failed.' }
     } catch { Write-Output 'Could not update the website build-status indicator.' }
-    finally { if ($clear) { [Array]::Clear($clear,0,$clear.Length) } }
 }
 try {
     [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
@@ -81,38 +75,12 @@ try {
         $feed = Join-Path $output 'stable.json'
         $url = $config.Site.TrimEnd('/') + '/SpaYco/OceanDrive/releases/download/v' + $version + '/' + $name + '.zip'
         & (Join-Path $repo 'scripts\new-update-feed.ps1') -ZipPath $zip -PackageUrl $url -OutputPath $feed -SigningKeyPath $config.ReleaseSigningKey -Notes ("Automatic build from signed commit " + $commit + '. Includes source and required runtimes; no game files.')
-        # Only the finished artifact is published. Tokens never enter Git or child environments.
-        Add-Type -AssemblyName System.Security
-        $tokenBytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($config.TokenFile),$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
-        try {
-            $headers = @{ Authorization = 'token ' + [Text.Encoding]::UTF8.GetString($tokenBytes) }
-            $api = $config.Site.TrimEnd('/') + '/api/v1/repos/SpaYco/OceanDrive'
-            $existing = $null
-            try { $existing = Invoke-RestMethod -Uri ($api + '/releases/tags/v' + $version) -Headers $headers }
-            catch { if ([int]$_.Exception.Response.StatusCode -ne 404) { throw } }
-            if ($existing -and -not $existing.draft) {
-                if ($existing.target_commitish -ne $commit) { throw 'The version already belongs to another source revision.' }
-                $release = $existing
-            } else {
-                if (-not $existing) {
-                    $release = Invoke-RestMethod -Method Post -Uri ($api + '/releases') -Headers $headers -ContentType 'application/json' -Body (@{
-                        tag_name = 'v' + $version; target_commitish = $commit; name = 'Ocean Drive ' + $version;
-                        draft = $true; prerelease = $false; body = 'Built automatically from signed source ' + $commit + '. Download the complete Windows ZIP below. Source and required runtimes are included.'
-                    } | ConvertTo-Json)
-                } else { $release = $existing }
-                $assets = @($release.assets)
-                foreach ($file in @($zip,$feed)) {
-                    $filename = [IO.Path]::GetFileName($file)
-                    if (-not ($assets | Where-Object name -eq $filename)) {
-                        Invoke-RestMethod -Method Post -Uri ($api + '/releases/' + $release.id + '/assets?name=' + [uri]::EscapeDataString($filename)) -Headers $headers -Form @{ attachment = Get-Item -LiteralPath $file } | Out-Null
-                    }
-                }
-                $release = Invoke-RestMethod -Method Patch -Uri ($api + '/releases/' + $release.id) -Headers $headers -ContentType 'application/json' -Body '{"draft":false}'
-            }
-            Write-Output ("Published " + $release.html_url)
-            Set-BuildStatus $commit 'success' ('Published Ocean Drive ' + $version) $release.html_url
-        } finally { [Array]::Clear($tokenBytes,0,$tokenBytes.Length); $headers = $null }
-        $state.LastCommit = $commit; $state.LastVersion = $version; $state.PendingCommit = ''; $state.PendingVersion = ''
+        # Transfer artifacts through a restricted, host-pinned SSH connection.
+        & $config.PythonExe $config.SshClientScript --config $config.SshConfigPath release $zip $feed $commit
+        if ($LASTEXITCODE -ne 0) { throw 'SSH release publication failed.' }
+        $releaseUrl = $config.Site.TrimEnd('/') + '/SpaYco/OceanDrive/releases/tag/v' + $version
+        Set-BuildStatus $commit 'success' ('Published Ocean Drive ' + $version) $releaseUrl
+        $state.LastCommit = $commit; $state.LastVersion = $version; $state.PendingCommit = ''; $state.PendingVersion = ''; $state.LastFailureParent = ''
         $state | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding utf8
     }
 } catch {

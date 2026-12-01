@@ -1,3 +1,8 @@
+/* Login endpoints are blocked by the server; omit their navigation links too. */
+a[href^="/user/"] {
+    display: none !important;
+}
+
 .od-banner {
     background: #18131d;
     color: #f8edf4;

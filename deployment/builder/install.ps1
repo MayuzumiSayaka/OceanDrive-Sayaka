@@ -13,5 +13,5 @@ $action = New-ScheduledTaskAction -Execute (Join-Path $env:WINDIR 'System32\Wind
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 4) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName 'Ocean Drive automatic releases' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Outbound HTTPS only. Builds locally signed main commits, then publishes signed Windows releases. No PR jobs or inbound access.' -Force | Out-Null
+Register-ScheduledTask -TaskName 'Ocean Drive automatic releases' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Read-only HTTPS fetches; publication through restricted outbound SSH. Builds locally signed main commits. No PR jobs or inbound access.' -Force | Out-Null
 Write-Output 'Registered the current-user release builder. It checks for signed pushes every minute while this Windows account is signed in.'

@@ -25,10 +25,10 @@ third-party scripts, fonts or image services.
 
 ## Publishing the next download
 
-Push signed source to `main`. The outbound-only local Windows builder builds and
+Publish signed source to `main` through the restricted SSH publisher. The local Windows builder builds and
 publishes the next release with its ZIP and signed `stable.json`. The support
-gateway selects the newest completed signed release automatically. No server
-SSH or manual symlink replacement is part of release publication. See
+gateway selects the newest completed signed release automatically. No manual
+symlink replacement is needed. Releases are uploaded over SSH. See
 [builder setup](../builder/README.md) and [gateway setup](../support/README.md).
 
 The feed and latest-download aliases use `Cache-Control: no-store`. Versioned
@@ -40,3 +40,20 @@ files. Release notes stay accessible beside the primary download button.
 Daily server backups already include the custom templates, assets, update feed,
 downloads and private service configuration. Operator credentials and backup
 archives are intentionally excluded from Git and public release packages.
+
+## Public read-only mode
+
+Caddy allows anonymous repository/source/API reads and Smart-HTTP fetches only.
+The Git `upload-pack` POST is a download operation; `receive-pack` and all web/API
+writes are blocked. Login, registration, admin and account endpoints return 403.
+Authorization and Cookie headers are stripped before forwarding, and session
+cookies are not returned. The public UI omits sign-in links. Diagnostic log
+uploads have their own separately bounded support endpoint.
+
+Forgejo also disables internal/password/OpenID/OAuth/reverse-proxy sign-in,
+registration, query-string token authentication, Forgejo Git SSH, Actions and
+package uploads. Its HTTP listener is loopback-only. Existing public API tokens
+were revoked; the replacement publication credential is server-local and used
+only through the forced-command SSH publisher. System administrator SSH remains
+available independently of Forgejo. Read-only mode does not remove the need for
+OS, SSH, Forgejo and Caddy security updates.

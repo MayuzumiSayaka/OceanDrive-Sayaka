@@ -88,7 +88,8 @@ Updates require a publisher signature. If the update host cannot be reached,
 the launcher offers a domain replacement dialog. Upload logs sends a selected
 diagnostic report with the player's consent to private storage capped at 10 GB.
 
-Signed pushes to `main` trigger the local Windows builder over outbound HTTPS.
+Signed source published through SSH triggers the local Windows builder. HTTPS
+access to the site is read-only: no login, Git pushes or release uploads.
 It publishes a complete source-and-runtime ZIP and automatically updates the
 website download and launcher feed. The server has no login or incoming build
 connection to the PC. See [automatic releases](deployment/builder/README.md).

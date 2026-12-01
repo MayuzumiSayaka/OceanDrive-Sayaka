@@ -3,7 +3,8 @@
 Operate mode: extend the existing Forgejo Git interface rather than replacing it.
 The root opens the Ocean Drive repository. A compact banner above Git navigation
 identifies Ocean Drive by SpaYco and provides a direct Windows download and release
-notes. Preserve native source browsing, account access, issues and release pages.
+notes. Preserve native source browsing, issue reading and release pages. Account
+access and all public writes are disabled; only SSH can publish changes.
 
 Inherit the established dark and GTA-pink identity: ink background, light text,
 muted pink attribution, and a single solid-pink download button. Reuse the

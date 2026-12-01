@@ -36,36 +36,6 @@ pub(crate) struct GraphicsState {
     pub(super) samples: DXGI_SAMPLE_DESC,
 }
 
-impl Clone for GraphicsState {
-    /// A copy whose input elements name its own copies of the names.
-    fn clone(&self) -> Self {
-        let names = self.names.clone();
-        let inputs = self
-            .inputs
-            .iter()
-            .zip(&names)
-            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
-                SemanticName: PCSTR(name.as_ptr().cast()),
-                ..*e
-            })
-            .collect();
-        GraphicsState {
-            blend: self.blend,
-            sample_mask: self.sample_mask,
-            rasterizer: self.rasterizer,
-            depth: self.depth,
-            depth_bounds: self.depth_bounds,
-            inputs,
-            names,
-            strip_cut: self.strip_cut,
-            topology: self.topology,
-            targets: self.targets,
-            depth_format: self.depth_format,
-            samples: self.samples,
-        }
-    }
-}
-
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -416,12 +386,11 @@ pub(crate) enum RootReadKind {
     MemoryDirectory,
     HeapStrides,
     TableStrides,
-    ViewAddresses,
 }
 
 impl RootReadKind {
     pub(crate) fn new(slot: u8, srv: bool, tabled: bool, words: &[UserData]) -> Self {
-        use victory_shader::emit::{SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_VIEW_BIAS};
+        use victory_shader::emit::{SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, USER_VIEW_BIAS};
         if !srv {
             return Self::ConstantBuffer;
         }
@@ -429,7 +398,6 @@ impl RootReadKind {
             SLOT_MEMORY => Self::MemoryDirectory,
             SLOT_STRIDES => Self::HeapStrides,
             SLOT_TABLE_STRIDES => Self::TableStrides,
-            SLOT_VIEW_ADDRESSES => Self::ViewAddresses,
             _ if words.iter().any(|u| u.slot == slot && u.root == RootType::Other(victory_shader::emit::USER_ROOT_PAGE_BIAS)) => Self::PagedShaderResource { tabled },
             _ => Self::ShaderResource {
                 tabled,
@@ -649,7 +617,6 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
-                            || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
                     let srv = kind == D3D12_ROOT_PARAMETER_TYPE_SRV;

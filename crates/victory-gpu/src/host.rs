@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -438,29 +438,6 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
-/// Request the local reservation offered by Windows. This is a working-set
-/// hint, not an allocation or permission to exceed the reported budget.
-fn reserve_video_memory(adapter: &IDXGIAdapter3) {
-    if !crate::toggled!("VICTORY_VRAM_RESERVE") { return; }
-    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-    // SAFETY: a live adapter and an output structure of the required type.
-    if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err() {
-        return;
-    }
-    let want = info.AvailableForReservation.min(info.Budget);
-    if want == info.CurrentReservation || (want > info.CurrentReservation && want - info.CurrentReservation < 64 << 20) {
-        return;
-    }
-    // SAFETY: the requested reservation is within DXGI's reported allowance.
-    match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want) } {
-        Ok(()) => tracing::info!(reserved_mb = want >> 20, "local video memory reservation"),
-        Err(error) => {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| tracing::warn!(%error, "local video memory reservation refused"));
-        }
-    }
-}
-
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
@@ -492,24 +469,7 @@ fn sweep() {
                 "retired buffers released under host memory pressure");
         }
     }
-    let memory = host().and_then(|h| {
-        if let Some(adapter) = &h.adapter { reserve_video_memory(adapter); }
-        h.video_memory()
-    });
-    if memory.is_some_and(|[budget, used, ..]| used > budget / 10 * 9) {
-        let freed = {
-            let mut spare = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner());
-            spare.trim_oldest(0)
-        };
-        let count = freed.len() as u64;
-        let bytes: u64 = freed.iter().map(|(_, bytes)| *bytes).sum();
-        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-        drop(freed);
-    }
-    crate::pool::room(memory);
+    crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -1299,7 +1259,6 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        if let Some(adapter) = &adapter { reserve_video_memory(adapter); }
         tracing::info!(software, "host D3D12 device ready");
         Ok(Host {
             device,
@@ -2475,7 +2434,6 @@ struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
-    card: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2580,7 +2538,6 @@ impl<T> Spare<T> {
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
-    #[cfg(test)]
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
         if self.bytes + size > most {
             return Some(thing);
@@ -2593,57 +2550,6 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
-
-/// Card-local chunks have a separate pool so a CPU upload allocation is never
-/// mistaken for a GPU upload allocation when the placement policy changes.
-static SPARE_CARD: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
-static CARD_SCRATCH_DISABLED: AtomicBool = AtomicBool::new(false);
-static CARD_CHUNK_WINDOW: AtomicU64 = AtomicU64::new(0);
-static CARD_CHUNKS_MADE: AtomicU64 = AtomicU64::new(0);
-
-fn scratch_spare_limit(card: bool) -> u64 {
-    static CARD: OnceLock<u64> = OnceLock::new();
-    static CPU: OnceLock<u64> = OnceLock::new();
-    *(if card { &CARD } else { &CPU }).get_or_init(|| {
-        let switch = if card { "VICTORY_SCRATCH_CARD_SPARE_MB" } else { "VICTORY_SCRATCH_SPARE_MB" };
-        if let Some(mb) = std::env::var(switch).ok().and_then(|v| v.parse::<u64>().ok()) {
-            return mb.saturating_mul(1 << 20);
-        }
-        if card {
-            let budget = host().and_then(|h| h.video_memory()).map_or(0, |[budget, ..]| budget);
-            (budget / 16).clamp(256 << 20, 1 << 30)
-        } else if keep_freed() && !crate::residency::limited_host_ram() {
-            SPARE_KEPT
-        } else {
-            SPARE_MOST
-        }
-    })
-}
-
-fn scratch_card(host: &Host) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let requested = std::env::var("VICTORY_SCRATCH_CARD").ok();
-        let big = host.video_memory().is_some_and(|[budget, ..]| budget >= 9 << 30);
-        let enabled = match requested.as_deref() { Some("0") => false, Some("1") => true, _ => big };
-        enabled && host.mapped_card_memory()
-    }) && !CARD_SCRATCH_DISABLED.load(Ordering::Relaxed)
-}
-
-/// Stop allocation churn rather than repeatedly stalling in driver residency.
-fn note_card_chunk() {
-    let now = now_us();
-    let began = CARD_CHUNK_WINDOW.load(Ordering::Relaxed);
-    if now.saturating_sub(began) > 10_000_000 {
-        CARD_CHUNK_WINDOW.store(now, Ordering::Relaxed);
-        CARD_CHUNKS_MADE.store(0, Ordering::Relaxed);
-    }
-    if CARD_CHUNKS_MADE.fetch_add(1, Ordering::Relaxed) >= 1000
-        && !CARD_SCRATCH_DISABLED.swap(true, Ordering::Relaxed)
-    {
-        tracing::warn!("card scratch allocation churn; new chunks use CPU upload memory");
-    }
-}
 
 /// Whether [`HostList`] scratch chunks use CPU write-back (`L0`) memory
 /// instead of write-combined upload memory (on by default;
@@ -2658,28 +2564,7 @@ fn scratch_wb() -> bool {
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    let card = scratch_card(host);
-    let spare = if card { &SPARE_CARD } else { &SPARE };
     if scratch_pool()
-        && let Some(chunk) = spare.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
-    }
-    // Leave room for textures and meshes. This query is only on a pool miss.
-    let room = card && host.video_memory().is_some_and(|[budget, used, ..]| {
-        used.saturating_add(size).saturating_add(256 << 20) < budget / 10 * 9
-    });
-    let made = if room { host.mapped_card_buffer(size, false) } else { None };
-    if room && made.is_none() {
-        CARD_SCRATCH_DISABLED.store(true, Ordering::Relaxed);
-        tracing::warn!("card scratch allocation failed; new chunks use CPU upload memory");
-    }
-    let card = made.is_some();
-    if card { note_card_chunk(); }
-    if !card && scratch_pool()
         && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
@@ -2687,72 +2572,78 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = made.or_else(|| {
-        if scratch_wb() { host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size)) }
-        else { host.upload_buffer(size) }
-    })?;
-    name(&buffer, || if card { "list scratch in card memory".into() } else { "list scratch".into() });
+    let (buffer, data) = if scratch_wb() {
+        host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?
+    } else {
+        host.upload_buffer(size)?
+    };
+    name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    Some(Chunk { buffer, data: data as usize, gpu, card })
+    Some(Chunk {
+        buffer,
+        data: data as usize,
+        gpu,
+    })
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
-    if chunks.is_empty() { return; }
-    let cpu_limit = scratch_spare_limit(false);
-    let card_limit = scratch_spare_limit(true);
+    if chunks.is_empty() {
+        return;
+    }
     let mut freed = Vec::new();
     {
-        let mut cpu = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut card = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let limit = if chunk.card { card_limit } else { cpu_limit };
-            if scratch_pool() && size <= limit {
-                let spare = if chunk.card { &mut *card } else { &mut *cpu };
-                spare.bytes += size;
-                spare.kept.push((chunk, size));
-                ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                // Preserve recently used sizes instead of rejecting every new
-                // size while old, unused sizes occupy the pool.
-                for (old, bytes) in spare.trim_oldest(limit) {
-                    ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-                    freed.push(old);
-                }
+            let back = if scratch_pool() {
+                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+                    SPARE_KEPT
+                } else {
+                    SPARE_MOST
+                };
+                spare.give(chunk, size, limit)
             } else {
-                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                freed.push(chunk);
+                Some(chunk)
+            };
+            match back {
+                None => {
+                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
+                }
+                Some(chunk) => {
+                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                    freed.push(chunk);
+                }
             }
         }
     }
+    // Freed outside the lock.
     drop(freed);
 }
 
-/// Only idle chunks are released; submitted lists keep their allocations.
+/// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
-    for pool in [&SPARE, &SPARE_CARD] {
-        let freed = {
-            let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
-            spare.bytes = 0;
-            std::mem::take(&mut spare.kept)
-        };
-        let count = freed.len() as u64;
-        let bytes: u64 = freed.iter().map(|(_, size)| *size).sum();
-        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-        drop(freed);
-    }
+    let freed: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            return;
+        }
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
+    let count = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    drop(freed);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -13706,8 +13597,10 @@ impl Host {
         }
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
-        // has the moment. Reservations remain working-set hints; the
-        // current system budget still governs allocation policy.
+        // has the moment. (It fell from 11,242 MB to some 10,300 MB with
+        // the first world frame in runs 179 to 185, and the memory line,
+        // seconds later, was the first to show it. We reserve nothing
+        // and make the swap chain once, at the start.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -13730,7 +13623,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved.
+    /// is reserved (the layer reserves none).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -13756,7 +13649,7 @@ impl Host {
             return;
         };
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
             when,
             own[0] >> 20,
             own[1] >> 20,

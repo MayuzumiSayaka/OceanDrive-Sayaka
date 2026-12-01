@@ -37,7 +37,6 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<Arc<HostPipeline>>>,
-    completion: Completion,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -181,7 +180,6 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made,
-            completion: Completion::default(),
             key,
             used: AtomicBool::new(false),
         }
@@ -192,17 +190,15 @@ impl Pending {
     }
 
     fn make(&self) {
-        let mut published = false;
         self.made.get_or_init(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref()).map(Arc::new);
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            published = true;
             made
         });
-        if published {
-            self.completion.notify();
-        }
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
     }
 }
 
@@ -241,30 +237,8 @@ pub(crate) fn hashes(p: &Pending) -> String {
     hashes.join("+")
 }
 
-/// Only wake threads waiting for this pipeline, rather than all pipeline waiters.
-#[derive(Default)]
-struct Completion {
-    lock: Mutex<()>,
-    done: Condvar,
-}
-
-impl Completion {
-    fn notify(&self) {
-        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.done.notify_all();
-    }
-
-    fn wait(&self, started: Instant, budget: Duration, mut made: impl FnMut() -> bool) {
-        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !made() {
-            let rest = budget.saturating_sub(started.elapsed());
-            if rest.is_zero() {
-                break;
-            }
-            held = self.done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-        }
-    }
-}
+/// Signalled whenever a worker has made a pipeline.
+static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -330,26 +304,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_deref()
 }
 
-/// The host pipeline if it is made; otherwise queues it (on first use) and
-/// returns `None` at once, for a draw that has another pipeline to fall back
-/// on meanwhile.
-pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if p.left_out.is_some() {
-        return None;
-    }
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
-    }
-    match p.made.get() {
-        Some(made) => made.as_deref(),
-        None => {
-            start(p, REQUESTED);
-            None
-        }
-    }
-}
-
-
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
@@ -414,7 +368,16 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    p.completion.wait(started, left, || p.made.get().is_some());
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let rest = left.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
     let waited = started.elapsed().min(left);
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(

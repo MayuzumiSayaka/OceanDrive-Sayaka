@@ -37,10 +37,9 @@ foreach ($name in $licenses) {
 }
 Push-Location $repo
 $oldFlags = $env:RUSTFLAGS
-$oldEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
     & (Join-Path $PSScriptRoot 'build-launcher.ps1') -ReleaseVersion $ReleaseVersion
-    $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$($env:USERPROFILE)=~", "--remap-path-prefix=$repo=.", "-C", "target-cpu=x86-64-v3") -join [char]31
+    $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$repo=. -C target-cpu=x86-64-v3"
     & cargo build --profile dist --locked -p victory --target-dir (Join-Path $repo 'target\dist')
     if ($LASTEXITCODE -ne 0) { throw 'The optimized runtime did not build.' }
     # Remapped compiler paths do not cover env!(CARGO_MANIFEST_DIR); scan the
@@ -147,6 +146,5 @@ try {
     Get-FileHash -LiteralPath $zip -Algorithm SHA256
 } finally {
     $env:RUSTFLAGS = $oldFlags
-    $env:CARGO_ENCODED_RUSTFLAGS = $oldEncodedFlags
     Pop-Location
 }

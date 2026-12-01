@@ -192,26 +192,11 @@ enum Console {
     SeriesS,
 }
 
-/// Use the same persistent driver cache for warm-up and gameplay.
-#[cfg(windows)]
-fn configure_amd_driver_cache() {
-    if std::env::var_os("AMD_SHADER_DISK_CACHE_PATH").is_some() {
-        return;
-    }
-    let Ok(config) = victory_core::Config::load() else { return; };
-    let Ok(path) = config.cache_subdir("driver-cache") else { return; };
-    // Startup runs before any worker or driver is created.
-    unsafe { std::env::set_var("AMD_SHADER_DISK_CACHE_PATH", &path); }
-    tracing::info!(dir = %path.display(), "persistent AMD driver cache");
-}
-
 fn main() -> Result<()> {
     // Before anything uses Direct3D 12: the Agility SDK version it reads (agility.rs).
     #[cfg(windows)]
     agility::match_d3d12_core();
     victory_core::logging::init("info");
-    #[cfg(windows)]
-    configure_amd_driver_cache();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

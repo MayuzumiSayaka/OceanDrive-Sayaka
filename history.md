@@ -1,16 +1,5 @@
 # Ocean Drive history
 
-## Unreleased: upstream integration
-
-Added per-pipeline wakeups, 64 KiB fallback reads, dynamic descriptor addresses,
-sample-mask rendering for object-detail fades and matching replay variants,
-a shared persistent AMD driver-cache path, budgeted GPU-upload scratch pools,
-DXGI working-set reservations, mutation-aware geometry lookups, idle alias
-reclamation and AVX2/FMA convolution arithmetic. Shared-memory and paged-root
-changes are retained. AMD compiler serialization is optional; driver access
-violations are not caught or hidden. See [integration scope](docs/upstream-integration.md)
-for upstream credits, controls and exclusions. FPS gains remain unmeasured.
-
 ## Ocean Drive 0.1.1
 
 Integrated Foxhound v0.8.2 (7281175): NVIDIA float lowering, water tile lighting, terrain UAV backing, particle shader translation, batched card comparisons and guards, split submissions, deferred slot writes, texture-pool packing, DLSS override handling, ocean height read-back, Sony HID controllers, keep-awake support and Wine pipeline-library initialization.

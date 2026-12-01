@@ -29,10 +29,6 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// Table of 64-bit title addresses (`[lo, hi]` `u32` pairs, [`SLOT_STRIDES_COUNT`]
-/// entries) by view-heap slot: used when a shader reads a buffer descriptor's
-/// address from a table or heap at a dynamic offset ([`lower::Lower::dynamic_view_address`]).
-pub const SLOT_VIEW_ADDRESSES: u8 = 251;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -106,13 +102,6 @@ pub const USER_ROOT_PAGE_BIAS: u32 = 0x110;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
-/// `RootType::Other` code of a user-data dword the host sets at a draw of a
-/// pixel program translated for the console's sample mask
-/// ([`super::with_pixel_mask`]): bit `i` set when pixel `i` of each 2x2 quad
-/// is drawn (`i` = x & 1 | (y & 1) << 1 in render-target pixels). The
-/// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
-/// one sample keeps a pixel when its sample 0 bit is set.
-pub const USER_PIXEL_MASK: u32 = 0x108;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

@@ -440,11 +440,9 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     let kept = play::find(folder)?.with_file_name("containers");
     std::fs::create_dir_all(&kept)?;
     std::fs::create_dir_all(into)?;
-    // (A version under the sample mask is of the same container.)
-    let container = |hash: &'_ str| hash.strip_suffix(play::MASKED).unwrap_or(hash).to_owned();
-    let mut missing: std::collections::HashSet<String> = wanted
+    let mut missing: std::collections::HashSet<&str> = wanted
         .iter()
-        .map(|w| container(&w.1))
+        .map(|w| w.1.as_str())
         .filter(|h| !kept.join(format!("{h}.cdxil")).exists())
         .collect();
     if !missing.is_empty() {
@@ -483,12 +481,8 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
             s.spawn(|| {
                 while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let name = container(hash);
-                    let Ok(bytes) = std::fs::read(kept.join(format!("{name}.cdxil"))) else { continue };
-                    // As gameplay does: keep the sample-mask variant separate.
-                    let translate = || victory_shader::emit::translate(&bytes);
-                    let translated = if name == *hash { translate() } else { victory_shader::emit::with_pixel_mask(translate) };
-                    match translated {
+                    let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
+                    match victory_shader::emit::translate(&bytes) {
                         Ok(t) => {
                             if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {
                                 done.fetch_add(1, Ordering::Relaxed);

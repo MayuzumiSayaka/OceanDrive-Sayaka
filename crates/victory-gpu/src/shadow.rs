@@ -4003,49 +4003,16 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        static BUDGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let budget = *BUDGET.get_or_init(|| std::env::var("VICTORY_WINDOW_BUDGET_MB").ok()
-            .and_then(|v| v.parse::<u64>().ok()).map(|mb| mb.saturating_mul(1 << 20)));
-        // Several lookup keys may name one copy. Count those references once
-        // so aliases neither inflate the budget nor make idle copies immortal.
-        let mut copies: std::collections::HashMap<usize, (usize, u64, u64)> = std::collections::HashMap::new();
-        for copy in map.values() {
-            let key = Arc::as_ptr(copy) as usize;
-            let entry = copies.entry(key).or_insert((0, copy.len, copy.used.load(Ordering::Relaxed)));
-            entry.0 += 1;
-        }
-        let mut bytes: u64 = copies.values().map(|c| c.1).sum();
-        let mut candidates: Vec<(usize, u64, u64, bool)> = map.values().filter_map(|copy| {
-            let key = Arc::as_ptr(copy) as usize;
-            let &(aliases, len, used) = copies.get(&key)?;
-            if Arc::strong_count(copy) != aliases || crate::host::references(&copy.buffer) != 1 {
-                return None;
-            }
-            let idle = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
-            let budget_idle = budget.is_some_and(|limit| bytes > limit)
-                && crate::host::long_ago(used, 0, IDLE_FRAMES);
-            (idle || budget_idle).then_some((key, len, used, idle))
-        }).collect();
-        candidates.sort_unstable_by_key(|c| (c.2, c.0));
-        candidates.dedup_by_key(|c| c.0);
-        let mut selected = std::collections::HashSet::new();
-        for (key, len, _, idle) in candidates {
-            if idle || budget.is_some_and(|limit| bytes > limit) {
-                selected.insert(key);
-                bytes = bytes.saturating_sub(len);
-            }
-        }
-        let keys: Vec<_> = map.iter().filter(|(_, copy)| selected.contains(&(Arc::as_ptr(copy) as usize)))
-            .map(|(key, _)| *key).collect();
-        let mut gone = Vec::with_capacity(selected.len());
-        for key in keys {
-            if let Some(copy) = map.remove(&key)
-                && selected.remove(&(Arc::as_ptr(&copy) as usize))
-            {
-                gone.push(copy);
-            }
-        }
-        gone
+        let idle: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, s)| {
+                Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::references(&s.buffer) == 1
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5534,7 +5501,7 @@ impl Shadow {
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
-            /// A batch of title memory, as read.
+            /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
             static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -5552,46 +5519,41 @@ impl Shadow {
         let mut stat_runs = 0u64;
         TITLE.with_borrow_mut(|title| {
             RUNS.with_borrow_mut(|runs| {
-                const CHUNK: usize = 64 << 10;
-                title.resize(CHUNK, 0);
+                title.resize(PAGE, 0);
                 let mut at = from;
                 while at < to {
-                    let batch_start = at;
-                    let batch_end = at.saturating_add(CHUNK).min(to);
-                    // The reader preserves zero-filled holes within a batch.
-                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, batch_end - at, false);
-                    while at < batch_end {
-                        let n = (PAGE - at % PAGE).min(batch_end - at);
-                        let title = &title[at - batch_start..at - batch_start + n];
-                        // SAFETY: inside the mapping of the copy's CPU side, which
-                        // nothing else reads or writes there (the card copies from
-                        // it): no shader's range holds it, and the parts of a
-                        // refresh lie apart.
-                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                        let was = crate::host::upcheck::on().then(|| held.to_vec());
-                        if whole {
-                            runs.clear();
-                            runs.push((0, n));
-                        } else {
-                            word_runs_into(at, held, title, runs);
-                        }
-                        for &(a, len) in runs.iter() {
-                            held[a..a + len].copy_from_slice(&title[a..a + len]);
-                        }
-                        self.changed_runs(at - start, runs);
-                        self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
-                        if let Some(was) = was {
-                            crate::host::upcheck::note(self.id, at - start, &was, held);
-                        }
-                        stat_checked += n as u64;
-                        if runs.is_empty() {
-                            stat_unchanged += n as u64;
-                        } else {
-                            stat_copied += runs.iter().map(|r| r.1 as u64).sum::<u64>();
-                            stat_runs += runs.len() as u64;
-                        }
-                        at += n;
+                    let n = (PAGE - at % PAGE).min(to - at);
+                    let title = &mut title[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there (the card copies from
+                    // it): no shader's range holds it, and the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                    let was = crate::host::upcheck::on().then(|| held.to_vec());
+                    if whole {
+                        runs.clear();
+                        runs.push((0, n));
+                    } else {
+                        word_runs_into(at, held, title, runs);
                     }
+                    for &(a, len) in runs.iter() {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    }
+                    self.changed_runs(at - start, runs);
+                    self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                    if let Some(was) = was {
+                        crate::host::upcheck::note(self.id, at - start, &was, held);
+                    }
+                    stat_checked += n as u64;
+                    if runs.is_empty() {
+                        stat_unchanged += n as u64;
+                    } else {
+                        stat_copied += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                        stat_runs += runs.len() as u64;
+                    }
+                    at += n;
                 }
             });
         });

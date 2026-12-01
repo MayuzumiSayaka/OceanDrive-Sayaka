@@ -529,8 +529,6 @@ fn recent_argument_copies(first: &ArgumentCopy) -> [Option<ArgumentCopy>; INDIRE
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
-    /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
-    sample_mask: Option<u64>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -592,8 +590,6 @@ pub(crate) struct State {
     /// Physical input-assembler bindings in this host recording.
     host_vertex: [D3D12_VERTEX_BUFFER_VIEW; 32],
     host_vertex_count: usize,
-    vertex_buffers: [crate::shadow::IndirectBufferHint; 32],
-    index_buffer: crate::shadow::IndirectBufferHint,
     host_index: Option<D3D12_INDEX_BUFFER_VIEW>,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
@@ -1483,14 +1479,11 @@ impl State {
             crate::descriptor::release_dynamic_batch(self.dynamic.drain(..));
         }
         self.pipeline = pipeline as usize;
-        self.sample_mask = None;
         self.heaps = [0; 2];
         self.graphics.clear();
         self.compute.clear();
         self.vertex = Default::default();
         self.index = IndexView::default();
-        self.vertex_buffers = std::array::from_fn(|_| Default::default());
-        self.index_buffer = Default::default();
         self.targets.clear();
         self.depth = 0;
         self.depth_state = 0;
@@ -1548,31 +1541,6 @@ impl State {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
-    }
-
-    /// `OMSetSampleMaskX(mask)`: the mask later draws are made under
-    /// ([`State::pixel_mask`]).
-    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
-        self.sample_mask = (mask != u64::MAX).then_some(mask);
-    }
-
-    fn bound_pipeline(&self) -> Option<&'static HostPipeline> {
-        let plain = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        if !plain.compute && self.pixel_mask().is_some() {
-            crate::pipeline::host_pipeline_masked(self.pipeline as This).or(Some(plain))
-        } else {
-            Some(plain)
-        }
-    }
-
-    /// The pixels of each 2x2 quad the sample mask keeps, as the masked
-    /// pixel shaders read them (`victory_shader::emit::USER_PIXEL_MASK`):
-    /// bit `i` is sample 0 of pixel `i` (16 mask bits a pixel). `None` when
-    /// it keeps all four.
-    fn pixel_mask(&self) -> Option<u32> {
-        let mask = self.sample_mask?;
-        let pixels = (0..4).fold(0, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
-        (pixels != 0xf).then_some(pixels)
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -1916,9 +1884,6 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
-        if kind == victory_shader::emit::USER_PIXEL_MASK {
-            return self.pixel_mask().unwrap_or(0xf);
-        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -2046,7 +2011,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return None;
         }
-        let p = self.bound_pipeline()?;
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return None;
@@ -2076,7 +2041,7 @@ impl State {
             if v.address == 0 || v.size == 0 {
                 continue;
             }
-            let Some(shadow) = self.vertex_buffers[slot].find(v.address, u64::from(v.size)) else {
+            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
             shadow.streamed_geometry(v.address, u64::from(v.size));
@@ -2104,7 +2069,7 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = self.index_buffer.find(v.address, u64::from(v.size)) else {
+            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return None;
             };
             shadow.streamed_geometry(v.address, u64::from(v.size));
@@ -2392,7 +2357,6 @@ impl State {
                                 once!("a shader picks buffers from a view heap that is not set");
                                 None
                             }),
-                            RootReadKind::ViewAddresses => self.heap_addresses(list),
                             RootReadKind::TableStrides => self.heap_strides(list).or_else(|| {
                                 once!("a shader inspects table view kinds without a view heap set");
                                 None
@@ -2834,24 +2798,6 @@ impl State {
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
-        {
-            list.keep(buffer);
-        }
-        Some(gpu)
-    }
-
-    fn heap_addresses(&self, list: &HostList) -> Option<u64> {
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
-        let host = heap.host()?;
-        let gpu = host.addresses_gpu()?;
-        // Tag bit 2 (distinct from `heap_buffers`'s `| 1` and `heap_strides`'s `| 2`).
-        if list.first_use(gpu as usize | 4)
-            && let Some(buffer) = host.addresses_buffer()
         {
             list.keep(buffer);
         }
@@ -4152,7 +4098,7 @@ impl State {
             }
             return;
         }
-        let Some(p) = self.bound_pipeline() else {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
@@ -4532,7 +4478,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn op_text(&self, kind: String, compute: bool) -> String {
         use std::fmt::Write;
-        let Some(p) = self.bound_pipeline() else {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
@@ -4616,7 +4562,7 @@ impl State {
         const GLOBAL: u32 = 688;
         const DRAW_CONSTANTS: u32 = 56;
         let wanted = list_slots();
-        let Some(p) = self.bound_pipeline() else {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return String::new();
         };
         let Some(stage) = p.stages.iter().find(|s| wanted.iter().any(|w| s.shader.hash.starts_with(w.as_str())))
@@ -5259,7 +5205,7 @@ impl State {
     /// builds).
     #[cfg(feature = "diagnostics")]
     fn reads(&self, compute: bool) -> Vec<String> {
-        let Some(p) = self.bound_pipeline() else {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
@@ -5346,7 +5292,7 @@ impl State {
         let &[target] = self.targets.as_slice() else {
             return;
         };
-        let Some(p) = self.bound_pipeline() else {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return;
         };
         if p.compute || p.mesh {
@@ -5358,7 +5304,7 @@ impl State {
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
-        self.bound_pipeline().is_some_and(|p| p.rects)
+        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
     /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
@@ -5381,7 +5327,7 @@ impl State {
         if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
             return None;
         }
-        let pipeline = self.bound_pipeline()?;
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
             || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
         {
@@ -5416,7 +5362,7 @@ impl State {
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = self.bound_pipeline() else {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
         let rects = u64::from(count / 3);
@@ -5666,7 +5612,7 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = self.bound_pipeline() else {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;

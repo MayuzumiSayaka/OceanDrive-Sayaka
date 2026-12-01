@@ -196,9 +196,6 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
-    /// View heaps: 64-bit title address (`[lo, hi]` `u32` pairs) of the
-    /// buffer view at each title slot (`victory_shader::emit::SLOT_VIEW_ADDRESSES`).
-    addresses: Option<(ID3D12Resource, u64, usize)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2566,19 +2563,6 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
-        let addresses = (!sampler)
-            .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 8;
-                let (buffer, data) = host.upload_buffer(bytes)?;
-                // SAFETY: the buffer's whole mapping; a live buffer.
-                let gpu = unsafe {
-                    std::ptr::write_bytes(data, 0, bytes as usize);
-                    buffer.GetGPUVirtualAddress()
-                };
-                crate::host::name(&buffer, || "title addresses by view heap slot".to_owned());
-                Some((buffer, gpu, data as usize))
-            })
-            .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -2606,7 +2590,6 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
-            addresses,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
@@ -2835,16 +2818,6 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
-    }
-
-    /// The GPU address of the table of 64-bit title addresses by title slot.
-    pub(crate) fn addresses_gpu(&self) -> Option<u64> {
-        self.addresses.as_ref().map(|a| a.1)
-    }
-
-    /// The title-address table's buffer, for a list to hold.
-    pub(crate) fn addresses_buffer(&self) -> Option<&ID3D12Resource> {
-        self.addresses.as_ref().map(|a| &a.0)
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -3714,7 +3687,6 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.write_address(index, 0);
         self.keep(index, None);
     }
 
@@ -4043,7 +4015,6 @@ impl HostHeap {
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
-        self.write_address(index, view.and_then(view_address).unwrap_or(0));
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -4067,17 +4038,6 @@ impl HostHeap {
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
-        }
-    }
-
-    /// Updated with the descriptor while its slot is exclusively owned.
-    #[inline]
-    fn write_address(&self, index: u32, address: u64) {
-        if let Some((_, _, data)) = &self.addresses
-            && index < victory_shader::emit::SLOT_STRIDES_COUNT
-        {
-            // SAFETY: an aligned entry inside the mapped address table.
-            unsafe { (*data as *mut u64).add(index as usize).write_volatile(address); }
         }
     }
 
@@ -4134,7 +4094,6 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.write_address(index, if kept.is_some() { view_address(view).unwrap_or(0) } else { 0 });
         self.replace_kept(index, kept.flatten())
     }
 
@@ -4195,7 +4154,6 @@ impl HostHeap {
                     self.clear_twin(index);
                 }
                 self.write_stride(index, made.stride_word);
-                self.write_address(index, made.address);
                 if let Some(old) = self.replace_kept_ref(index, made.kept.as_ref()) {
                     batch.retired.push(old);
                 }
@@ -4214,14 +4172,13 @@ impl HostHeap {
             let twin = twinned(&view);
             let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
             let stride_word = view_stride_word(&view);
-            let address = view_address(&view).unwrap_or(0);
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
                 texture: is_texture_view(&view),
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let entry = ListView { view, at, twin, stride_word, address, kept, listed };
+            let entry = ListView { view, at, twin, stride_word, kept, listed };
             let result = emit(&entry, views);
             views.made.insert(words, entry);
             Some(result)
@@ -4302,7 +4259,6 @@ impl HostHeap {
             null_view(self.at(index));
             self.put(index);
             self.write_stride(index, 0);
-            self.write_address(index, 0);
         }
         self.clear_twin(index);
         self.replace_kept(index, None)
@@ -4418,7 +4374,6 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.write_address(index, 0);
         self.keep_ref(index, Some(buffer));
     }
 
@@ -4429,7 +4384,6 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.write_address(index, 0);
         self.keep(index, None);
     }
 
@@ -4468,7 +4422,6 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.write_address(index, 0);
         self.keep_ref(index, Some(buffer));
     }
 
@@ -4499,7 +4452,6 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.write_address(index, 0);
         self.keep(index, None);
     }
 
@@ -4611,7 +4563,6 @@ impl HostHeap {
         }
         self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
-        self.write_address(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.replace_kept_ref(index, keep)
@@ -8349,7 +8300,6 @@ struct ListView {
     at: u32,
     twin: bool,
     stride_word: u32,
-    address: u64,
     kept: Kept,
     listed: Listed,
 }

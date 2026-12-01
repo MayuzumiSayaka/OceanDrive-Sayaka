@@ -8,6 +8,10 @@ journal lookups by default instead of taking a shared journal lock for each
 unchanged range. Existing write, remap and GPU dependency tracking is retained.
 These CPU-path changes do not establish a measured gameplay FPS improvement.
 
+An offline submission suite checks resource writes, aliases, remaps, holes,
+lifetimes and queue ordering, then measures production CPU preparation against
+an independent byte oracle. See [benchmark usage and limits](docs/submission-benchmark.md).
+
 ## Unreleased: NVIDIA memory dependencies
 
 Shader write declarations now honor GPU-read-only sub-ranges, including

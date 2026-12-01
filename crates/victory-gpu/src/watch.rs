@@ -27,6 +27,8 @@
 //! before.
 
 mod heap;
+#[cfg(test)]
+mod query;
 pub use heap::{allocate_pooled_watched, allocate_pooled_watched_zeroed, free_pooled_watched};
 
 use std::collections::{BTreeMap, BTreeSet};

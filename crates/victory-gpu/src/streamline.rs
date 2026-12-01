@@ -75,7 +75,7 @@ pub struct Asked {
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
     pub hudless: bool,
-    /// `VICTORY_STREAMLINE_PRESENT=1`: with DLSS and no frame generation,
+    /// With DLSS and no frame generation (off with `VICTORY_STREAMLINE_PRESENT=0`),
     /// our swap chain is Streamline's proxy of it, so that Streamline sees
     /// the presents (its bookkeeping per frame).
     pub present_hook: bool,
@@ -121,7 +121,7 @@ impl Asked {
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            present_hook: var("VICTORY_STREAMLINE_PRESENT").is_none_or(|v| v.trim() != "0"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: crate::console::current() == crate::console::Console::SeriesS,
@@ -896,7 +896,7 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     }
 }
 
-/// `VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation: Streamline's
+/// DLSS without frame generation: Streamline's
 /// proxy of `swap_chain`, whose Present, ResizeBuffers and GetBuffer run
 /// Streamline's hooks first (its common plugin frees what it retired and
 /// keeps its video memory budget at each present; without it, it logs
@@ -1879,7 +1879,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     };
     asked.dlss = true;
     // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook;
+    asked.framegen = !present || !asked.present_hook;
     let available = match load_and_init(&asked, false) {
         Ok(available) => available,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],

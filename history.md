@@ -9,6 +9,12 @@ storage to 256 MiB normally and 128 MiB under pressure. Reclaim empty texture
 blocks and pack new allocations into fuller blocks while pressure persists;
 keep existing live allocations and completion/quarantine rules.
 
+Under physical VRAM pressure, idle-texture eviction now counts resident bytes
+without crediting fragmented holes as released memory. A captured-budget
+regression case previously retained idle textures for ten minutes and now
+selects the existing five-second reclaim policy. Descriptor/list ownership and
+GPU retirement requirements still govern release.
+
 The stall capture now distinguishes title copies, moves, mapping acquisition
 and upload fills, and records upload-cache and texture-pool counters. These
 changes do not establish a measured gameplay FPS improvement.

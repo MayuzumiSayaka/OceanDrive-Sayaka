@@ -77,6 +77,12 @@ storage and empty texture blocks, retaining one spare staging/PC block. New
 texture allocations prefer fuller blocks so emptier ones can drain; explicit
 `VICTORY_POOL_PACK=0/1` still overrides that allocation policy. Active textures,
 upload completion ownership and texture quarantine intervals are retained.
+Idle-texture eviction counts physical usage under that pressure instead of
+subtracting holes that cannot be returned while a block still has live pieces.
+The captured-budget regression uses 13,186 MiB resident, 955 MiB in holes and a
+13,807 MiB budget: the former credit selected ten-minute retention, while the
+physical accounting selects the existing five-second idle policy. This tests
+the policy decision, not the amount of VRAM that will actually become free.
 
 The external sampler records actual intervals, foreground PID comparisons,
 system and process CPU, the twelve busiest thread IDs, RAM and paging counters,

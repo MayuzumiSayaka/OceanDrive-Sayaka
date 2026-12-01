@@ -2386,6 +2386,13 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// Fragmented holes are reusable capacity, not released VRAM. Under
+/// physical pressure they must not make idle textures look cheap to retain.
+#[cfg(windows)]
+fn eviction_usage(used: u64, free_in_blocks: u64, reserved: u64, pressured: bool) -> u64 {
+    used.saturating_sub(if pressured { 0 } else { free_in_blocks }) + reserved
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2434,9 +2441,8 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
+            let used = eviction_usage(used, crate::pool::texture_room(),
+                crate::shadow::card_room_kept() + targets_room_kept(), crate::residency::video_pressured());
             crate::host::vram_keep_below(budget, used, room_line(budget))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -4005,6 +4011,23 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn fragmented_free_space_cannot_hide_physical_pressure() {
+        const MIB: u64 = 1 << 20;
+        // Captured late-run budget/use: all blocks still held live pieces,
+        // so the 955 MiB of holes could not be returned to Windows.
+        let budget = 13_807 * MIB;
+        let line = 13_039 * MIB;
+        let reserved = 474 * MIB;
+        let credited = eviction_usage(13_186 * MIB, 955 * MIB, reserved, false);
+        let resident = eviction_usage(13_186 * MIB, 955 * MIB, reserved, true);
+        assert_eq!(crate::host::vram_keep_below(budget, credited, line), (600_000, u64::MAX));
+        let (idle, release) = crate::host::vram_keep_below(budget, resident, line);
+        assert_eq!(idle, 5_000);
+        assert!(release >= 1024 * MIB);
+    }
 
     /// A mipped BC texture in the PC's memory that the card reads
     /// ([`textures_in_pc`]): the runtime takes the heap (custom, no CPU

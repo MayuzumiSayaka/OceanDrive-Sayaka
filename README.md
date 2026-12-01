@@ -18,6 +18,31 @@ Requires Windows 10 (supported Agility SDK build) or Windows 11 x64, DirectX 12 
 
 See [launcher/README.txt](launcher/README.txt) for controls, runtime options and troubleshooting. Settings and logs live in `%LOCALAPPDATA%\OceanDrive`; the engine's default cache remains `%LOCALAPPDATA%\victory\cache` and saves remain `%LOCALAPPDATA%\victory\data`. None of those folders is bundled.
 
+## Benchmarks
+
+Observed on SpaYco's PC on **1 December 2026**, using launcher **0.1.11**:
+
+- **CPU:** AMD Ryzen 9 9950X3D (16 cores / 32 threads).
+- **GPU:** NVIDIA GeForce RTX 5080, 16 GB VRAM.
+- **RAM:** 64 GB installed.
+- **Settings:** 1920 x 1080 output, DLSS Balanced, DLSS Frame Generation enabled,
+  fullscreen, full logging and a 25 ms frame-interval target (40 FPS).
+
+| Rate | Median sampled FPS | Middle 80% of samples |
+| --- | ---: | ---: |
+| Base renderer, excluding generated frames | 27.9 | 22.3-31.4 |
+| Presented output, including generated frames (runtime counters) | 31.9 | 26.4-56.8 |
+
+Presented output averaged **39.1 FPS** over the sampled segment. Stutters remain:
+base-rate samples ranged from 4.8 to 40.0 FPS; output samples from 9.5 to 80.4 FPS.
+Frame Generation did not consistently double the base rate.
+
+These are session observations, not a fixed-scene replay or an external display
+capture. The 7 minute 55 second segment contains 93 base-rate summaries with at
+least 1,000 draws/frame and 465 output-counter intervals. Output includes base
+presents when generation was temporarily off. The percentile bands describe
+logged intervals, not individual-frame 1% lows. Scenes and settings affect results.
+
 ## Source and builds
 
 The ZIP's `source/` folder contains the corresponding project source without Git metadata, build output or local configuration. Requires Rust (see `rust-toolchain.toml`), Visual Studio C++ build tools / Windows SDK and .NET Framework's C# compiler.

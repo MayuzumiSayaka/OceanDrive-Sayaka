@@ -321,6 +321,8 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     v.whole.retain(|w| w.0 != section);
     v.sections.push((section, bytes, committed));
     v.generations.insert(section, next_section());
+    drop(v);
+    crate::root_pages::retire_section(section);
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -333,6 +335,7 @@ pub fn title_memory_section_gone(section: usize) {
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
+    crate::root_pages::retire_section(section);
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
@@ -818,7 +821,7 @@ impl Rig {
     }
 
     /// Records with `record`, runs it and waits (ten seconds at most).
-    fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<()> {
+    pub(crate) fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<()> {
         // SAFETY: our own list and queue, one run at a time.
         unsafe {
             self.allocator.Reset()?;

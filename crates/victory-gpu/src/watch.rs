@@ -2040,6 +2040,7 @@ pub unsafe fn free_private_watched(base: std::ptr::NonNull<u8>) {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    crate::root_pages::changed(at, len);
     if len == 0 {
         return;
     }
@@ -4065,6 +4066,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::root_pages::changed(at, len);
     mapping_changed(at, len);
     crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
@@ -4120,6 +4122,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+    crate::root_pages::changed(at, len);
     if len != 0 {
         mapping_changed(at, len);
     }

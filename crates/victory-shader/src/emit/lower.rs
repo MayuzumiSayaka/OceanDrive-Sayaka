@@ -2217,6 +2217,7 @@ impl<'a> Lower<'a> {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
+        let mut paged_src = None;
         let h = if a.param == CODE {
             None
         } else {
@@ -2228,16 +2229,20 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            match self.root_memory(&src, off, guard, false) {
+            if self.paged_root_slot(&src).is_some() {
+                paged_src = Some(src);
+                None
+            } else { match self.root_memory(&src, off, guard, false) {
                 Some((h, byte)) => {
                     off = byte;
                     Some(h)
                 }
                 None => Some(self.handle((b, i), &src, false, (11, 0))?),
-            }
+            } }
         };
         let c = self.cur;
         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
+            if let Some(src) = &paged_src { return Ok(l.paged_root_dword(src, byte).unwrap()); }
             match h {
                 None => l.code_dword(byte),
                 Some(h) => {
@@ -3592,6 +3597,87 @@ impl<'a> Lower<'a> {
         let lo = self.host_word(RootType::Other(USER_ROOT_ADDRESS), rp.slot, 0);
         let hi = self.host_word(RootType::Other(USER_ROOT_ADDRESS + 1), rp.slot, 0);
         Some((lo, hi))
+    }
+
+    fn paged_root_slot(&self, src: &Source) -> Option<u8> {
+        if !super::shared_root_pages() || crate::spill::is_spilled(self.x.native) { return None; }
+        let Source::Built { address, .. } = src else { return None };
+        let rp = self.x.native.layout.get(address.param)?;
+        if rp.root != RootType::Descriptor { return None; }
+        let used = self.x.native.used.iter().find(|u| u.user_data == rp.user_data)?;
+        if used.kind != ResourceType::Srv { return None; }
+        // A root slot must have one interpretation throughout the shader.
+        // Typed/narrow accesses keep the old path until their conversion is paged.
+        for ((site, _), source) in &self.descriptors {
+            if source.leaves().iter().any(|leaf| matches!(leaf, Source::Built { address: a, .. } if a.param == address.param)) {
+                if !matches!(source, Source::Built { .. }) { return None; }
+                let name = self.x.p.blocks[site.0].insts[site.1].name();
+                if !name.starts_with("s_buffer_load_dword") && !name.starts_with("buffer_load_dword")
+                    && !name.starts_with("global_load_") { return None; }
+            }
+        }
+        Some(rp.slot)
+    }
+
+    /// Resolve each dword separately: a vector load may cross a physical page.
+    fn paged_root_dword(&mut self, src: &Source, off: V) -> Option<V> {
+        use super::shader::USER_ROOT_PAGE_BIAS;
+        let slot = self.paged_root_slot(src)?;
+        let bias = self.host_word(RootType::Other(USER_ROOT_PAGE_BIAS), slot, 0);
+        let c = self.cur;
+        let directory = self.s.root_srv_handle(slot);
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let align = self.s.m.i32(4);
+        let zero = self.s.m.i32(0);
+        let mask = self.s.m.i8(15);
+        let header = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139,
+            &[directory, zero, iu, mask, align]);
+        let len = self.s.m.extract(c, header, 1);
+        let null = self.s.m.extract(c, header, 2);
+        let count = self.s.m.extract(c, header, 3);
+        let (len, null, kind) = (self.as_int(len), self.as_int(null), self.as_int(count));
+        let linear = self.s.m.cmp(c, pred::SLT, kind, zero);
+        let count_mask = self.s.m.i32(0x7fff_ffff);
+        let count = self.s.m.bin(c, Bin::And, kind, count_mask);
+        let total = self.s.m.bin(c, Bin::Add, off, bias);
+        let k16 = self.s.m.i32(16);
+        let page = self.s.m.bin(c, Bin::LShr, total, k16);
+        let page = self.s.m.select(c, linear, zero, page);
+        let one = self.s.m.i32(1);
+        let empty = self.s.m.cmp(c, pred::EQ, count, zero);
+        let count_nonzero = self.s.m.select(c, empty, one, count);
+        let last = self.s.m.bin(c, Bin::Sub, count_nonzero, one);
+        let safe_page = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
+        let k3 = self.s.m.i32(3);
+        let entry_at = self.s.m.bin(c, Bin::Shl, safe_page, k3);
+        let entry_at = self.s.m.bin(c, Bin::Add, entry_at, k16);
+        let mask = self.s.m.i8(3);
+        let entry = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139,
+            &[directory, entry_at, iu, mask, align]);
+        let index = self.s.m.extract(c, entry, 0);
+        let start = self.s.m.extract(c, entry, 1);
+        let (index, start) = (self.as_int(index), self.as_int(start));
+        let fits_page = self.s.m.cmp(c, pred::IULT, page, count);
+        let no_wrap = self.s.m.cmp(c, pred::IULE, off, total);
+        let three = self.s.m.i32(3);
+        let end = self.s.m.bin(c, Bin::Add, total, three);
+        let end_no_wrap = self.s.m.cmp(c, pred::IULE, total, end);
+        let fits_len = self.s.m.cmp(c, pred::IULT, end, len);
+        let valid = self.s.m.bin(c, Bin::And, fits_page, no_wrap);
+        let valid = self.s.m.bin(c, Bin::And, valid, fits_len);
+        let valid = self.s.m.bin(c, Bin::And, valid, end_no_wrap);
+        let index = self.s.m.select(c, valid, index, null);
+        let h = self.s.heap_handle(c, index, false, true, (11, 0));
+        let k64k = self.s.m.i32(65535);
+        let within = self.s.m.bin(c, Bin::And, total, k64k);
+        let within = self.s.m.select(c, linear, total, within);
+        let byte = self.s.m.bin(c, Bin::Add, start, within);
+        let mask = self.s.m.i8(1);
+        let result = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139,
+            &[h, byte, iu, mask, align]);
+        let value = self.s.m.extract(c, result, 0);
+        Some(self.as_int(value))
     }
 
     /// For an access through such a root view: the raw view of the host copy
@@ -7038,6 +7124,15 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            if self.paged_root_slot(src).is_some() {
+                for k in 0..count {
+                    let four = self.s.m.i32(4 * k);
+                    let byte = self.s.m.bin(self.cur, Bin::Add, addr, four);
+                    let value = self.paged_root_dword(src, byte).unwrap();
+                    self.write(inst, Reg::S(code + k as u8), value, None);
+                }
+                return Ok(());
+            }
             // The size in a structure's header (its second dword), which a
             // copy of it loops over.
             let size = *offset == 4
@@ -12613,6 +12708,21 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = self.cbuffer_dword(h, a);
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        if !typed && narrow.is_none() && !store && atomic.is_none() && self.paged_root_slot(src).is_some() {
+            let mut byte = off;
+            if let Some(element) = index {
+                if used.is_none_or(|u| u.stride != 1) { return Err("an indexed paged root buffer of unknown stride"); }
+                byte = self.s.m.bin(self.cur, Bin::Add, byte, element);
+            }
+            let Some(Operand::Vector { reg, .. }) = *data else { return Err("a paged buffer result") };
+            for k in 0..count {
+                let four = self.s.m.i32(4 * k);
+                let at = self.s.m.bin(self.cur, Bin::Add, byte, four);
+                let value = self.paged_root_dword(src, at).unwrap();
+                self.write(inst, Reg::V(reg + k as u8), value, guard);
             }
             return Ok(());
         }

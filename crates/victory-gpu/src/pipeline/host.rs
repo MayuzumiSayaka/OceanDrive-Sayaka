@@ -382,6 +382,7 @@ pub(crate) struct RootRead {
 pub(crate) enum RootReadKind {
     ConstantBuffer,
     ShaderResource { tabled: bool, biased: bool },
+    PagedShaderResource { tabled: bool },
     MemoryDirectory,
     HeapStrides,
     TableStrides,
@@ -397,6 +398,7 @@ impl RootReadKind {
             SLOT_MEMORY => Self::MemoryDirectory,
             SLOT_STRIDES => Self::HeapStrides,
             SLOT_TABLE_STRIDES => Self::TableStrides,
+            _ if words.iter().any(|u| u.slot == slot && u.root == RootType::Other(victory_shader::emit::USER_ROOT_PAGE_BIAS)) => Self::PagedShaderResource { tabled },
             _ => Self::ShaderResource {
                 tabled,
                 biased: words.iter().any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS)),

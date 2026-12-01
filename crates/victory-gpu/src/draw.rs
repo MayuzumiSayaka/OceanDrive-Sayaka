@@ -606,6 +606,9 @@ pub(crate) struct State {
         RootSlot,
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
+    root_page_slots: std::collections::HashMap<(usize, u64), PagedRoot>,
+    root_page_views: std::collections::HashMap<(u64, usize), (u32, std::sync::Arc<crate::shadow::Shadow>)>,
+    root_page_nulls: std::collections::HashMap<u64, u32>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<
         (usize, u64),
@@ -653,6 +656,9 @@ impl State {
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
+        self.root_page_slots.clear();
+        self.root_page_views.clear();
+        self.root_page_nulls.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
@@ -742,6 +748,12 @@ pub(crate) fn take_dropped() -> u64 {
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+
+struct PagedRoot {
+    plan: std::sync::Arc<crate::root_pages::Plan>,
+    gpu: u64,
+    index: u32,
+}
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -1502,6 +1514,9 @@ impl State {
         self.host_index = None;
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
+        self.root_page_slots.clear();
+        self.root_page_views.clear();
+        self.root_page_nulls.clear();
         self.root_uav_slots.clear();
         self.tables_gone = false;
         self.recording = 0;
@@ -1859,6 +1874,12 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
+        if kind == victory_shader::emit::USER_ROOT_PAGE_BIAS {
+            return match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) => address as u32 & 65535,
+                _ => 0,
+            };
+        }
         use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
@@ -2315,9 +2336,17 @@ impl State {
                     kind
                 } else {
                     RootReadKind::new(slot, kind != RootReadKind::ConstantBuffer,
-                        matches!(kind, RootReadKind::ShaderResource { .. }) && crate::pipeline::host::bounded_root_srvs(),
+                        matches!(kind, RootReadKind::ShaderResource { .. } | RootReadKind::PagedShaderResource { .. }) && crate::pipeline::host::bounded_root_srvs(),
                         &t.host.user_data)
                 };
+                if let RootReadKind::PagedShaderResource { tabled } = kind {
+                    let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                        Some(&Root::View(address)) => Some(address),
+                        _ => None,
+                    };
+                    if !self.root_paged_srv(list, address, param, compute, tabled) { return false; }
+                    continue;
+                }
                 let (srv, tabled, biased) = match kind {
                     RootReadKind::ConstantBuffer => (false, false, false),
                     RootReadKind::ShaderResource { tabled, biased } => (true, tabled, biased),
@@ -2529,6 +2558,72 @@ impl State {
                 list.list.SetComputeRootDescriptorTable(param, handle);
             } else {
                 list.list.SetGraphicsRootDescriptorTable(param, handle);
+            }
+        }
+        true
+    }
+
+    /// Bind immutable page metadata and retain its physical source views
+    /// until recorded GPU work finishes. Reuse source descriptors per list.
+    fn root_paged_srv(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, tabled: bool) -> bool {
+        let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This)) else { return false };
+        let Some(host) = heap.host() else { return false };
+        let heap_ptr = std::ptr::from_ref(heap) as usize;
+        let key = (host.id() as usize, address.unwrap_or(0));
+        if self.root_page_slots.get(&key).is_some_and(|root| !root.plan.current()) {
+            self.root_page_slots.remove(&key);
+        }
+        if !self.root_page_slots.contains_key(&key) {
+            let (at, len) = address.map_or((0, 0), |at| {
+                let end = crate::shadow::in_buffer(at, 1).map_or_else(
+                    || (at & !((4 << 20) - 1)) + (4 << 20), |(start, len)| start + len);
+                (at, end - at)
+            });
+            let Some(plan) = crate::root_pages::Plan::get(at, len) else { return false };
+            let null = if let Some(&index) = self.root_page_nulls.get(&host.id()) { index } else {
+                let Some(index) = host.dynamic(1) else { return false };
+                host.null_raw_at(index);
+                self.dynamic.push((heap_ptr, host.id(), index, 1));
+                self.root_page_nulls.insert(host.id(), index);
+                index
+            };
+            let mut slots = Vec::with_capacity(plan.pages.len());
+            for page in &plan.pages {
+                let Some(page) = page else { slots.push(null); continue };
+                let source = (host.id(), std::sync::Arc::as_ptr(&page.shadow) as usize);
+                let index = if let Some(&(index, _)) = self.root_page_views.get(&source) { index } else {
+                    let Some(index) = host.dynamic(1) else { return false };
+                    host.raw_at(index, &page.shadow.buffer, 0, page.shadow.width());
+                    self.dynamic.push((heap_ptr, host.id(), index, 1));
+                    self.root_page_views.insert(source, (index, page.shadow.clone()));
+                    index
+                };
+                slots.push(index);
+            }
+            let words = plan.directory_slots(&slots, null);
+            let Some((directory, gpu, data)) = list.scratch_held(words.len() as u64 * 4) else { return false };
+            // Immutable metadata; sources stay in their original backing.
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), data.cast::<u32>(), words.len()) };
+            let index = if tabled {
+                let Some(index) = host.dynamic(1) else { return false };
+                let offset = gpu - unsafe { directory.GetGPUVirtualAddress() };
+                host.raw_at(index, &directory, offset, words.len() as u64 * 4);
+                self.dynamic.push((heap_ptr, host.id(), index, 1));
+                index
+            } else { null };
+            self.root_page_slots.insert(key, PagedRoot { plan, gpu, index });
+        }
+        let root = &self.root_page_slots[&key];
+        root.plan.refresh(list);
+        unsafe {
+            if tabled {
+                let handle = host.gpu_handle(root.index);
+                if compute { list.list.SetComputeRootDescriptorTable(param, handle); }
+                else { list.list.SetGraphicsRootDescriptorTable(param, handle); }
+            } else {
+                let gpu = root.gpu;
+                if compute { list.list.SetComputeRootShaderResourceView(param, gpu); }
+                else { list.list.SetGraphicsRootShaderResourceView(param, gpu); }
             }
         }
         true

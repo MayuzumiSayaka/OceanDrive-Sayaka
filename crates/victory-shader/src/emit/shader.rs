@@ -93,6 +93,9 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// has no size, and the host's copy of what it names may end in the middle of
 /// it (a structure of megabytes crosses the 4 MiB windows).
 pub const USER_ROOT_ADDRESS: u32 = 0x104;
+/// A paged root SRV's byte offset within its first 64 KiB page. This also
+/// tells the host to bind a page directory in place of a contiguous mirror.
+pub const USER_ROOT_PAGE_BIAS: u32 = 0x110;
 /// `RootType::Other` code of a user-data dword the host sets at a dispatch
 /// counted in threads (the console's `DispatchX`): how many of the threads
 /// numbered along X run (0: all of every group). The metadata's `dword` is

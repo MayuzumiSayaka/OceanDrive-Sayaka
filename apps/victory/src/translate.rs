@@ -69,6 +69,9 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// Programs and root SRVs using physical-page lookup instead of mirrors.
+    paged_programs: usize,
+    paged_roots: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -130,6 +133,8 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.paged_programs += other.paged_programs;
+        self.paged_roots += other.paged_roots;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -362,6 +367,7 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    println!("paged roots  {} root SRVs in {} programs", t.paged_roots, t.paged_programs);
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -682,6 +688,10 @@ fn check(
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    let paged = shader.user_data.iter()
+        .filter(|u| u.root == RootType::Other(emit::USER_ROOT_PAGE_BIAS)).count();
+    t.paged_programs += usize::from(paged != 0);
+    t.paged_roots += paged;
     if let Some(keep) = &checks.keep {
         lock(keep).push((label(), shader.clone()));
     }

@@ -4164,6 +4164,14 @@ impl Shadow {
         shadow
     }
 
+    /// A physical page used by the paged root-buffer translator. It has no
+    /// 4 MiB mirror and does not enter the coarse raw-window registry.
+    pub(crate) fn shared_page(address: u64, mapping: &crate::watch::Reading) -> Option<Arc<Self>> {
+        let host = host()?;
+        let buffer = crate::shared::Buffer::raw_mapped(&host.device, address, 64 << 10, mapping)?;
+        Some(Arc::new(Self::shared_window(buffer, address, 64 << 10)))
+    }
+
     fn shared_storage(&self) -> Option<&crate::shared::Buffer> {
         match &self.place {
             Some((PlaceOwner::Shared { _buffer: buffer }, _)) => Some(buffer),
@@ -6362,6 +6370,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 }
 
 pub(crate) fn register_source(resource: usize, start: u64, len: u64, source: Option<crate::shared::Source>) {
+    crate::root_pages::changed(start as usize, len as usize);
     static NEXT: AtomicU64 = AtomicU64::new(1);
     buffers().insert(
         (start, resource),
@@ -6376,7 +6385,8 @@ pub(crate) fn register_source(resource: usize, start: u64, len: u64, source: Opt
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let entry = buffers().remove(&(start, resource));
+    if let Some(entry) = entry { crate::root_pages::changed(start as usize, (entry.end - start) as usize); }
 }
 
 /// The title buffer holding `address`, as (start, length), without making

@@ -86,6 +86,8 @@ mod shadow;
 #[cfg(windows)]
 mod shared;
 #[cfg(windows)]
+mod root_pages;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 #[cfg(windows)]

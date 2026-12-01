@@ -94,13 +94,19 @@ impl Buffer {
     /// own section view must keep every byte alive through recorded GPU work.
     pub(crate) fn raw(device: &ID3D12Device, start: u64, len: u64) -> Option<Self> {
         if !crate::toggled!("VICTORY_SHARED_RAW_BUFFERS") || !crate::queue::cuts() { return None; }
-        let at = start & !(BLOCK - 1);
-        let bytes = start.checked_add(len)?.checked_next_multiple_of(BLOCK)? - at;
         CANDIDATES[0].fetch_add(1, Relaxed);
         let Some(_mapping) = crate::watch::title_memory_reading_now() else {
             CANDIDATES[3].fetch_add(1, Relaxed);
             return None;
         };
+        Self::raw_mapped(device, start, len, &_mapping)
+    }
+
+    /// The page-table builder already holds this lease for its whole plan.
+    pub(crate) fn raw_mapped(device: &ID3D12Device, start: u64, len: u64, _mapping: &crate::watch::Reading) -> Option<Self> {
+        if !crate::toggled!("VICTORY_SHARED_RAW_BUFFERS") || !crate::queue::cuts() { return None; }
+        let at = start & !(BLOCK - 1);
+        let bytes = start.checked_add(len)?.checked_next_multiple_of(BLOCK)? - at;
         let owner = match crate::inplace::cover(at as usize, bytes as usize) {
             crate::inplace::Cover::Run(..) => Owner::Section,
             crate::inplace::Cover::None => match crate::watch::hold_private_watched(at as usize, bytes as usize) {
@@ -286,6 +292,60 @@ pub(crate) fn log() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scattered_section_import_is_probed_without_removing_the_device() {
+        use windows::core::Interface;
+        let host = crate::host::host().expect("D3D12 device");
+        if host.device.cast::<ID3D12Device13>().is_err() { return; }
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = || mem::CreateFileMappingW(-1isize as _, std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, BLOCK as u32, std::ptr::null());
+            let sections = [section(), section()];
+            assert!(sections.iter().all(|s| !s.is_null()));
+            let base = mem::VirtualAlloc2(process, std::ptr::null(), 2 * BLOCK as usize,
+                mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            assert!(!base.is_null());
+            assert_ne!(mem::VirtualFree(base, BLOCK as usize, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            let mut mapped = Vec::new();
+            for (index, handle) in sections.into_iter().enumerate() {
+                let at = base.cast::<u8>().add(index * BLOCK as usize);
+                let view = mem::MapViewOfFile3(handle, process, at.cast(), 0, BLOCK as usize,
+                    mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                assert_eq!(view.Value, at.cast());
+                assert_eq!(mem::VirtualAlloc(view.Value, BLOCK as usize, mem::MEM_COMMIT, mem::PAGE_READWRITE), view.Value);
+                at.write_bytes(if index == 0 { 7 } else { 23 }, BLOCK as usize);
+                mapped.push(view);
+            }
+            let opened = crate::inplace::open(&host.device, crate::inplace::From::Part(base as usize, 2 * BLOCK as usize));
+            let result: windows::core::Result<()> = match opened {
+                Ok(heap) => {
+                    let buffer = crate::inplace::place(&host.device, &heap, 0, 2 * BLOCK).unwrap();
+                    let mut rig = crate::inplace::Rig::new(&host.device).unwrap();
+                    let bytes = rig.fetch(&buffer, BLOCK - 16, 32).unwrap();
+                    assert_eq!(bytes, [vec![7; 16], vec![23; 16]].concat());
+                    rig.store(&buffer, BLOCK - 16, &[31; 32]).unwrap();
+                    assert_eq!(std::slice::from_raw_parts(base.cast::<u8>().add(BLOCK as usize - 16), 32), [31; 32]);
+                    eprintln!("GPU imported two separately mapped section pages as one buffer");
+                    drop(buffer);
+                    drop(heap);
+                    Ok(())
+                }
+                Err(error) => {
+                    eprintln!("stitched CPU views cannot be imported as one heap: {error}");
+                    host.device.GetDeviceRemovedReason().unwrap();
+                    Ok(())
+                }
+            };
+            for view in mapped {
+                assert_ne!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER), 0);
+                assert_ne!(mem::VirtualFree(view.Value, 0, mem::MEM_RELEASE), 0);
+            }
+            for handle in sections { windows_sys::Win32::Foundation::CloseHandle(handle); }
+            result.expect("one heap over stitched section views");
+        }
+    }
 
     #[test]
     fn raw_private_storage_without_an_owner_keeps_its_copy() {

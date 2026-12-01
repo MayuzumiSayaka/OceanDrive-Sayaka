@@ -16,6 +16,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "cs",
+    "css", "tmpl",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -26,6 +27,7 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
+    "Caddyfile",
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
@@ -35,6 +37,9 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
 ), (
     "launcher/OceanDrive.ico",
     "original Ocean Drive launcher artwork, not a game asset",
+), (
+    "deployment/forgejo/assets/logo.png",
+    "web-format copy of the original Ocean Drive launcher icon, not a game asset",
 )];
 
 /// Signatures of formats that must never be committed.

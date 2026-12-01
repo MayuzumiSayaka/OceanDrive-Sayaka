@@ -1,0 +1,49 @@
+(ocean_drive) {
+    encode zstd gzip
+    header X-Content-Type-Options nosniff
+    header Referrer-Policy same-origin
+    handle /assets/ocean-drive/* {
+        root * /srv/ocean-drive
+        file_server
+    }
+    handle /download {
+        root * /srv/ocean-drive
+        rewrite * /downloads/latest.zip
+        header Content-Disposition "attachment; filename=OceanDrive-windows-x64.zip"
+        header Cache-Control "no-store"
+        file_server
+    }
+    handle /updates/* {
+        root * /srv/ocean-drive
+        header Cache-Control "no-store"
+        file_server
+    }
+    handle /downloads/latest.zip {
+        root * /srv/ocean-drive
+        header Cache-Control "no-store"
+        file_server
+    }
+    handle /downloads/* {
+        root * /srv/ocean-drive
+        header Cache-Control "public, max-age=31536000, immutable"
+        file_server
+    }
+    @home path /
+    redir @home /SpaYco/OceanDrive 302
+    handle {
+        reverse_proxy 127.0.0.1:3000
+    }
+}
+
+oceanport.site {
+    import ocean_drive
+}
+
+www.oceanport.site {
+    redir https://oceanport.site{uri} 308
+}
+
+# Keep previous launcher update URLs and old repository links working.
+vps-3a0340d4.vps.ovh.ca {
+    redir https://oceanport.site{uri} 308
+}

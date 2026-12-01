@@ -36,6 +36,10 @@ accepted.
 
 `launcher/OceanDrive.ico` is original launcher artwork and is allowed as a binary icon; it contains no game assets. The renderer host source file has a 768 KiB size cap rather than the general 640 KiB cap; all text and content checks still apply.
 
+`deployment/forgejo/assets/logo.png` is a PNG copy of that original icon for the
+Git site's download banner. It contains no game imagery. The banner's CSS, Go
+templates and Caddy configuration are ordinary source text.
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the

@@ -26,6 +26,8 @@ The default feed is:
 https://vps-3a0340d4.vps.ovh.ca/updates/stable.json
 
 The default feed is hosted on the Ocean Drive VPS starting with version 0.1.4.
+The canonical feed is now https://oceanport.site/updates/stable.json . The
+previous default VPS address redirects there, so installed launchers keep working.
 Publish a new feed only after its ZIP is available.
 Until then, the launcher explains that the feed is not published. Changing the
 feed URL on the Updates page supports GitHub, Bunny, R2, or another HTTPS host.

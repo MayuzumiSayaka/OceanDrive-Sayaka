@@ -461,6 +461,8 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    let video_memory = host().and_then(|h| h.video_memory());
+    crate::residency::refresh_video(video_memory);
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
@@ -469,10 +471,10 @@ fn sweep() {
         let snapshots = crate::shadow::trim_idle_snapshots();
         if sends + snapshots > 0 {
             tracing::info!(upload_mib = sends as f64 / 1048576.0, snapshot_mib = snapshots as f64 / 1048576.0,
-                "retired buffers released under host memory pressure");
+                "retired buffers released under memory pressure");
         }
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pool::room(video_memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -11496,6 +11498,7 @@ impl Batch {
     }
 
     fn copy_title(&mut self, dst: usize, src: usize, len: usize) -> bool {
+        let _measured = crate::stall::begin(crate::stall::Phase::TitleCopy);
         if self.copy_shared_title(dst, src, len) {
             return true;
         }
@@ -11582,6 +11585,7 @@ impl Batch {
     }
 
     fn move_title(&mut self, dst: usize, src: usize, len: usize) -> bool {
+        let _measured = crate::stall::begin(crate::stall::Phase::TitleMove);
         self.move_title_with(dst, src, len, |batch, written| {
             match written {
                 Some(written) => {
@@ -11636,9 +11640,11 @@ impl Batch {
         loop {
             // Materialization can change mappings; do it before taking the
             // reading lease, including after workers ran in the prior pass.
+            let measured_mapping = crate::stall::begin(crate::stall::Phase::MappingWait);
             crate::watch::materialize(src, len);
             crate::watch::materialize(dst, len);
             let mapping = crate::watch::title_memory_reading();
+            drop(measured_mapping);
             let private_backing = private.is_some() || crate::watch::native_private(dst, len);
             let known = private_backing || matches!(
                 crate::inplace::cover(dst, len), crate::inplace::Cover::Run(..) | crate::inplace::Cover::Scattered
@@ -11890,6 +11896,7 @@ impl Batch {
         if self.fills.is_empty() {
             return;
         }
+        let _measured = crate::stall::begin(crate::stall::Phase::UploadFill);
         let started = std::time::Instant::now();
         let packed = packed_fills();
         if self.fills.len() < FEW {

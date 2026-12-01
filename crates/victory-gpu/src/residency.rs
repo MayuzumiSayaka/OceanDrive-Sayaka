@@ -7,6 +7,27 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static VIDEO_PRESSURED: AtomicBool = AtomicBool::new(false);
+
+fn video_pressure(was: bool, memory: [u64; 4]) -> bool {
+    let [budget, used, _, _] = memory;
+    budget != 0 && u128::from(used) * 100 >= u128::from(budget) * if was { 85 } else { 90 }
+}
+
+/// Published by the existing sweep, not polled by draw or copy callers.
+pub(crate) fn refresh_video(memory: Option<[u64; 4]>) {
+    if let Some(memory) = memory {
+        let before = video_pressured();
+        let after = video_pressure(before, memory);
+        VIDEO_PRESSURED.store(after, Ordering::Relaxed);
+        if before != after {
+            tracing::info!(pressured = after, budget_mib = memory[0] >> 20, used_mib = memory[1] >> 20,
+                "GPU residency pressure: retiring idle upload and empty texture blocks");
+        }
+    }
+}
+
+pub(crate) fn video_pressured() -> bool { VIDEO_PRESSURED.load(Ordering::Relaxed) }
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
@@ -159,7 +180,7 @@ pub(crate) fn pressured() -> bool {
 pub(crate) fn reclaim_idle_buffers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RECLAIM_IDLE_BUFFERS").is_none_or(|value| value != "0"))
-        && (pressured() || headroom().is_some_and(|bytes| bytes < 6 * GIB))
+        && (pressured() || video_pressured() || headroom().is_some_and(|bytes| bytes < 6 * GIB))
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
@@ -184,6 +205,17 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_pressure_reclaims_before_budget_exhaustion_and_has_hysteresis() {
+        let memory = |percent: u64| [10_000, percent * 100, 0, 0];
+        assert!(!video_pressure(false, memory(89)));
+        assert!(video_pressure(false, memory(90)));
+        assert!(video_pressure(true, memory(89)));
+        assert!(video_pressure(true, memory(85)));
+        assert!(!video_pressure(true, memory(84)));
+        assert!(!video_pressure(false, [0; 4]));
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

@@ -67,6 +67,16 @@ complete host-submit call and post-submit bookkeeping. Parent and
 child phases overlap: do not add their totals. Thread CPU accounting is coarse
 for very short operations; interval totals are more useful. Elapsed minus CPU
 time includes both blocking and descheduling, rather than proving a lock wait.
+Additional copy-path scopes distinguish title copies/moves, mapping acquisition
+and queued upload fills. Upload-cache and texture-pool log rows record retained
+storage and fragmentation alongside the per-second memory samples.
+
+The memory sweep publishes GPU pressure at 90% of the Windows-reported budget,
+with recovery below 85%. Under pressure it releases idle submission and snapshot
+storage and empty texture blocks, retaining one spare staging/PC block. New
+texture allocations prefer fuller blocks so emptier ones can drain; explicit
+`VICTORY_POOL_PACK=0/1` still overrides that allocation policy. Active textures,
+upload completion ownership and texture quarantine intervals are retained.
 
 The external sampler records actual intervals, foreground PID comparisons,
 system and process CPU, the twelve busiest thread IDs, RAM and paging counters,

@@ -192,7 +192,7 @@ fn kept() -> u64 {
     if crate::residency::reclaim_idle_buffers() {
         return PRESSURED_SPARE;
     }
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    256 << 20
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

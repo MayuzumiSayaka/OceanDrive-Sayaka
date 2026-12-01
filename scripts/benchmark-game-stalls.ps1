@@ -40,6 +40,11 @@ function Read-StallLog([string]$Path, [datetime]$From = [datetime]::MinValue) {
             foreach ($pair in @(@('total_ms', 1), @('write_watch_ms', 2), @('list_steps_ms', 3), @('refresh_ms', 4), @('card_copies_ms', 5))) { $row[$pair[0]] = [double]::Parse($Matches[$pair[1]], [Globalization.CultureInfo]::InvariantCulture) }
         } elseif ($line -match 'list calls translated by threads of ours per frame .*?: ([\d.]+) in ([\d.]+) ms \(all threads\)') {
             $row.kind = 'list_translation'; $row.calls = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture); $row.summed_elapsed_ms = [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture)
+        } elseif ($line -match 'submission upload memory: ([\d.]+) MiB live, ([\d.]+) MiB idle') {
+            $row.kind = 'upload_cache'; $row.live_mib = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture); $row.idle_mib = [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture)
+        } elseif ($line -match 'texture blocks: (\d+) of (\d+) MB .*?, (\d+) MB held by textures, (\d+) MB free in them and (\d+) MB resting before reuse; (\d+) blocks empty') {
+            $row.kind = 'texture_pool'
+            foreach ($pair in @(@('blocks', 1), @('block_mib', 2), @('held_mib', 3), @('free_mib', 4), @('resting_mib', 5), @('empty_blocks', 6))) { $row[$pair[0]] = [long]$Matches[$pair[1]] }
         } else { continue }
         $rows += [pscustomobject]$row
     }

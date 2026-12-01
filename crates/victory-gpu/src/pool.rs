@@ -48,11 +48,12 @@ fn texture_block() -> u64 {
 }
 
 /// Whether a piece is cut from the fullest block it fits in, not the first
-/// (`VICTORY_POOL_PACK=1`; off unless asked for): the emptiest blocks are
+/// (`VICTORY_POOL_PACK=1`; otherwise under VRAM pressure): the emptiest blocks are
 /// left to drain, so that they go back whole ([`texture_block`]'s reason).
 fn pack() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_PACK").is_some_and(|v| v == "1"))
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var_os("VICTORY_POOL_PACK").map(|v| v == "1"))
+        .unwrap_or_else(crate::residency::video_pressured)
 }
 /// Bytes of a PC-memory texture block; smaller so commit pressure does not
 /// block pooling or force individual committed allocations.
@@ -83,7 +84,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
-        } else if pressure {
+        } else if pressure || crate::residency::video_pressured() {
             1
         } else {
             limit
@@ -93,7 +94,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = PC_TEXTURES.try_lock() {
         let pc_limit = if crate::residency::critical_commit() {
             0
-        } else if pressure {
+        } else if pressure || crate::residency::video_pressured() {
             1
         } else {
             limit
@@ -103,6 +104,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    if crate::residency::video_pressured() { return 0; }
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
@@ -286,6 +288,12 @@ impl<B: Clone> Pool<B> {
         if self.block_size == 0 { texture_block() } else { self.block_size }
     }
 
+    fn fullest(&self, len: u64, align: u64, ripe: Ripe) -> Option<usize> {
+        self.blocks.iter().enumerate().filter_map(|(i, b)| {
+            b.as_ref().filter(|b| ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i))
+        }).min().map(|(_, i)| i)
+    }
+
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
@@ -312,13 +320,7 @@ impl<B: Clone> Pool<B> {
         let mut found = None;
         if pack() {
             // The ripe block with the fewest free bytes that has a place.
-            let fullest = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i)))
-                .min();
-            found = fullest.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = self.fullest(len, align, ripe).and_then(|i| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
@@ -489,7 +491,7 @@ pub(crate) fn log() {
          empty, {thin} under a quarter used; longest free range {} KB a block on average; since the start {} textures put in free \
          space of card blocks for want of room, {} found none (VICTORY_PC_HOLES={})",
         texture_block() >> 20,
-        if pack() { "pieces from the fullest block, VICTORY_POOL_PACK=1" } else { "pieces from the first block with room" },
+        if pack() { "pieces from the fullest block" } else { "pieces from the first block with room" },
         HELD.load(Ordering::Relaxed) >> 20,
         free >> 20,
         resting >> 20,
@@ -1011,6 +1013,19 @@ unsafe fn texture_in_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packing_leaves_the_emptier_block_to_drain() {
+        let mut pool = Pool::new(2, BLOCK);
+        let a = pool.add(1, 0);
+        let b = pool.add(2, 0);
+        assert_eq!(pool.blocks[a].as_mut().unwrap().free.take(BLOCK / 4, 1), Some(0));
+        assert_eq!(pool.blocks[b].as_mut().unwrap().free.take(3 * BLOCK / 4, 1), Some(0));
+        assert_eq!(pool.fullest(BLOCK / 8, 1, Ripe::ALL), Some(b));
+        assert_eq!(pool.fullest(BLOCK / 2, 1, Ripe::ALL), Some(a));
+        assert_eq!(pool.blocks[a].as_ref().unwrap().free.1, 3 * BLOCK / 4);
+        assert_eq!(pool.blocks[b].as_ref().unwrap().free.1, BLOCK / 4);
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {

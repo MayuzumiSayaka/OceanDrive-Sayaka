@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Phase { Submit, Present, PresentSetup, PresentRecord, PresentApi, Meter, ListWait, Signal, SharedCut, CardCut, HostSubmit, AfterSend }
-const NAMES: [&str; 12] = ["submit", "present", "present_setup", "present_record", "present_api", "meter", "list_wait", "signal", "shared_cut", "card_cut", "host_submit", "after_send"];
+pub(crate) enum Phase { Submit, Present, PresentSetup, PresentRecord, PresentApi, Meter, ListWait, Signal, SharedCut, CardCut, HostSubmit, AfterSend, TitleCopy, TitleMove, MappingWait, UploadFill }
+const NAMES: [&str; 16] = ["submit", "present", "present_setup", "present_record", "present_api", "meter", "list_wait", "signal", "shared_cut", "card_cut", "host_submit", "after_send", "title_copy", "title_move", "mapping_wait", "upload_fill"];
 // Calls, wall microseconds, CPU microseconds, maximum wall microseconds.
-static TIMES: [[AtomicU64; 4]; 12] = [const { [const { AtomicU64::new(0) }; 4] }; 12];
+static TIMES: [[AtomicU64; 4]; 16] = [const { [const { AtomicU64::new(0) }; 4] }; 16];
 
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

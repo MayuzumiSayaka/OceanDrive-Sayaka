@@ -1,5 +1,18 @@
 # Ocean Drive history
 
+## Unreleased: VRAM-aware idle memory reclamation
+
+Publish VRAM pressure from the existing memory sweep, entering at 90% of the
+Windows budget and clearing below 85%. Retire idle upload/snapshot caches under
+that pressure even when system RAM has room. Limit idle submission upload
+storage to 256 MiB normally and 128 MiB under pressure. Reclaim empty texture
+blocks and pack new allocations into fuller blocks while pressure persists;
+keep existing live allocations and completion/quarantine rules.
+
+The stall capture now distinguishes title copies, moves, mapping acquisition
+and upload fills, and records upload-cache and texture-pool counters. These
+changes do not establish a measured gameplay FPS improvement.
+
 ## Unreleased: durable live captures
 
 Read active launcher logs with compatible file sharing. Flush each external

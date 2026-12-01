@@ -51,3 +51,8 @@ Joshua Odom, Geckomacabre, cxy0072019-sketch and JokerAttack.
 Thank you to the upstream maintainers and contributors whose work made this port possible.
 
 License notices are included separately in LICENSE, THIRD_PARTY_NOTICES.txt streamline/ and D3D12/.
+
+VIctory-xmem performance work: lobomfz, lucalocastro and contributors
+https://github.com/lobomfz/VIctory-xmem
+Texture-block draining design: crbns/victory-tapin
+https://github.com/crbns/victory-tapin

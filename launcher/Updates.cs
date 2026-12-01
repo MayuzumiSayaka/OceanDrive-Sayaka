@@ -226,6 +226,12 @@ namespace OceanDrive
             throw new IOException("An update path left its installation folder.");
         }
 
+        // stage is the package folder returned by Download, owned by this update operation.
+        public static void Discard(string stage)
+        {
+            Directory.Delete(Path.GetDirectoryName(stage), true);
+        }
+
         public static void Install(string stage, string target)
         {
             using (Process current = Process.GetCurrentProcess())

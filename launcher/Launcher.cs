@@ -2398,10 +2398,11 @@ namespace OceanDrive
             ThreadPool.QueueUserWorkItem(delegate
             {
                 bool handoff = false;
+                string stage = null;
                 try
                 {
                     long last = -1;
-                    string stage = Updates.Download(release, delegate(long bytes)
+                    stage = Updates.Download(release, delegate(long bytes)
                     {
                         if (cancelUpdate) throw new OperationCanceledException("Download canceled. Your installed version is unchanged.");
                         long percent = bytes * 100 / release.size;
@@ -2424,6 +2425,10 @@ namespace OceanDrive
                 catch (Exception error) { Ui(delegate { updateStatus.Text = "Update not installed: " + error.Message; }); }
                 finally
                 {
+                    if (!handoff && stage != null)
+                    {
+                        try { Updates.Discard(stage); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                    }
                     if (!handoff) Ui(delegate
                     {
                         updateBusy = false; installingUpdate = false; checkUpdates.Enabled = true; installUpdate.Enabled = true;

@@ -253,6 +253,7 @@ pub(crate) struct Piece {
 struct Block<B> {
     memory: B,
     free: Ranges,
+    draining: bool,
     /// The end of the highest piece ever taken: above it the memory is as
     /// it was made (zeros).
     used_to: u64,
@@ -290,7 +291,7 @@ impl<B: Clone> Pool<B> {
 
     fn fullest(&self, len: u64, align: u64, ripe: Ripe) -> Option<usize> {
         self.blocks.iter().enumerate().filter_map(|(i, b)| {
-            b.as_ref().filter(|b| ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i))
+            b.as_ref().filter(|b| !b.draining && ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i))
         }).min().map(|(_, i)| i)
     }
 
@@ -324,6 +325,7 @@ impl<B: Clone> Pool<B> {
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
+                    && !block.draining
                     && ripe.is(block)
                     && let Some(start) = block.free.take(len, align)
                 {
@@ -335,7 +337,7 @@ impl<B: Clone> Pool<B> {
         if found.is_none() && ripe.ahead > 0 && make.is_some() {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+                self.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(|b| !b.draining).map(|b| (b.made, i))).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
@@ -388,7 +390,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), draining: false, used_to: 0, made, since: crate::host::now_ms() });
         i
     }
 
@@ -428,8 +430,9 @@ impl<B: Clone> Pool<B> {
             let mut spare = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(block_size)) {
-                    spare += 1;
-                    if spare > most {
+                    let draining = block.as_ref().unwrap().draining;
+                    spare += usize::from(!draining);
+                    if draining || spare > most {
                         *block = None;
                     }
                 }
@@ -796,6 +799,43 @@ pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetPrivateData(&KEY, &mut size, None) }.is_ok()
 }
 
+/// The video-memory piece attached by `give_back_with`, read once when
+/// its HostTexture is constructed. GetPrivateData adds a COM reference.
+pub(crate) fn piece(texture: &ID3D12Resource) -> Option<Piece> {
+    let mut owner: *mut c_void = std::ptr::null_mut();
+    let mut size = std::mem::size_of_val(&owner) as u32;
+    unsafe {
+        texture.GetPrivateData(&KEY, &mut size, Some((&raw mut owner).cast())).ok()?;
+        let reclaim = &*owner.cast::<Reclaim>();
+        let piece = (!reclaim.pc).then_some(reclaim.piece);
+        release(owner);
+        piece
+    }
+}
+
+/// Partly empty blocks whose current allocations could all be relocated.
+/// Wait for one draining block to retire before starting another.
+pub(crate) fn drain_candidates() -> Vec<(usize, u64)> {
+    let pool = lock(&TEXTURES);
+    if pool.blocks.iter().flatten().any(|b| b.draining) { return Vec::new(); }
+    let size = pool.size();
+    let now = now();
+    pool.blocks.iter().enumerate().filter_map(|(i, b)| {
+        let b = b.as_ref()?;
+        (b.free.1 >= size / 2 && b.free.1 < size && now.saturating_sub(b.since) >= 5000)
+            .then_some((i, size - b.free.1))
+    }).collect()
+}
+
+pub(crate) fn drain(block: usize, draining: bool) {
+    lock(&TEXTURES).blocks[block].as_mut().unwrap().draining = draining;
+}
+
+impl Piece {
+    pub(crate) fn block(self) -> usize { self.block }
+    pub(crate) fn bytes(self) -> u64 { self.len }
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece, pc: bool) {
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, pc }));
@@ -1013,6 +1053,20 @@ unsafe fn texture_in_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draining_blocks_are_not_refilled_even_by_the_unripe_fallback() {
+        let mut pool = Pool::<u64>::new(0, 1024);
+        let old = pool.add(1, 0);
+        pool.blocks[old].as_mut().unwrap().free.take(128, 1).unwrap();
+        pool.blocks[old].as_mut().unwrap().draining = true;
+        assert_eq!(pool.fullest(128, 1, Ripe::ALL), None);
+        let ripe = Ripe { started: 5, finished: 0, ahead: 1 };
+        let (piece, memory, _) = pool.take_ripe(128, 1, 0, ripe, Some(|| Some(2))).unwrap();
+        assert_ne!(piece.block, old);
+        assert_eq!(memory, 2);
+        assert_eq!(pool.blocks[old].as_ref().unwrap().free.1, 896);
+    }
 
     #[test]
     fn packing_leaves_the_emptier_block_to_drain() {
@@ -1241,6 +1295,8 @@ mod tests {
         let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
         assert!(pooled(&t) && crate::host::in_card_heap(&t), "cut from a block: may get an aliasing barrier");
+        assert!(piece(&t).is_some());
+        assert_eq!(crate::host::references(&t), 1, "piece lookup does not retain the texture");
         // An allocation of its own in the card's memory may not (the runtime
         // refuses the barrier: run exp1-vram).
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };

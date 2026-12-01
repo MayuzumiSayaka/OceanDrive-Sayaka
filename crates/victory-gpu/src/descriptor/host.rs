@@ -235,6 +235,7 @@ pub(crate) struct HostHeap {
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
     remap_cursor: RangeCursor,
+    moved_cursor: RangeCursor,
     page_write_cursor: RangeCursor,
     bake_write_cursor: RangeCursor,
     /// The slots that may be in `placed` (a slot noted there is put here
@@ -1117,6 +1118,14 @@ pub(crate) fn remapped(at: usize, len: usize) {
     if REMAPPED.add(start, end) {
         STALE[2].fetch_add(1, Relaxed);
     }
+}
+
+/// Host texture relocations wake their exact placed-texture slots in
+/// every heap. Upload completion publishes the new copy through the usual flip.
+static MOVED: RangeHistory = RangeHistory::new();
+
+pub(crate) fn moved(start: u64) {
+    MOVED.add(start, start + 1);
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -2599,6 +2608,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             remap_cursor: REMAPPED.cursor(),
+            moved_cursor: MOVED.cursor(),
             page_write_cursor: PAGE_WRITTEN.cursor(),
             bake_write_cursor: PAGE_WRITTEN.cursor(),
             placed: {
@@ -2988,7 +2998,16 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
-        REMAPPED.apply(&self.remap_cursor, |changes| {
+        let moved = MOVED.apply(&self.moved_cursor, |changes| {
+            let mut slots = self.slots_affected(changes, |spans, start, _| spans.slots_at(start));
+            slots.sort_unstable();
+            slots.dedup();
+            slots.retain(|&slot| !self.tabled_lately(slot, frame));
+            let mut textures = self.queue(super::queue_site::MADE_DUE);
+            for &slot in &slots { textures.changed(slot, frame, frame + 1); }
+            slots.len()
+        }).unwrap_or(0);
+        moved + REMAPPED.apply(&self.remap_cursor, |changes| {
             let mut slots = self.slots_affected(changes, Spans::slots_in);
             slots.sort_unstable();
             slots.dedup();
@@ -7533,6 +7552,30 @@ mod tests {
         spans.forget(4);
         spans.forget(7);
         assert!(spans.by_start.is_empty() && spans.by_slot.is_empty());
+    }
+
+    #[test]
+    fn relocation_reaches_every_heap_and_keeps_unrelated_slots_asleep() {
+        let Some(first) = HostHeap::new(false, 8) else { return };
+        let second = HostHeap::new(false, 8).unwrap();
+        let unrelated = HostHeap::new(false, 8).unwrap();
+        let at = 0x7fdd_0000_0000u64;
+        let view = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        for (heap, address) in [(&first, at), (&second, at), (&unrelated, at + 0x10000)] {
+            heap.note_buffer(1, Some(&view(address)), false);
+            let (_, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+            heap.texture_slot_done(1, write, None);
+        }
+        moved(at);
+        assert_eq!(unrelated.texture_slots_remapped(1000), 0);
+        assert_eq!(first.texture_slots_remapped(1000), 1);
+        assert_eq!(second.texture_slots_remapped(1000), 1);
+        assert_eq!(first.texture_slots_remapped(1001), 0);
+        assert_eq!(second.texture_slots_remapped(1001), 0);
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due

@@ -1288,6 +1288,7 @@ struct Resource {
 #[cfg(windows)]
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    piece: Option<crate::pool::Piece>,
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
@@ -1359,6 +1360,7 @@ struct Hosted {
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
+    copy_destination: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
     /// ([`want_level`]; `u32::MAX`: none said).
     wanted: std::sync::atomic::AtomicU32,
@@ -2386,6 +2388,83 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// A copy destination must keep its GPU contents. Published before a
+/// recording thread obtains its host copy, so relocation cannot replace
+/// that copy between lookup and recording the write.
+#[cfg(windows)]
+pub(crate) fn copy_destination(this: This) {
+    if !this.is_null() {
+        resource(this).host.copy_destination.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Relocate one sparse block at a time under video-memory pressure.
+/// Only copies reconstructible from title memory participate; references
+/// to the old copy stay alive through REPLACED and the existing slot flips.
+#[cfg(windows)]
+fn drain_texture_block(all: &std::collections::BTreeSet<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if !crate::residency::video_pressured()
+        || !*ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MOVE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    if now < NEXT.load(Relaxed) { return; }
+    NEXT.store(now + 1000, Relaxed);
+    let budget = *BUDGET.get_or_init(|| std::env::var("VICTORY_POOL_MOVE_MB").ok()
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(128).clamp(8, 4096) << 20);
+    let candidates = crate::pool::drain_candidates();
+    if candidates.is_empty() { return; }
+    let mut eligible = std::collections::BTreeMap::<usize, (u64, Vec<usize>)>::new();
+    for &at in all {
+        // The caller holds the resource table, so these objects remain live.
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || !r.host.placed.load(Relaxed)
+            || r.host.copy_destination.load(std::sync::atomic::Ordering::Acquire) || crate::texture::host_wrote(at) { continue; }
+        let Ok(made) = r.host.made.try_lock() else { continue };
+        let Some((host, None)) = made.as_ref() else { continue };
+        let Some(piece) = host.piece else { continue };
+        if candidates.iter().any(|&(b, _)| b == piece.block()) {
+            let entry = eligible.entry(piece.block()).or_default();
+            entry.0 += piece.bytes();
+            entry.1.push(at);
+        }
+    }
+    // Account for every allocated piece: GPU-written textures, stale copies
+    // retained by slots, and quarantined pieces cannot strand this block.
+    let selected = candidates.into_iter().filter(|&(block, live)| {
+        live <= budget && eligible.get(&block).is_some_and(|e| e.0 == live)
+    }).min_by_key(|&(_, live)| live);
+    let Some((block, _)) = selected else { return };
+    crate::pool::drain(block, true);
+    let moving = eligible.remove(&block).unwrap().1;
+    let expected = moving.len();
+    let mut bytes = 0;
+    let mut moved = 0;
+    for at in moving {
+        let r = unsafe { &*(at as *const Resource) };
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        // Resource replacement and GPU writes can race the selection pass.
+        if r.host.copy_destination.load(std::sync::atomic::Ordering::Acquire)
+            || crate::texture::host_wrote(at) || !made.as_ref().is_some_and(|(h, twin)| {
+            twin.is_none() && h.piece.is_some_and(|p| p.block() == block)
+        }) { continue; }
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        if let Some(old) = made.take() {
+            bytes += old.0.bytes;
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+            crate::descriptor::host::moved(r.data() as u64);
+            moved += 1;
+        }
+    }
+    if moved != expected { crate::pool::drain(block, false); }
+    tracing::info!(block, moved, mb = bytes >> 20, "texture pool: sparse block draining");
+}
+
 /// Fragmented holes are reusable capacity, not released VRAM. Under
 /// physical pressure they must not make idle textures look cheap to retain.
 #[cfg(windows)]
@@ -2532,6 +2611,7 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    drain_texture_block(&all);
     back_to_card(&all, memory);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -2808,6 +2888,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
+            piece: crate::pool::piece(&texture),
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
@@ -2833,6 +2914,7 @@ impl HostTexture {
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
+            piece: None,
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
@@ -3372,6 +3454,7 @@ fn hand_out_resource(
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
+            copy_destination: Default::default(),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
         },

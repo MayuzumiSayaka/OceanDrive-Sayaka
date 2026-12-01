@@ -1,5 +1,13 @@
 # Ocean Drive history
 
+## Unreleased: shared-read dependency scaling
+
+Merge shared-buffer read ranges once per command list instead of repeatedly
+sorting the growing union for each buffer. Preserve the dependency union at
+every list boundary. Add an offline growth benchmark and opt-in timing for
+the previously unmeasured cut planning, full host submit and post-send stages.
+Synthetic timing improvements do not establish gameplay FPS gains.
+
 ## Unreleased: live stall benchmark
 
 Add opt-in elapsed/thread-CPU timings across submission, presentation and frame

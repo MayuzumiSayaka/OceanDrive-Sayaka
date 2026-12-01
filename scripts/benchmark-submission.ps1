@@ -20,7 +20,7 @@ try {
     $binary = $artifacts[-1].executable
     if (-not $binary) { throw 'No benchmark executable found.' }
     $checks = @()
-    foreach ($filter in @('host::refresh_tests::', 'host::batch::', 'watch::tests::', 'queue::behind::tests::', 'watch::query::tests::')) {
+    foreach ($filter in @('host::refresh_tests::', 'host::batch::', 'watch::tests::', 'queue::behind::tests::', 'watch::query::tests::', 'host::late_tests::batched_shared_reads_preserve_every_list_boundary')) {
         $result = @(& $binary $filter --test-threads=1 2>&1)
         $code = $LASTEXITCODE
         $summary = @($result | Where-Object { "$_" -match '^test result:' })
@@ -48,6 +48,16 @@ try {
         }
         if ($found -ne 3) { throw "Expected three measured workloads for $mode; found $found." }
     }
+    $growth = @()
+    $result = @(& $binary 'host::late_tests::bench_shared_read_union_growth' --exact --ignored --nocapture --test-threads=1 2>&1)
+    if ($LASTEXITCODE -ne 0) { $result | ForEach-Object { Write-Host $_ }; throw 'Shared dependency growth benchmark failed.' }
+    foreach ($line in $result) {
+        if ("$line" -match 'OD_BENCH shared_read_union buffers=(\d+) individual_us=([\d.]+) batched_us=([\d.]+)') {
+            $growth += @{ buffers = [int]$Matches[1]; individual_us = [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture); batched_us = [double]::Parse($Matches[3], [Globalization.CultureInfo]::InvariantCulture) }
+            Write-Host $line
+        }
+    }
+    if ($growth.Count -ne 3) { throw 'Expected three dependency growth workloads.' }
     if ($QueryExperiment) {
         & $binary 'watch::query::tests::bench_submission_write_watch' --exact --ignored --nocapture --test-threads=1
         if ($LASTEXITCODE -ne 0) { throw 'Write-watch experiment failed correctness checks.' }
@@ -57,7 +67,7 @@ try {
     $fingerprint = ($files | ForEach-Object { "$_ $((Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash)" }) -join "`n"
     $hasher = [Security.Cryptography.SHA256]::Create()
     try { $suiteHash = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($fingerprint))).Replace('-', '').ToLowerInvariant() } finally { $hasher.Dispose() }
-    $report = @{ schema = 1; revision = $revision; suite_sha256 = $suiteHash; logical_processors = [Environment]::ProcessorCount; profile = 'release x86-64-v3; diagnostics disabled'; utc = [DateTime]::UtcNow.ToString('o'); scope = 'CPU submission resource preparation; no game, driver rendering or FPS measurement'; checks = $checks; metrics = $metrics }
+    $report = @{ schema = 1; revision = $revision; suite_sha256 = $suiteHash; logical_processors = [Environment]::ProcessorCount; profile = 'release x86-64-v3; diagnostics disabled'; utc = [DateTime]::UtcNow.ToString('o'); scope = 'CPU submission resource preparation; no game, driver rendering or FPS measurement'; checks = $checks; metrics = $metrics; dependency_growth = $growth }
     $regressions = @()
     if ($Baseline) {
         $prior = Get-Content -LiteralPath $Baseline -Raw | ConvertFrom-Json

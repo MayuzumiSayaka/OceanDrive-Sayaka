@@ -41,6 +41,15 @@ does not reproduce the title's full command stream, driver stalls, GPU queue
 timing, image correctness, VRAM pressure, frame generation or gameplay FPS.
 Those require graphics workloads and occasional game validation.
 
+The suite also compares incremental versus once-per-list read-range unions at
+256, 1,024 and 4,096 disjoint buffers. The incremental path repeatedly sorts the
+growing union; the runtime now batches this work at the same list boundary.
+An independent byte-coverage test preserves overlapping ranges and dependencies
+at every boundary. On the development machine the 4,096-range synthetic case
+took 67.5 ms incrementally versus 0.060 ms batched; this is not a measured game
+FPS gain. The growth records are saved separately from the preparation baseline
+metrics and are not currently included in the baseline regression gate.
+
 ## Live stall capture
 
 `benchmark-game-stalls.ps1 -LauncherPath <OceanDrive.exe>` launches with the
@@ -52,7 +61,9 @@ open after capture; no input, settings or scheduling priorities are changed.
 The optimized runtime retains all four recent memory changes. Ordinary play
 leaves internal stall accounting disabled. Benchmark mode records elapsed and
 thread CPU time for submission, presentation setup/recording/API calls,
-frame-meter/logging work, translated-list waits and queue signals. Parent and
+frame-meter/logging work, translated-list waits and queue signals. Additional
+phases identify shared-read cut planning, card cut planning, the
+complete host-submit call and post-submit bookkeeping. Parent and
 child phases overlap: do not add their totals. Thread CPU accounting is coarse
 for very short operations; interval totals are more useful. Elapsed minus CPU
 time includes both blocking and descheduling, rather than proving a lock wait.
@@ -76,3 +87,7 @@ cannot recover missing internal phases or historical foreground state.
 `-TargetProcessId` and `-CapturedLog` allow sampler validation against an existing
 process. They are not needed for normal game capture. This is a live diagnostic
 workload, not deterministic replay or a substitute for function-stack profiling.
+
+The capture uses .NET SHA-256 rather than depending on the `Get-FileHash`
+command. Re-running the launcher capture attaches to a matching game that is
+already running instead of starting another copy.

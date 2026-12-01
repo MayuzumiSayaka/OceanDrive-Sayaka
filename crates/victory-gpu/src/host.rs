@@ -4072,6 +4072,7 @@ impl Drop for SharedReads {
 }
 
 fn shared_cut_for(runs: &[&HostList]) -> Option<usize> {
+    let _measured = crate::stall::begin(crate::stall::Phase::SharedCut);
     if !crate::shared::any_storage() { return None; }
     let mut reads = Vec::new();
     for (index, list) in runs.iter().enumerate() {
@@ -4080,10 +4081,13 @@ fn shared_cut_for(runs: &[&HostList]) -> Option<usize> {
             Step::Copy(dst, _, len) | Step::Move(dst, _, len) => touches(&reads, *dst, dst + len),
             _ => false,
         }) { return Some(index); }
-        for shadow in deferred.shared_buffers.values().filter(|s| s.shares_storage()) {
+        let more = deferred.shared_buffers.values().filter(|s| s.shares_storage()).flat_map(|shadow| {
             let (at, len) = shadow.span();
-            join_ranges(&mut reads, shadow.write_aliases(&[(at as usize, (at + len) as usize)]));
-        }
+            shadow.write_aliases(&[(at as usize, (at + len) as usize)])
+        });
+        // Only the next list consults reads. Merge all this list's reads
+        // once, rather than sorting the growing union for every buffer.
+        join_ranges(&mut reads, more);
     }
     None
 }
@@ -5197,6 +5201,58 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 #[cfg(test)]
 mod late_tests {
     use super::{continues, join_ranges, touches};
+
+    #[test]
+    fn batched_shared_reads_preserve_every_list_boundary() {
+        let (mut individual, mut batched) = (Vec::new(), Vec::new());
+        let mut covered = [false; 8192];
+        for list in 0..12 {
+            let ranges: Vec<_> = (0..128).map(|i| {
+                let from = (list * 199 + i * 37) % 8000;
+                (from, from + i % 17)
+            }).collect();
+            for &(a, b) in &ranges {
+                covered[a..b].fill(true);
+                join_ranges(&mut individual, [(a, b)]);
+            }
+            join_ranges(&mut batched, ranges);
+            assert_eq!(individual, batched);
+            for (at, &expected) in covered.iter().enumerate() {
+                assert_eq!(touches(&batched, at, at + 1), expected);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU benchmark for growing shared-buffer dependency sets"]
+    fn bench_shared_read_union_growth() {
+        for count in [256, 1024, 4096] {
+            let ranges: Vec<_> = (0..count).map(|i| {
+                let from = ((i * 7919) % count) * 4;
+                (from, from + 2)
+            }).collect();
+            let expected: Vec<_> = (0..count).map(|i| (i * 4, i * 4 + 2)).collect();
+            let mut times: [Vec<f64>; 2] = Default::default();
+            for round in 0..6 {
+                for batched in [round % 2 == 1, round % 2 == 0] {
+                    let mut union = Vec::new();
+                    let start = std::time::Instant::now();
+                    if batched {
+                        join_ranges(&mut union, ranges.iter().copied());
+                    } else {
+                        for &range in &ranges { join_ranges(&mut union, [range]); }
+                    }
+                    times[usize::from(batched)].push(start.elapsed().as_secs_f64() * 1e6);
+                    assert_eq!(union, expected);
+                }
+            }
+            let [individual, batched] = times.map(|mut samples| {
+                samples.sort_by(f64::total_cmp);
+                (samples[2] + samples[3]) / 2.0
+            });
+            println!("OD_BENCH shared_read_union buffers={count} individual_us={individual:.2} batched_us={batched:.2} speedup={:.2}", individual / batched);
+        }
+    }
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
@@ -6950,6 +7006,7 @@ impl Host {
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         let apart = split_send();
         let sent = {
+            let _measured = crate::stall::begin(crate::stall::Phase::HostSubmit);
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true, apart)
         };
@@ -6959,6 +7016,7 @@ impl Host {
             return;
         };
         let after = std::time::Instant::now();
+        let _measured_after = crate::stall::begin(crate::stall::Phase::AfterSend);
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {

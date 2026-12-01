@@ -719,6 +719,7 @@ fn does_and_fills(
 /// list ([`BEHIND_PLACED`]) is done on the card in front of a submission of
 /// its own, behind that copy.
 pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
+    let _measured = crate::stall::begin(crate::stall::Phase::CardCut);
     if stage() == 0 || !relay_exact() || !placed_order() || runs.len() < 2 {
         return None;
     }

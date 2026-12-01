@@ -177,9 +177,9 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Splitting keeps the placeholder, but changes its GPU access.
             if !base.is_null() {
-                let changing = victory_gpu::title_memory_protecting(base as usize, size);
+                // Only the protection ledger changes; no CPU data is written
+                // and no physical mapping is replaced by this early return.
                 note_gpu_protection(base as usize, size, asked);
-                drop(changing);
             }
             unsafe { windows_sys::Win32::Foundation::SetLastError(entered) };
             return base;

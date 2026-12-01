@@ -1,5 +1,26 @@
 # Ocean Drive history
 
+## Unreleased: bounded preparation metadata caches
+
+Reuse upload copy-layout plans in a bounded four-entry per-thread cache, and
+console mip/swizzle layouts in a 64-entry per-thread cache. Cache metadata only;
+payload bytes, live addresses and GPU completion ownership remain current.
+Descriptor scans reuse worker scratch storage and hoist immutable frame policy.
+
+The large-refresh early filter is available as VICTORY_REFRESH_PREFILTER_LARGE=1,
+but stays off by default because mixed-write offline workloads regressed. The
+existing parallel refresh path and all memory improvements remain enabled.
+
+DLSS without frame generation now uses the existing Streamline presentation
+proxy by default, addressing missing presentation bookkeeping notifications.
+VICTORY_STREAMLINE_PRESENT=0 opts out; frame generation keeps its own proxy.
+
+The preparation/cache audit is in docs/nvidia-performance.md. Targeted byte,
+alias, remap, descriptor and cache tests passed. Synthetic upload layout
+planning measured 8.30 to 0.96 microseconds; console layout calculation measured
+0.167 to 0.047 microseconds on this PC. These are metadata microbenchmarks, not
+a measured game FPS gain.
+
 ## Unreleased: Windows adaptations of VIctory-xmem performance work
 
 Pipeline wait budgets advance monotonically: an older recording thread cannot

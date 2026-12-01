@@ -1,5 +1,33 @@
 # Ocean Drive history
 
+## Unreleased: Windows adaptations of VIctory-xmem performance work
+
+Pipeline wait budgets advance monotonically: an older recording thread cannot
+reset a newer frame's budget. Pipeline cache stores and saves now use a bounded
+background queue, returning newly compiled pipelines without waiting for cache
+serialization. Queue saturation drops cache entries rather than delaying draws.
+Normal saves are limited to once a minute; unchanged list files are not rewritten.
+
+Under VRAM pressure, drain one sparse texture block at a time, with a configurable
+128 MiB-per-second ceiling (`VICTORY_POOL_MOVE_MB`). Only blocks whose allocations
+are entirely reconstructible from title memory qualify. Copy destinations are
+marked before recording obtains their host texture. Old copies retain their
+existing GPU/list/slot lifetimes, and replacements become visible after upload.
+Every descriptor heap receives relocation events through its own journal cursor.
+`VICTORY_POOL_MOVE=0` disables relocation. Previous memory changes remain enabled.
+
+Imported the optional dominated raw-SRV-load optimizer from VIctory-xmem commit
+fd19a20614b5e080b4bf6211ac5b7ebda682afc9. The normal optimization mask remains 63;
+191 adds the experimental pass and uses distinct shader cache keys. It is not
+enabled by default without image and GPU-time comparisons. Cache scheduling and
+relocation adapt ideas from lobomfz/VIctory-xmem and crbns/victory-tapin.
+
+The Linux/RADV title-memory page mover and its BAR readback path are not imported:
+this Windows build does not migrate title pages into that custom GPU-memory
+backend. Shared title buffers use system-memory storage, and GPU-only copies
+already have explicit readback paths. No gameplay FPS gain is established by
+the offline checks.
+
 ## Unreleased: VRAM-aware idle memory reclamation
 
 Publish VRAM pressure from the existing memory sweep, entering at 90% of the

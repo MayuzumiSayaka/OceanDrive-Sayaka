@@ -37,6 +37,22 @@ https://github.com/FQY55kai/ZJOU-VICTORY
 myokex and victory-amd contributors
 https://github.com/myokex/victory-amd
 
+Additional upstream integrations:
+RedLightDOWN and VIvidia contributors
+https://github.com/RedLightDOWN/VIvidia
+
+ReTerryDavis (zeex64) and ReVIctory contributors
+https://github.com/ReTerryDavis/ReVIctory
+
+rrxlb and Miranda contributors
+https://github.com/OBERON-gg/miranda
+
+NotRexed and ProjectLeonida/mandy contributors
+https://github.com/ProjectLeonida/mandy
+
+monte-alt and Vesper contributors
+https://github.com/monte-alt/vesper
+
 Additional v0.8.2 integration contributors:
 Grein, kc01-8, kibagami-nc, DoubleGhosty, Biskwit, Manley.B and Yoshi-233.
 

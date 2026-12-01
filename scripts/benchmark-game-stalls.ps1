@@ -9,6 +9,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+function Get-StallFileHash([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+    finally { $hash.Dispose(); $stream.Dispose() }
+}
+
 function Read-StallLog([string]$Path, [datetime]$From = [datetime]::MinValue) {
     $rows = @()
     foreach ($raw in [IO.File]::ReadLines($Path)) {
@@ -49,6 +56,7 @@ function Write-StallReport($Samples, $Rows, [string]$Directory, [string]$Runtime
     })
     if (-not $phaseSummary.Count) { $findings += 'No internal phase timings: this log cannot locate the unmeasured submission/presentation gap. Use the benchmark launcher build.' }
     foreach ($phase in @($phaseSummary | Where-Object focus -ne 'background')) {
+        if ($phase.mean_cpu_ms -gt 10 -and $phase.mean_cpu_ms -ge $phase.mean_wall_ms * 0.7) { $findings += "$($phase.phase): CPU work dominates this phase; investigate its algorithms and workload growth." }
         if ($phase.mean_wall_ms -gt 10 -and $phase.mean_cpu_ms -lt $phase.mean_wall_ms * 0.5) { $findings += "$($phase.phase): elapsed time substantially exceeds CPU time; investigate blocking, scheduling and driver waits in this phase." }
         if ($phase.phase -eq 'meter' -and $phase.mean_wall_ms -gt 2) { $findings += 'Frame-meter/logging work is significant on the submission thread.' }
     }
@@ -113,9 +121,15 @@ if ($AnalyzeLog) {
 Initialize-StallNative
 $began = [datetime]::UtcNow
 if ($TargetProcessId -and $LauncherPath) { throw 'Choose either an existing target or a launcher.' }
-if ($LauncherPath) { Start-Process -FilePath $LauncherPath -ArgumentList '--stall-benchmark','--play' | Out-Null }
+$existing = @()
+if ($LauncherPath) {
+    $existing = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" | Where-Object { $_.CommandLine -match '\srun\s' -and $_.ExecutablePath -eq (Join-Path (Split-Path $LauncherPath -Parent) 'victory.exe') })
+    if ($existing.Count -gt 1) { throw 'More than one matching game is running.' }
+    if (-not $existing.Count) { Start-Process -FilePath $LauncherPath -ArgumentList '--stall-benchmark','--play' | Out-Null }
+}
 Write-Host 'Waiting for gameplay to start; shader preparation is excluded.'
 $game = $null
+if ($existing.Count) { $game = Get-Process -Id $existing[0].ProcessId }
 if ($TargetProcessId) { $game = Get-Process -Id $TargetProcessId -ErrorAction Stop }
 while (-not $game -and ([datetime]::UtcNow - $began).TotalSeconds -lt $WaitSeconds) {
     $found = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" | Where-Object { $_.CommandLine -match '\srun\s' -and (-not $LauncherPath -or $_.ExecutablePath -eq (Join-Path (Split-Path $LauncherPath -Parent) 'victory.exe')) })
@@ -124,7 +138,7 @@ while (-not $game -and ([datetime]::UtcNow - $began).TotalSeconds -lt $WaitSecon
     Start-Sleep -Seconds 1
 }
 if (-not $game) { throw 'No game process started before the capture timeout.' }
-$runtimeHash = (Get-FileHash -LiteralPath $game.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+$runtimeHash = Get-StallFileHash $game.Path
 $captureStart = [datetime]::UtcNow
 $lastTime = $captureStart; $lastCpu = $game.TotalProcessorTime.TotalMilliseconds
 $lastSystem = [OceanStallNative]::Times(); $lastThreads = Get-StallThreads $game

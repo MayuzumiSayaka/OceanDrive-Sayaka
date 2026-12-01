@@ -3,6 +3,7 @@ param(
     [ValidateRange(5, 600)][int]$Seconds = 300,
     [ValidateRange(5, 1800)][int]$WaitSeconds = 600,
     [string]$AnalyzeLog,
+    [string]$RecoverCapture,
     [int]$TargetProcessId,
     [string]$CapturedLog,
     [string]$OutputDirectory
@@ -18,7 +19,10 @@ function Get-StallFileHash([string]$Path) {
 
 function Read-StallLog([string]$Path, [datetime]$From = [datetime]::MinValue) {
     $rows = @()
-    foreach ($raw in [IO.File]::ReadLines($Path)) {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    $reader = New-Object IO.StreamReader($stream)
+    try {
+    while ($null -ne ($raw = $reader.ReadLine())) {
         $line = [regex]::Replace($raw, '\x1b\[[0-9;]*[A-Za-z]', '')
         if ($line -notmatch '^(\d{4}-\d\d-\d\dT[^ ]+)') { continue }
         $utc = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
@@ -39,6 +43,7 @@ function Read-StallLog([string]$Path, [datetime]$From = [datetime]::MinValue) {
         } else { continue }
         $rows += [pscustomobject]$row
     }
+    } finally { $reader.Dispose() }
     return $rows
 }
 
@@ -113,11 +118,18 @@ function Get-StallThreads($Game) {
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
-if (-not $OutputDirectory) { $OutputDirectory = Join-Path $env:LOCALAPPDATA ('OceanDrive\benchmarks\stall-' + [datetime]::UtcNow.ToString('yyyyMMdd-HHmmss')) }
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path $env:LOCALAPPDATA ('OceanDrive\benchmarks\stall-' + [datetime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')) }
 if ($AnalyzeLog) {
-    Write-StallReport @() @(Read-StallLog $AnalyzeLog) $OutputDirectory ''
+    $savedSamples = @(); $savedHash = ''; $from = [datetime]::MinValue
+    if ($RecoverCapture) {
+        $metadata = Get-Content -LiteralPath (Join-Path $RecoverCapture 'capture.json') -Raw | ConvertFrom-Json
+        $savedSamples = @(Get-Content -LiteralPath (Join-Path $RecoverCapture 'samples.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+        $savedHash = $metadata.runtime_sha256; $from = [datetime]::Parse($metadata.start_utc).ToUniversalTime()
+    }
+    Write-StallReport $savedSamples @(Read-StallLog $AnalyzeLog $from) $OutputDirectory $savedHash
     return
 }
+if ($RecoverCapture) { throw 'RecoverCapture requires AnalyzeLog.' }
 Initialize-StallNative
 $began = [datetime]::UtcNow
 if ($TargetProcessId -and $LauncherPath) { throw 'Choose either an existing target or a launcher.' }
@@ -143,7 +155,17 @@ $captureStart = [datetime]::UtcNow
 $lastTime = $captureStart; $lastCpu = $game.TotalProcessorTime.TotalMilliseconds
 $lastSystem = [OceanStallNative]::Times(); $lastThreads = Get-StallThreads $game
 $samples = @(); $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+$capture = [ordered]@{ schema = 1; runtime_sha256 = $runtimeHash; process_id = $game.Id; start_utc = $captureStart.ToString('o'); requested_seconds = $Seconds }
+$captureFile = Join-Path $OutputDirectory 'capture.json'
+[IO.File]::WriteAllText($captureFile, ($capture | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+$sampleFile = Join-Path $OutputDirectory 'samples.jsonl'
+$sampleStream = [IO.File]::Open($sampleFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+$sampleWriter = New-Object IO.StreamWriter($sampleStream, (New-Object Text.UTF8Encoding($false)))
+$sampleWriter.AutoFlush = $true
 Write-Host "Capturing for $Seconds seconds. Keep the game foreground and reproduce the slow scene."
+Write-Host "Saving each sample immediately: $sampleFile"
+try {
 while (([datetime]::UtcNow - $captureStart).TotalSeconds -lt $Seconds) {
     Start-Sleep -Seconds 1
     $game.Refresh(); if ($game.HasExited) { break }
@@ -173,8 +195,15 @@ while (([datetime]::UtcNow - $captureStart).TotalSeconds -lt $Seconds) {
     }
     $row.collection_ms = ([datetime]::UtcNow - $now).TotalMilliseconds
     $samples += [pscustomobject]$row
+    $sampleWriter.WriteLine(($row | ConvertTo-Json -Depth 8 -Compress))
     $lastTime = $now; $lastCpu = $cpu; $lastSystem = $system; $lastThreads = $threads
     if ($samples.Count % 15 -eq 0) { Write-Host "Captured $($samples.Count) samples." }
+}
+} finally {
+    $sampleWriter.Dispose()
+    $capture.end_utc = [datetime]::UtcNow.ToString('o')
+    $capture.samples = $samples.Count
+    [IO.File]::WriteAllText($captureFile, ($capture | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
 }
 $log = if ($CapturedLog) { Get-Item -LiteralPath $CapturedLog } else { Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'OceanDrive\logs') -Filter 'ocean-drive-*.log' | Where-Object { $_.LastWriteTimeUtc -ge $began } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1 }
 if (-not $log) { throw 'No game log was written for this capture.' }

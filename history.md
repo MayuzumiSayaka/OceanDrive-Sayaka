@@ -1,5 +1,11 @@
 # Ocean Drive history
 
+## Unreleased: durable live captures
+
+Read active launcher logs with compatible file sharing. Flush each external
+sample to disk during capture and preserve capture metadata before analysis.
+Reports can be rebuilt from those saved samples after a finalization failure.
+
 ## Unreleased: shared-read dependency scaling
 
 Merge shared-buffer read ranges once per command list instead of repeatedly

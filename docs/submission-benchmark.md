@@ -76,6 +76,9 @@ than one second apart. It does not install a profiler or require elevation.
 
 Timestamped data, focus-separated frame/phase summaries and investigation hints
 are saved under `%LOCALAPPDATA%\OceanDrive\benchmarks\stall-<UTC timestamp>\`.
+Each sample is flushed immediately to `samples.jsonl`, with capture metadata in
+`capture.json`, before final report generation. Live logs are opened with read,
+write and delete sharing, so an open launcher log writer does not block analysis.
 `report.json` includes existing resource-preparation and list-translation timing
 lines for correlation. `summary.txt` highlights large wall/CPU gaps, expensive
 meter work, single-core saturation and memory pressure without treating those
@@ -84,6 +87,8 @@ from automatic stall findings. Unknown-focus logs remain labeled unknown.
 
 `-AnalyzeLog <log>` analyzes an existing run without starting the game; old logs
 cannot recover missing internal phases or historical foreground state.
+Add `-RecoverCapture <capture directory>` to rebuild a report from saved samples
+after a final report failure, without collecting another gameplay run.
 `-TargetProcessId` and `-CapturedLog` allow sampler validation against an existing
 process. They are not needed for normal game capture. This is a live diagnostic
 workload, not deterministic replay or a substitute for function-stack profiling.

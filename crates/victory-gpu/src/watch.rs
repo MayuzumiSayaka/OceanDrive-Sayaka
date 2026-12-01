@@ -4066,6 +4066,12 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // MEM_RELEASE supplies size zero: clear every protected sub-range of
+    // the still-live allocation before Windows can reuse its address.
+    if crate::gpu_protection::has_gpu_readonly_from(at) {
+        let end = if len == 0 { allocation_end(at, at) } else { at.saturating_add(len) };
+        if end > at { crate::gpu_protection::gpu_readonly_freed(at, end - at); }
+    }
     crate::root_pages::changed(at, len);
     mapping_changed(at, len);
     crate::shadow::write_combined_freed(at, len);

@@ -4267,6 +4267,29 @@ impl Shadow {
         (from - start, (address + len).clamp(from, end) - start)
     }
 
+    /// Declare only shader-writable parts of a UAV. A large UAV can span
+    /// CPU-written/GPU-read-only constants beside shader-writable storage.
+    /// Explicit copies continue to use `gpu_writes` without this clipping.
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
+        let _ = pipeline;
+        let len = len.min(self.left(address));
+        if crate::gpu_protection::enabled()
+            && let Some(ranges) = crate::gpu_protection::writable_subranges(address, len)
+        {
+            let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
+            crate::gpu_protection::GPU_RO_LEFT.fetch_add(len - kept, Ordering::Relaxed);
+            for (a, b) in ranges {
+                #[cfg(feature = "diagnostics")]
+                crate::host::wide_write(a, b - a, pipeline);
+                self.gpu_writes(list, a, b - a);
+            }
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::host::wide_write(address, len, pipeline);
+        self.gpu_writes(list, address, len);
+    }
+
     /// Shaders of `list` may write `[address, address + len)` of the copy
     /// (unordered access): after the list's submission has run, the range
     /// is copied back into title memory, where the title reads it; until

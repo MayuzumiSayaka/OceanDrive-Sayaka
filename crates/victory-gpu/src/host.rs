@@ -13013,6 +13013,11 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            let clipped = crate::gpu_protection::GPU_RO_LEFT.swap(0, Ordering::Relaxed);
+            if clipped != 0 {
+                tracing::info!(mib_per_frame = clipped as f64 / (1048576.0 * frames),
+                    "shader write declarations exclude GPU-read-only memory");
+            }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \

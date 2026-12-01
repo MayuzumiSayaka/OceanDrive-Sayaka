@@ -61,6 +61,62 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+// Console GPU access is independent of the CPU protection passed to Windows.
+const PAGE_GRAPHICS_NOACCESS: u32 = 0x0000_0800;
+const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
+const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
+const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
+const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
+const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
+const PAGE_GRAPHICS_RO_MASK: u32 =
+    PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
+const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+
+const HOST_PAGE: usize = 4096;
+
+/// Expands `[at, at + size)` to the whole 4 KiB host pages that Windows
+/// `VirtualProtect` / `VirtualAlloc2` modify.
+fn page_aligned_range(at: usize, size: usize) -> Option<(usize, usize)> {
+    if at == 0 || size == 0 {
+        return None;
+    }
+    let start = at & !(HOST_PAGE - 1);
+    let end = at.checked_add(size)?.checked_next_multiple_of(HOST_PAGE)?;
+    Some((start, end - start))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuProtection {
+    ReadOnly,
+    Clear,
+    Keep,
+}
+
+fn classify_gpu_protection(asked: u32) -> GpuProtection {
+    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
+        GpuProtection::ReadOnly
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0
+        || asked & (PAGE_GRAPHICS_NOACCESS | PAGE_GRAPHICS_RO_MASK) == 0
+    {
+        // Either explicitly GPU-writable or no GPU protection bits (e.g.
+        // plain `PAGE_READWRITE` on re-commit/re-protect): conservatively
+        // clear any prior read-only tracking so it cannot stay stale.
+        GpuProtection::Clear
+    } else {
+        GpuProtection::Keep
+    }
+}
+
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    let Some((at, size)) = page_aligned_range(at, size) else {
+        return;
+    };
+    match classify_gpu_protection(asked) {
+        GpuProtection::ReadOnly => victory_gpu::title_memory_gpu_readonly(at, size),
+        GpuProtection::Clear => victory_gpu::title_memory_gpu_writable(at, size),
+        GpuProtection::Keep => {}
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -119,7 +175,13 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Splitting keeps the placeholder, but changes its GPU access.
+            if !base.is_null() {
+                let changing = victory_gpu::title_memory_protecting(base as usize, size);
+                note_gpu_protection(base as usize, size, asked);
+                drop(changing);
+            }
+            unsafe { windows_sys::Win32::Foundation::SetLastError(entered) };
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -194,6 +256,9 @@ pub extern "system" fn XMemVirtualAlloc(
         } else {
             victory_gpu::title_memory_allocated(at as usize, size);
         }
+    }
+    if !at.is_null() {
+        note_gpu_protection(at as usize, size, asked);
     }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
@@ -2964,6 +3029,7 @@ extern "system" fn title_virtual_alloc(base: *mut c_void, size: usize, mut kind:
     let at = unsafe { VirtualAlloc(base, size, kind, protect) };
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     if !at.is_null() {
+        note_gpu_protection(at as usize, size, protect);
         if kind & (MEM_RESERVE | MEM_WRITE_WATCH) == (MEM_RESERVE | MEM_WRITE_WATCH) {
             let bytes = size.saturating_add((base as usize).saturating_sub(at as usize));
             victory_gpu::title_memory_private_reserved(at as usize, bytes);
@@ -3023,9 +3089,27 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     let changing = victory_gpu::title_memory_protecting(address as usize, size);
     unsafe { windows_sys::Win32::Foundation::SetLastError(previous_error) };
     // SAFETY: the title's own arguments.
-    let result = unsafe { VirtualProtect(address, size, protect, old) };
+    let cpu = protect & HOST_PROTECTION;
+    let result = if cpu != 0 || protect & (PAGE_GRAPHICS_RO_MASK | PAGE_GRAPHICS_RW_MASK | PAGE_GRAPHICS_NOACCESS) == 0 {
+        // SAFETY: native page flags only, with the title's output pointer.
+        unsafe { VirtualProtect(address, size, cpu, old) }
+    } else {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: query the live allocation without changing CPU access.
+        let queried = unsafe { windows_sys::Win32::System::Memory::VirtualQuery(address, &mut info, size_of_val(&info)) };
+        if queried != 0 {
+            if !old.is_null() {
+                // SAFETY: the title supplied this writable output parameter.
+                unsafe { old.write(info.Protect) };
+            }
+            1
+        } else {
+            0
+        }
+    };
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     if result != 0 {
+        note_gpu_protection(address as usize, size, protect);
         victory_gpu::title_memory_protected(address as usize, size);
     }
     drop(changing);
@@ -4360,5 +4444,34 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+    #[test]
+    fn gpu_protection_page_alignment() {
+        assert_eq!(page_aligned_range(0, 0x1000), None);
+        assert_eq!(page_aligned_range(0x1_0000, 0), None);
+        assert_eq!(page_aligned_range(0x1_0000, 0x1000), Some((0x1_0000, 0x1000)));
+        // Sub-page offset expands to the whole 4 KiB page.
+        assert_eq!(page_aligned_range(0x1_0123, 1), Some((0x1_0000, 0x1000)));
+        // Span crossing a 4 KiB boundary covers both pages.
+        assert_eq!(page_aligned_range(0x1_0f00, 0x200), Some((0x1_0000, 0x2000)));
+        // Overflow returns None instead of wrapping.
+        assert_eq!(page_aligned_range(usize::MAX - 0x10, 0x100), None);
+    }
+
+    #[test]
+    fn gpu_protection_clears_ro_on_rw_or_plain_protect() {
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_READONLY), GpuProtection::ReadOnly);
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_EXECUTE_READ), GpuProtection::ReadOnly);
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_READWRITE), GpuProtection::Clear);
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE), GpuProtection::Clear);
+        // Mixed RO + RW bits must conservatively clear RO.
+        assert_eq!(
+            classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_READWRITE),
+            GpuProtection::Clear
+        );
+        // Plain CPU protection (no PAGE_GRAPHICS_* bits) conservatively clears RO.
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE), GpuProtection::Clear);
+        // Placeholder reservation (PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS) neither marks RO nor clears.
+        assert_eq!(classify_gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), GpuProtection::Keep);
     }
 }

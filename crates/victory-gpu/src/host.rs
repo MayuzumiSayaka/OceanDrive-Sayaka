@@ -11345,7 +11345,12 @@ impl Batch {
     fn prefilter_fresh(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>, batched: bool) {
         let all = spans.len();
         if batched && all >= 8 {
-            let mut fresh = vec![None; all];
+            let mut small = [None; Self::SERIAL_REFRESH_LIMIT];
+            let mut large;
+            let fresh = if all <= small.len() { &mut small[..all] } else {
+                large = vec![None; all];
+                large.as_mut_slice()
+            };
             let (mut batches, mut hits) = (0, 0);
             for (ranges, accepted) in spans.chunks(16).zip(fresh.chunks_mut(16)) {
                 let Some(journal) = crate::watch::try_freshness() else { continue };

@@ -598,6 +598,29 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     hash.finalize().to_hex()[..32].to_owned()
 }
 
+/// Optional AMD compiler serialization for driver fault diagnosis. Library
+/// locks are never held here, and a driver fault is never caught or hidden.
+fn create_pipeline(
+    name: &str,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static AMD_SERIAL: OnceLock<bool> = OnceLock::new();
+    let serial = *AMD_SERIAL.get_or_init(|| {
+        std::env::var_os("VICTORY_AMD_COMPILER_SERIAL").is_some_and(|v| v == "1")
+            && crate::host::host().is_some_and(|h| h.adapter_identity()[0] == 0x1002)
+    });
+    let _serial = serial.then(|| SERIAL.lock().unwrap_or_else(|e| e.into_inner()));
+    let _call = call("make", name);
+    crate::host::trail(|| format!("pipeline compiler entered {name}"));
+    let result = create();
+    if let Err(error) = &result {
+        let label = LABEL.with(|l| l.borrow().clone());
+        tracing::error!(pipeline = name, shaders = %label, %error, "driver refused translated pipeline");
+    }
+    result
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -608,7 +631,7 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return create_pipeline(name, create);
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -632,10 +655,7 @@ pub(crate) fn pipeline(
         Err(e) => e,
     };
     // Compiled outside any lock: compiles take up to seconds.
-    let pso = {
-        let _call = call("make", name);
-        create()?
-    };
+    let pso = create_pipeline(name, create)?;
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());

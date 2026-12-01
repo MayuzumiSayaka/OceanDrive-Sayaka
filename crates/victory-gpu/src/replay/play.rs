@@ -354,8 +354,13 @@ pub fn title_shaders(folder: &Path) -> Result<std::collections::BTreeSet<(String
     Ok(all)
 }
 
+/// What the hash of a pixel shader ends in where it is the version for
+/// draws under the console's sample mask: another translation of the same
+/// container (`victory_shader::emit::with_pixel_mask`).
+pub const MASKED: &str = "-mask";
+
 /// The hash by which the runtime names the title's shader that code blob
-/// `blob` of pipeline `p` is the translation of.
+/// `blob` of pipeline `p` is the translation of ([`MASKED`] included).
 fn title_hash(p: &wire::Pipeline, blob: u32) -> Option<&str> {
     let kind = p.parts.iter().find_map(|part| match part {
         wire::Part::Code { kind, blob: b } if *b == blob => Some(*kind),
@@ -368,8 +373,9 @@ fn title_hash(p: &wire::Pipeline, blob: u32) -> Option<&str> {
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS => "compute ",
         _ => return None,
     };
-    let at = p.name.find(stage)? + stage.len();
-    p.name.get(at..at + 16)
+    let name = p.name.get(p.name.find(stage)? + stage.len()..)?;
+    let masked = name.get(16..).is_some_and(|rest| rest.starts_with(MASKED));
+    name.get(..16 + if masked { MASKED.len() } else { 0 })
 }
 
 /// Writes the DXIL of the pipelines whose name has `text` in it to `shaders`

@@ -1,0 +1,337 @@
+// Portable, provider-independent release updates. No credentials belong in the feed.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace OceanDrive
+{
+    class ReleaseUpdate
+    {
+        public string version { get; set; }
+        public string url { get; set; }
+        public string sha256 { get; set; }
+        public long size { get; set; }
+        public string notes { get; set; }
+    }
+
+    class UpdatePlan
+    {
+        public int process { get; set; }
+        public long started { get; set; }
+        public string target { get; set; }
+        public string stage { get; set; }
+        public string backup { get; set; }
+    }
+
+    static class Updates
+    {
+        public const string DefaultFeed = "https://codeberg.org/SpaYco/OceanDrive/raw/branch/main/updates/stable.json";
+        const long MaxArchive = 512L * 1024 * 1024;
+        const long MaxExpanded = 1536L * 1024 * 1024;
+        static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 65536 };
+        public static string Version { get { return Assembly.GetExecutingAssembly().GetName().Version.ToString(3); } }
+
+        public static Uri Https(string value)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(value, UriKind.Absolute, out uri) || uri.Scheme != Uri.UriSchemeHttps || uri.UserInfo.Length > 0)
+                throw new InvalidDataException("Use a public HTTPS address without a username or password.");
+            return uri;
+        }
+
+        static HttpWebResponse Open(string address)
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            Uri next = Https(address);
+            for (int i = 0; i < 6; i++)
+            {
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(next);
+                request.AllowAutoRedirect = false;
+                request.UserAgent = "OceanDrive/" + Version;
+                request.Timeout = 20000;
+                request.ReadWriteTimeout = 30000;
+                HttpWebResponse response = (HttpWebResponse)request.GetResponse();
+                int code = (int)response.StatusCode;
+                if (code < 300 || code > 399) return response;
+                string location = response.Headers["Location"];
+                response.Close();
+                if (string.IsNullOrEmpty(location)) throw new InvalidDataException("The update server returned an empty redirect.");
+                next = Https(new Uri(next, location).AbsoluteUri);
+            }
+            throw new InvalidDataException("The update server redirected too many times.");
+        }
+
+        public static ReleaseUpdate Check(string feed)
+        {
+            using (HttpWebResponse response = Open(feed))
+            using (Stream stream = response.GetResponseStream())
+            using (MemoryStream body = new MemoryStream())
+            {
+                CopyLimited(stream, body, 65536, null);
+                ReleaseUpdate release = Json.Deserialize<ReleaseUpdate>(Encoding.UTF8.GetString(body.ToArray()));
+                System.Version parsed;
+                if (release == null || !System.Version.TryParse(release.version, out parsed) || parsed.Build < 0)
+                    throw new InvalidDataException("The feed needs a version such as 0.1.3.");
+                Https(release.url);
+                if (!Regex.IsMatch(release.sha256 ?? "", "\\A[0-9a-fA-F]{64}\\z") || release.size <= 0 || release.size > MaxArchive)
+                    throw new InvalidDataException("The feed needs the release ZIP's SHA-256 and size (up to 512 MB).");
+                return release;
+            }
+        }
+
+        static void CopyLimited(Stream input, Stream output, long limit, Action<long> progress)
+        {
+            byte[] buffer = new byte[65536];
+            long total = 0;
+            int read;
+            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                total += read;
+                if (total > limit) throw new InvalidDataException("The download is larger than expected.");
+                output.Write(buffer, 0, read);
+                if (progress != null) progress(total);
+            }
+        }
+
+        static string Hash(string file)
+        {
+            using (SHA256 hash = SHA256.Create())
+            using (Stream input = File.OpenRead(file))
+                return BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
+        }
+
+        // Update files are confined to our own portable package, never the selected game folder.
+        static string Relative(string name)
+        {
+            name = name.Replace('\\', '/');
+            if (name.Length == 0 || name.StartsWith("/") || name.IndexOf(':') >= 0)
+                throw new InvalidDataException("The release contains an absolute path.");
+            foreach (string part in name.Split('/'))
+                if (part.Length == 0 || part == "." || part == ".." || part.TrimEnd(' ', '.') != part ||
+                    part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                    Regex.IsMatch(part, "\\A(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\.|$)", RegexOptions.IgnoreCase))
+                    throw new InvalidDataException("The release contains an unsafe file path.");
+            bool rootFile = name.IndexOf('/') < 0 && Array.IndexOf(new string[] {
+                "OceanDrive.exe", "victory.exe", "victory-diag.exe", "README.txt", "LICENSE", "CREDITS.txt",
+                "THIRD_PARTY_NOTICES.txt", "BUILD.txt", "SHA256SUMS.txt"
+            }, name) >= 0;
+            if (!rootFile && !name.StartsWith("source/", StringComparison.Ordinal) &&
+                !name.StartsWith("streamline/", StringComparison.Ordinal) && !name.StartsWith("D3D12/", StringComparison.Ordinal))
+                throw new InvalidDataException("The release contains a file outside the Ocean Drive package: " + name);
+            return name.Replace('/', Path.DirectorySeparatorChar);
+        }
+
+        public static void Extract(string archive, string stage)
+        {
+            Directory.CreateDirectory(stage);
+            HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            long total = 0;
+            using (ZipArchive zip = ZipFile.OpenRead(archive))
+            {
+                if (zip.Entries.Count > 4096) throw new InvalidDataException("The release has too many files.");
+                foreach (ZipArchiveEntry entry in zip.Entries)
+                {
+                    if (entry.FullName.EndsWith("/")) continue;
+                    string relative = Relative(entry.FullName);
+                    if (!names.Add(relative) || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
+                        throw new InvalidDataException("The release contains duplicate paths or symbolic links.");
+                    total += entry.Length;
+                    if (total > MaxExpanded) throw new InvalidDataException("The expanded release is too large.");
+                    string destination = Path.Combine(stage, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                    using (Stream input = entry.Open())
+                    using (Stream output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write))
+                        CopyLimited(input, output, entry.Length, null);
+                }
+            }
+            ValidateStage(stage);
+        }
+
+        public static string[] ValidateStage(string stage)
+        {
+            string sums = Path.Combine(stage, "SHA256SUMS.txt");
+            if (!File.Exists(sums) || new FileInfo(sums).Length > 1024 * 1024)
+                throw new InvalidDataException("The release is missing its checksum list.");
+            Dictionary<string, string> expected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string line in File.ReadAllLines(sums, Encoding.UTF8))
+            {
+                Match m = Regex.Match(line, "\\A([0-9a-fA-F]{64})  (.+)\\z");
+                if (!m.Success) throw new InvalidDataException("The release checksum list is invalid.");
+                string name = Relative(m.Groups[2].Value);
+                if (expected.ContainsKey(name)) throw new InvalidDataException("The release checksum list contains duplicates.");
+                expected.Add(name, m.Groups[1].Value);
+            }
+            string[] files = Directory.GetFiles(stage, "*", SearchOption.AllDirectories);
+            if (files.Length != expected.Count + 1) throw new InvalidDataException("The release's files do not match its checksum list.");
+            foreach (string file in files)
+            {
+                string name = Relative(file.Substring(stage.Length + 1));
+                if (name == "SHA256SUMS.txt") continue;
+                string wanted;
+                if (!expected.TryGetValue(name, out wanted) || !string.Equals(Hash(file), wanted, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("A release file failed verification: " + name);
+            }
+            foreach (string required in new string[] { "OceanDrive.exe", "victory.exe", "D3D12\\D3D12Core.dll", "streamline\\bin\\x64\\sl.interposer.dll" })
+                if (!File.Exists(Path.Combine(stage, required))) throw new InvalidDataException("The release is incomplete: " + required);
+            return files;
+        }
+
+        public static string Download(ReleaseUpdate release, Action<long> progress)
+        {
+            string work = Path.Combine(Path.Combine(Store.Dir, "updates"), Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(work);
+            string archive = Path.Combine(work, "release.zip");
+            try
+            {
+                using (HttpWebResponse response = Open(release.url))
+                using (Stream input = response.GetResponseStream())
+                using (Stream output = new FileStream(archive, FileMode.CreateNew, FileAccess.Write))
+                    CopyLimited(input, output, release.size, progress);
+                if (new FileInfo(archive).Length != release.size || !string.Equals(Hash(archive), release.sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("The download failed verification. Your installed version is unchanged; try downloading again.");
+                string stage = Path.Combine(work, "package");
+                Extract(archive, stage);
+                if (AssemblyName.GetAssemblyName(Path.Combine(stage, "OceanDrive.exe")).Version != new System.Version(release.version + (release.version.Split('.').Length == 3 ? ".0" : "")))
+                    throw new InvalidDataException("The downloaded launcher's version does not match the update feed.");
+                return stage;
+            }
+            catch
+            {
+                // Only this operation's newly created GUID folder is removed.
+                try { Directory.Delete(work, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                throw;
+            }
+        }
+
+        static void NoLinks(string root, string destination)
+        {
+            string at = destination;
+            while (at != null)
+            {
+                if ((File.Exists(at) || Directory.Exists(at)) && (File.GetAttributes(at) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("Move Ocean Drive to a regular folder before updating; an install path is a symbolic link.");
+                if (string.Equals(at, root, StringComparison.OrdinalIgnoreCase)) return;
+                at = Path.GetDirectoryName(at);
+            }
+            throw new IOException("An update path left its installation folder.");
+        }
+
+        public static void Install(string stage, string target)
+        {
+            using (Process current = Process.GetCurrentProcess())
+            {
+                string work = Path.GetDirectoryName(stage);
+                UpdatePlan plan = new UpdatePlan { process = current.Id, started = current.StartTime.ToUniversalTime().Ticks,
+                    target = target, stage = stage, backup = Path.Combine(work, "previous-version") };
+                string planPath = Path.Combine(work, "install.json");
+                File.WriteAllText(planPath, Json.Serialize(plan), Encoding.UTF8);
+                string helper = Path.Combine(work, "OceanDrive.Update.exe");
+                File.Copy(Application.ExecutablePath, helper);
+                Process.Start(new ProcessStartInfo(helper, "--apply-update \"" + planPath + "\"") { UseShellExecute = false, WorkingDirectory = work });
+            }
+        }
+
+        public static void ApplyFiles(string stage, string target, string backupFolder)
+        {
+            List<string> changed = new List<string>();
+            HashSet<string> existed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool replacing = false;
+            try
+            {
+                string[] files = ValidateStage(stage);
+                // Preflight all destination paths and copy all backups before replacing anything.
+                foreach (string file in files)
+                {
+                    string name = Relative(file.Substring(stage.Length + 1));
+                    string destination = Path.Combine(target, name);
+                    NoLinks(target, destination);
+                    if (File.Exists(destination))
+                    {
+                        string backup = Path.Combine(backupFolder, name);
+                        Directory.CreateDirectory(Path.GetDirectoryName(backup));
+                        File.Copy(destination, backup, false);
+                        existed.Add(name);
+                    }
+                }
+                replacing = true;
+                foreach (string file in files)
+                {
+                    string name = Relative(file.Substring(stage.Length + 1));
+                    string destination = Path.Combine(target, name);
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                    changed.Add(name);
+                    File.Copy(file, destination, true);
+                }
+            }
+            catch (Exception error)
+            {
+                StringBuilder failures = new StringBuilder();
+                if (replacing)
+                    for (int i = changed.Count - 1; i >= 0; i--)
+                        try
+                        {
+                            string name = changed[i], destination = Path.Combine(target, name);
+                            if (existed.Contains(name)) File.Copy(Path.Combine(backupFolder, name), destination, true);
+                            else if (File.Exists(destination)) File.Delete(destination);
+                        }
+                        catch (Exception restore) { failures.AppendLine(restore.Message); }
+                throw new IOException(error.Message + "\n\n" + (replacing
+                    ? failures.Length == 0 ? "The previous files were restored." : "Some files need restoring from " + backupFolder + ":\n" + failures
+                    : "Your installed files were not changed."), error);
+            }
+        }
+
+        public static bool ApplyMode(string[] args)
+        {
+            if (args.Length != 2 || args[0] != "--apply-update") return false;
+            UpdatePlan plan = null;
+            bool installed = false;
+            try
+            {
+                string planPath = Path.GetFullPath(args[1]);
+                string work = Path.GetDirectoryName(Application.ExecutablePath);
+                if (!string.Equals(planPath, Path.Combine(work, "install.json"), StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("The update plan is outside the staging folder.");
+                plan = Json.Deserialize<UpdatePlan>(File.ReadAllText(planPath, Encoding.UTF8));
+                if (plan == null || plan.stage != Path.Combine(work, "package") || plan.backup != Path.Combine(work, "previous-version"))
+                    throw new IOException("The update plan has unexpected folders.");
+                plan.target = Path.GetFullPath(plan.target).TrimEnd(Path.DirectorySeparatorChar);
+                if (!File.Exists(Path.Combine(plan.target, "OceanDrive.exe")) || !File.Exists(Path.Combine(plan.target, "victory.exe")))
+                    throw new IOException("The installed Ocean Drive files could not be found.");
+                try
+                {
+                    using (Process parent = Process.GetProcessById(plan.process))
+                        if (parent.StartTime.ToUniversalTime().Ticks == plan.started && !parent.WaitForExit(30000))
+                            throw new IOException("Close the launcher before installing the update.");
+                }
+                catch (ArgumentException) { } // Parent has already exited.
+                foreach (string name in new string[] { "victory", "victory-diag", "OceanDrive" })
+                    foreach (Process process in Process.GetProcessesByName(name))
+                        using (process)
+                            if (string.Equals(Path.GetDirectoryName(process.MainModule.FileName), plan.target, StringComparison.OrdinalIgnoreCase))
+                                throw new IOException("Close the game and other Ocean Drive windows, then try the update again.");
+                ApplyFiles(plan.stage, plan.target, plan.backup);
+                installed = true;
+                File.WriteAllText(Path.Combine(work, "result.txt"), "Installed successfully. Previous files: " + plan.backup);
+                Process.Start(new ProcessStartInfo(Path.Combine(plan.target, "OceanDrive.exe")) { WorkingDirectory = plan.target });
+            }
+            catch (Exception error)
+            {
+                string message = "Update could not finish: " + error.Message +
+                    (installed ? "\n\nThe update was installed. Open OceanDrive.exe manually to continue." : "");
+                MessageBox.Show(message, Brand.Name + " update", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            return true;
+        }
+    }
+}

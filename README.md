@@ -54,3 +54,14 @@ Upstream performance measurements are not measurements of this integrated build.
 Previously used pipelines are now materialized on the game's own device before title execution and kept for reuse by normal pipeline creation. The loading window reports preparation progress. Static samplers retain their correct in-process state; the cross-process library bypass is unchanged. A first visit can still discover pipelines that no earlier session recorded.
 
 Driver warm-up now prioritizes previously used pipelines, marks only successful creations complete, identifies adapter/runtime/backend changes, and excludes device initialization from timing. New slow-pipeline classifications use slow-pipelines-v2.txt so initialization-contaminated older timings are not reused. Cache and game files remain outside the release.
+
+## Ocean Drive 0.1.3
+
+A Play-first launcher dashboard separates Graphics & system, Files and Updates,
+with a persistent Play button, display scaling, saved settings, controls, credits
+and SpaYco's X link. The updater uses a configurable HTTPS feed, checks archive
+and file hashes, and backs up installed files before replacement. It checks in
+background; downloading and installing require the player's action and a closed
+game. The official feed must be published before automatic updates are available.
+See [publishing updates](docs/launcher-updates.md) for the feed generator and
+hosting options. Runtime rendering and performance defaults are unchanged.

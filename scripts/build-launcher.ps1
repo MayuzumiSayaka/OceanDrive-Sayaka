@@ -12,7 +12,7 @@ $resources = @(
     "-resource:$(Join-Path $repo 'launcher\defaults.txt'),OceanDrive.DefaultSettings",
     "-resource:$(Join-Path $repo 'CREDITS.txt'),OceanDrive.Credits"
 )
-& $csc @resources "-win32icon:$(Join-Path $repo 'launcher\OceanDrive.ico')" -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\Launcher.cs')
+& $csc @resources "-win32icon:$(Join-Path $repo 'launcher\OceanDrive.ico')" -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Web.Extensions.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll (Join-Path $repo 'launcher\Launcher.cs') (Join-Path $repo 'launcher\Updates.cs')
 if ($LASTEXITCODE -ne 0) { throw 'The launcher did not compile.' }
 "Built $exe"
 if ($Package) {

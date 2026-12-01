@@ -39,7 +39,7 @@ Start
    folder on another drive if C: is short of room. They are made again
    there on the next start.
 4. Choose your settings and press Play.
-   "Recommended settings" (top right) checks this PC: graphics card and
+   "Recommended settings" (in Graphics & system) checks this PC: graphics card and
    its memory, monitor resolution and refresh rate, RAM, processor threads
    and Windows' GPU scheduling. It shows what it found and what it would
    set, and sets it only if you agree. Measured on one PC (RTX 4070 SUPER
@@ -132,3 +132,16 @@ Known problems are listed in the release notes and the repository's README.
 
 Ocean Drive 0.1.1 includes the Foxhound v0.8.2 integration described in source/README.md.
 Optional AMD FSR 3 generation needs AMD's signed FidelityFX runtime DLLs in fidelityfx/ beside victory.exe.
+
+Ocean Drive 0.1.3 launcher
+-------------------------
+Play is always available in the bottom bar. Graphics & system contains graphics
+and advanced switches; Files contains game, Streamline and cache paths.
+Keyboard & mouse, Credits and Follow SpaYco on X are in the navigation rail.
+Updates checks for releases in the background; automatic checks can be disabled.
+Choose Download & install to update when the game is closed. The package is
+verified and previous files are backed up before replacement. Settings, saves
+and game files are preserved. The launcher restarts after installation.
+The official feed must be published before checks can find a release. A missing
+feed never prevents playing. Source/docs/launcher-updates.md explains hosting
+and publishing the feed; no hosting passwords are included in this package.

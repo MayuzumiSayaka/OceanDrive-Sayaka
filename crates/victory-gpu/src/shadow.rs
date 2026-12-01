@@ -166,6 +166,72 @@ enum PlaceOwner {
     Shared { _buffer: crate::shared::Buffer },
 }
 
+#[cfg(test)]
+mod shared_window_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device13;
+    use windows::core::Interface;
+
+    #[test]
+    fn raw_unsized_window_uses_owned_bytes_without_mirror_or_snapshot() {
+        let host = host().expect("D3D12 device");
+        if host.device.cast::<ID3D12Device13>().is_err() { return; }
+        let bytes = WINDOW as usize;
+        let memory = crate::watch::allocate_private_watched(bytes, bytes).unwrap();
+        let at = memory.as_ptr() as usize;
+        let owner = crate::watch::hold_private_watched(at, bytes).unwrap();
+        let weak = Arc::downgrade(&owner);
+        drop(owner);
+        // SAFETY: our allocation, held until the list and window go below.
+        unsafe { memory.as_ptr().write_bytes(7, bytes) };
+        let before = LIVE.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let shadow = loose(at as u64 + 128, at as u64 + 129, true, false).unwrap();
+        assert!(shadow.in_place(), "the actual raw-window lookup must activate sharing");
+        assert_eq!(shadow.span(), (at as u64, WINDOW), "unsized reads retain the full window");
+        assert_eq!(LIVE.each_ref().map(|n| n.load(Ordering::Relaxed)), before, "no host mirror allocated");
+        let (buffer, data) = host.shared_buffer(WINDOW).unwrap();
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mirror = Arc::new(Shadow::new(buffer, data, gpu, at as u64, WINDOW));
+        assert_eq!(LIVE[1].load(Ordering::Relaxed) - before[1], WINDOW);
+        let copied = mirror.update(at, bytes);
+        assert_eq!(copied, bytes);
+        assert_eq!(shadow.update(at, bytes), 0);
+        eprintln!("raw window: {} MiB mirror and {} MiB initial upload eliminated", WINDOW >> 20, copied >> 20);
+        drop(mirror);
+        let list = host.new_list().unwrap();
+        shadow.refresh(&list, at as u64, WINDOW);
+        let mut rig = crate::inplace::Rig::new(&host.device).unwrap();
+        assert_eq!(rig.fetch(&shadow.buffer, shadow.offset(at as u64 + 128), 64).unwrap(), [7; 64]);
+        let range = (at + 16, at + 48);
+        let before_write = crate::watch::writes(range.0, range.1, false).unwrap().0;
+        shadow.writing(range.0, range.1 - range.0);
+        assert!(shadow.has_pending.load(Ordering::Acquire));
+        assert!(shadow.before.lock().unwrap().is_none(), "no copy-back snapshot");
+        rig.store(&shadow.buffer, shadow.offset(range.0 as u64), &[31; 32]).unwrap();
+        assert_eq!(shadow.copy_back(range.0, range.1 - range.0), 0);
+        shadow.copy_back_done(&[range]);
+        assert!(!shadow.has_pending.load(Ordering::Acquire));
+        // SAFETY: Rig::store waited for the GPU fence.
+        assert_eq!(unsafe { std::slice::from_raw_parts(range.0 as *const u8, 32) }, [31; 32]);
+        assert!(crate::watch::writes(range.0, range.1, false).unwrap().1.iter()
+            .any(|&(page, version)| page == range.0 / PAGE && version > before_write));
+        let shader_range = (at + 8, at + 12);
+        shadow.writing(shader_range.0, 4);
+        rig.shade(unsafe { shadow.buffer.GetGPUVirtualAddress() } + shadow.offset(at as u64)).unwrap();
+        shadow.copy_back_done(&[shader_range]);
+        assert_eq!(unsafe { ((at + 8) as *const u32).read_volatile() }, 0x0e0e0e0e,
+            "a compute shader's stores are immediately in the CPU backing after its fence");
+        unsafe { crate::watch::free_private_watched(memory) };
+        assert!(weak.upgrade().is_some(), "recording retains private backing after its owner frees it");
+        LOOSE.write().unwrap().remove(&(at as u64, WINDOW));
+        drop(shadow);
+        assert!(weak.upgrade().is_some(), "the list retains its native binding");
+        drop(list);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(host.log_messages(), None, "D3D12 validation errors");
+    }
+}
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
@@ -3974,7 +4040,7 @@ pub(crate) fn memory() -> [u64; 6] {
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
             .values()
-            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+            .filter(|s| s.place.is_none() && seen.insert(Arc::as_ptr(s) as usize))
             .map(|s| s.len)
             .sum();
         (seen.len() as u64, bytes)
@@ -4090,6 +4156,35 @@ impl Shadow {
         shadow
     }
 
+    fn shared_window(buffer: crate::shared::Buffer, start: u64, len: u64) -> Shadow {
+        let mut shadow = Self::shared(buffer, start, len);
+        crate::inplace::gone(false, len);
+        crate::inplace::counted(true, len);
+        shadow.window = true;
+        shadow
+    }
+
+    fn shared_storage(&self) -> Option<&crate::shared::Buffer> {
+        match &self.place {
+            Some((PlaceOwner::Shared { _buffer: buffer }, _)) => Some(buffer),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn write_aliases(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        self.shared_storage().map_or_else(|| ranges.to_vec(), |buffer| buffer.aliases(ranges))
+    }
+
+    pub(crate) fn shared_reading(&self, submission: u64) {
+        if let Some(buffer) = self.shared_storage() { buffer.reading(self.id, submission); }
+    }
+
+    pub(crate) fn shared_read_done(&self, submission: u64) {
+        if let Some(buffer) = self.shared_storage() { buffer.read_done(self.id, submission); }
+    }
+
+    pub(crate) fn shares_storage(&self) -> bool { self.shared_storage().is_some() }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -4174,6 +4269,11 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.shared_storage().is_some() {
+            self.written.store(true, Ordering::Relaxed);
+            list.defer_gpu_write(self, address as usize, len.min(self.left(address)) as usize);
+            return;
+        }
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4229,6 +4329,18 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        if let Some(buffer) = self.shared_storage() {
+            let range = (address, address + len);
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let submission = PREPARED.load(Ordering::Relaxed);
+            buffer.writing(self.id, range, submission);
+            if relay() {
+                self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, submission);
+            }
+            if !pending.contains(&range) { pending.push(range); }
+            self.has_pending.store(true, Ordering::Release);
+            return;
+        }
         if self.place.is_some() {
             return;
         }
@@ -4553,6 +4665,18 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
+        if let Some(buffer) = self.shared_storage() {
+            buffer.finished(self.id, ranges);
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if relay() {
+                let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
+                pending.retain(|r| free.binary_search(r).is_err());
+            } else {
+                pending.retain(|r| !ranges.contains(r));
+            }
+            self.has_pending.store(!pending.is_empty(), Ordering::Release);
+            return;
+        }
         if self.place.is_some() {
             return;
         }
@@ -6908,6 +7032,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
+    if let Some(buffer) = host().and_then(|h| crate::shared::Buffer::raw(&h.device, start, len)) {
+        let shadow = Arc::new(Shadow::shared_window(buffer, start, len));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);

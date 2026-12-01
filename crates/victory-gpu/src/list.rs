@@ -954,11 +954,29 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
+    let list = if list.shared_cpu_write(to as usize, len) {
+        cut_shared_write(this);
+        host_list(this).expect("host list after a shared-memory write boundary")
+    } else { list };
     if list.place_copy(to as usize, from as usize, len) {
         with_state(this, |_, state| state.copied());
     } else {
         list.defer_copy(to, from, len);
     }
+}
+
+/// A CPU copy into shared storage must follow the preceding GPU readers.
+/// Close their recording before adding the write to a fresh submission part.
+#[cfg(windows)]
+fn cut_shared_write(this: This) {
+    let fresh = fresh_list().expect("host list for a shared-memory write boundary");
+    // SAFETY: the caller is recording this title list, on one thread.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let current = list.host.replace(fresh).expect("recording host list");
+    current.close();
+    let waits = std::mem::take(&mut list.gate);
+    list.earlier.push(Part { waits, host: current });
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(list.host.as_ref().unwrap());
 }
 
 /// Buffer to buffer: both are host memory, copied at submission.
@@ -1546,6 +1564,10 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
+        let list = if list.shared_cpu_write(dst as usize, len) {
+            cut_shared_write(this);
+            host_list(this).expect("host list after a shared-memory write boundary")
+        } else { list };
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
             return;
@@ -2471,6 +2493,61 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    #[cfg(windows)]
+    fn raw_shared_reads_stand_before_and_after_cpu_copies() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device13;
+        let host = crate::host::host().expect("D3D12 device");
+        if host.device.cast::<ID3D12Device13>().is_err() { return; }
+        const BYTES: usize = 4 << 20;
+        for late in [false, true] {
+            // The async variant also runs in a separate process with RELAY=2.
+            if late && !crate::host::late() { continue; }
+            let memory = crate::watch::allocate_private_watched(BYTES, BYTES).unwrap();
+            let at = memory.as_ptr() as usize;
+            // SAFETY: our allocation, retained through both executions.
+            unsafe {
+                memory.as_ptr().write_bytes(7, BYTES);
+                memory.as_ptr().add(128).write_bytes(31, 64);
+                memory.as_ptr().add(256).write_bytes(63, 64);
+            }
+            let shadow = crate::shadow::find(at as u64, 0).unwrap();
+            assert!(shadow.shares_storage());
+            let mut allocator = std::ptr::null();
+            let mut title = std::ptr::null();
+            assert_eq!(create_allocator(std::ptr::null(), 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+            assert_eq!(create_list(std::ptr::null(), 0, 0, allocator, std::ptr::null(), &LIST_IIDS[1], &mut title), S_OK);
+            let (out, data) = host.shared_buffer(65536).unwrap();
+            for (index, from) in [None, Some(at + 128), Some(at + 256)].into_iter().enumerate() {
+                if let Some(from) = from { copy_memory(title, at as u64, from as u64, 64, 0); }
+                let list = host_list(title).unwrap();
+                shadow.refresh(list, at as u64, 64);
+                // This GPU read models a draw's access to the shared bytes.
+                unsafe { list.list.CopyBufferRegion(&out, (index * 64) as u64, &shadow.buffer, shadow.offset(at as u64), 64) };
+            }
+            assert_eq!(close(title), S_OK);
+            let parts = detach_parts(&[title]);
+            assert_eq!(parts.iter().map(|p| p.1.len()).sum::<usize>(), 3, "writes split the preceding readers");
+            for (_, taken, order) in parts {
+                if late {
+                    host.execute_late(taken, order);
+                    crate::host::settle_now(crate::host::WHY_SYNC);
+                } else {
+                    let runs: Vec<_> = order.iter().map(|&i| taken[i].host()).collect();
+                    host.execute(&runs);
+                }
+            }
+            // SAFETY: the execution and its fence wait finished every copy.
+            assert_eq!(unsafe { [*data, *data.add(64), *data.add(128)] }, [7, 31, 63], "late={late}");
+            assert_eq!(list_release(title), 0);
+            crate::object::release(allocator);
+            crate::shadow::in_place_let_go(at as u64, BYTES as u64);
+            drop(shadow);
+            unsafe { crate::watch::free_private_watched(memory) };
+        }
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

@@ -3630,6 +3630,21 @@ fn publish_completed_writes(written: &[(usize, usize)]) {
     }
 }
 
+/// GPU stores bypass CPU page protection and Windows write watching. Expire
+/// their proofs at declaration and completion without changing protections.
+pub(crate) fn gpu_written(written: &[(usize, usize)]) {
+    {
+        let mut g = guards();
+        for &(from, to) in written {
+            for block in from / BLOCK..to.div_ceil(BLOCK) {
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+            }
+        }
+    }
+    publish_completed_writes(written);
+}
+
 impl Drop for KernelWrite {
     fn drop(&mut self) {
         if self.0 == self.1 {

@@ -285,6 +285,8 @@ struct Views {
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
+    /// Handles are reused; recorded shared buffers name this incarnation.
+    generations: BTreeMap<usize, u64>,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
@@ -297,6 +299,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: Vec::new(),
+    generations: BTreeMap::new(),
     whole: Vec::new(),
 });
 
@@ -317,6 +320,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
     v.sections.push((section, bytes, committed));
+    v.generations.insert(section, next_section());
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -325,6 +329,7 @@ pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
+        v.generations.remove(&section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -341,6 +346,7 @@ pub fn title_memory_section_gone(section: usize) {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
+        v.generations.entry(section).or_insert_with(next_section);
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
@@ -353,6 +359,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(at, section, offset, len);
+    crate::shared::mapped(at, len, section, offset);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
@@ -499,6 +506,25 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
         return Vec::new();
     }
     let v = views();
+    section_views(&v, section, offset, len)
+}
+
+fn next_section() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn section_generation(section: usize) -> u64 {
+    views().generations.get(&section).copied().unwrap_or(0)
+}
+
+pub(crate) fn shared_section_views(section: usize, generation: u64, offset: u64, len: usize) -> Vec<(usize, usize)> {
+    let v = views();
+    if v.generations.get(&section) != Some(&generation) { return Vec::new(); }
+    section_views(&v, section, offset, len)
+}
+
+fn section_views(v: &Views, section: usize, offset: u64, len: usize) -> Vec<(usize, usize)> {
     let end = offset.saturating_add(len as u64);
     let mut pages: Vec<usize> = Vec::new();
     let mut at = offset - offset % K64 as u64;
@@ -852,7 +878,7 @@ impl Rig {
 
     /// A compute shader stores, through a root unordered-access view at
     /// `gpu`, the sum of the buffer's first two words in its third.
-    fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
+    pub(crate) fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
         const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; then the
@@ -1287,7 +1313,7 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         lines.push(format!(
             "census, a section of {} MB, {}",
             bytes >> 20,
-            if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
+            if committed { "committed: it can be opened as one heap" } else { "reserved: whole-section import refused; committed views can be imported by address" }
         ));
     }
     lines
@@ -1406,6 +1432,18 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     #[test]
+    fn shared_bindings_distinguish_reused_section_handles() {
+        let section = 0x7ff7_0000_0002;
+        super::title_memory_section(section, super::K64 as u64, true);
+        let generation = super::section_generation(section);
+        super::title_memory_section_gone(section);
+        super::title_memory_section(section, super::K64 as u64, true);
+        assert_ne!(super::section_generation(section), generation);
+        assert!(super::shared_section_views(section, generation, 0, super::K64).is_empty());
+        super::title_memory_section_gone(section);
+    }
+
+    #[test]
     fn released_section_handles_retire_their_backing_metadata() {
         let section = 0x7ff7_0000_0001;
         super::title_memory_section(section, 0x20_000, true);
@@ -1424,6 +1462,7 @@ pub(crate) mod tests {
             pages: [((1, 0), vec![0x10000]), ((1, 0x10000), vec![0x20000, 0x80000])].into(),
             pages_twice: 1,
             sections: Vec::new(),
+            generations: BTreeMap::new(),
             whole: Vec::new(),
         };
         assert!(super::shared_pages(&views, 0x18000, 0x20000).next().is_none());

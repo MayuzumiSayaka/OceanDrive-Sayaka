@@ -1324,6 +1324,22 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn shared_gpu_readers_block_writes_but_allow_cpu_reads() {
+        let host = super::host().expect("D3D12 device");
+        let source = [7u8; 64];
+        let at = source.as_ptr() as usize;
+        let mut target = [0u8; 64];
+        let read = host.new_list().unwrap();
+        read.defer_fill_buffer(&host.shared_buffer(65536).unwrap().0,
+            target.as_mut_ptr(), source.as_ptr(), 64);
+        assert!(!super::shared_writes_blocked(&[(at, at + 64)], &[&read]));
+        let write = host.new_list().unwrap();
+        write.defer_copy(at as *mut u8, target.as_ptr(), 64);
+        assert!(super::shared_writes_blocked(&[(at, at + 64)], &[&write]));
+        assert!(!super::shared_writes_blocked(&[(at + 64, at + 128)], &[&write]));
+    }
+
+    #[test]
     fn recording_identity_survives_resource_changes_and_changes_on_reset() {
         let Some(host) = super::host() else { return };
         let first = host.new_list().unwrap();
@@ -3099,6 +3115,8 @@ fn give_list_uploads(uploads: Vec<ListUpload>) {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Shared storage needs lifetime retention, without refresh or readback.
+    shared_buffers: ByCopy<std::sync::Arc<crate::shadow::Shadow>>,
     /// Compiled refresh dependencies for this closed recording.
     refresh_plan: Option<RefreshPlan>,
     uploads: Vec<ID3D12Resource>,
@@ -3683,6 +3701,7 @@ struct Sent {
     number: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    shared_reads: SharedReads,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
     /// Title-memory ranges written when its shader textures are copied back.
@@ -3938,6 +3957,7 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    shared_reads: SharedReads,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
@@ -3958,6 +3978,8 @@ struct Line {
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
+    /// Shared GPU readers block CPU writes, while other readers may proceed.
+    reads: Vec<(usize, usize)>,
     /// Host lists in the flights.
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
@@ -3986,6 +4008,7 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
+    reads: Vec::new(),
     lists: 0,
     target: 0,
     settling: false,
@@ -3999,6 +4022,75 @@ static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn shared_aliases(reads: &[(usize, usize)], written: &[(usize, usize)]) {
+    let mut line = line();
+    // A prepared submission resolves its current aliases when published.
+    // Only flights already published need this incremental dependency.
+    if line.lists != 0 {
+        join_ranges(&mut line.reads, reads.iter().copied());
+        join_ranges(&mut line.written, written.iter().copied());
+    }
+}
+
+#[derive(Default)]
+struct SharedReads {
+    number: u64,
+    buffers: ByCopy<std::sync::Arc<crate::shadow::Shadow>>,
+}
+
+impl SharedReads {
+    fn new(runs: &[&HostList], number: u64) -> Self {
+        let mut read = Self { number, buffers: ByCopy::default() };
+        for list in runs {
+            for (&key, shadow) in &list.deferred().shared_buffers {
+                if shadow.shares_storage() {
+                    read.buffers.entry(key).or_insert_with(|| shadow.clone());
+                }
+            }
+        }
+        for shadow in read.buffers.values() { shadow.shared_reading(number); }
+        read
+    }
+
+    fn ranges(&self) -> Vec<(usize, usize)> {
+        self.buffers.values().flat_map(|s| {
+            let (at, len) = s.span();
+            s.write_aliases(&[(at as usize, (at + len) as usize)])
+        }).collect()
+    }
+}
+
+impl Drop for SharedReads {
+    fn drop(&mut self) {
+        for shadow in self.buffers.values() { shadow.shared_read_done(self.number); }
+    }
+}
+
+fn shared_cut_for(runs: &[&HostList]) -> Option<usize> {
+    if !crate::shared::any_storage() { return None; }
+    let mut reads = Vec::new();
+    for (index, list) in runs.iter().enumerate() {
+        let deferred = list.deferred();
+        if deferred.copies.iter().any(|step| match step {
+            Step::Copy(dst, _, len) | Step::Move(dst, _, len) => touches(&reads, *dst, dst + len),
+            _ => false,
+        }) { return Some(index); }
+        for shadow in deferred.shared_buffers.values().filter(|s| s.shares_storage()) {
+            let (at, len) = shadow.span();
+            join_ranges(&mut reads, shadow.write_aliases(&[(at as usize, (at + len) as usize)]));
+        }
+    }
+    None
+}
+
+fn shared_writes_blocked(reads: &[(usize, usize)], runs: &[&HostList]) -> bool {
+    !reads.is_empty() && runs.iter().any(|list| list.deferred().copies.iter().any(|step| match step {
+        Step::Copy(dst, _, len) | Step::Move(dst, _, len) => touches(reads, *dst, dst + len),
+        Step::Placed(p) => touches(reads, p.dst, p.dst + p.len),
+        _ => false,
+    }))
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -4069,6 +4161,7 @@ fn flying() -> bool {
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let (written, copies) = {
         let line = line();
+        if shared_writes_blocked(&line.reads, runs) { return Some(WHY_READ); }
         if line.written.is_empty() {
             return None;
         }
@@ -6620,6 +6713,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                reads,
                 lists,
                 settling,
                 poke,
@@ -6633,16 +6727,20 @@ impl Host {
             landing.clear();
             // What is still in the air, from the flights that are.
             written.clear();
+            reads.clear();
             *lists = 0;
             let mut ranges = Vec::new();
+            let mut read_ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                    ranges.extend(flight.back.iter().flat_map(|(shadow, r)| shadow.write_aliases(r)));
+                    read_ranges.extend(flight.shared_reads.ranges());
                     ranges.extend(flight.texture_back_ranges.iter().copied());
                 }
             }
             join_ranges(written, ranges);
+            join_ranges(reads, read_ranges);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6793,7 +6891,12 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false, false);
+        let mut remaining = runs;
+        while let Some(cut) = shared_cut_for(remaining) {
+            let _ = self.submit(&remaining[..cut], &[], false, false);
+            remaining = &remaining[cut..];
+        }
+        let _ = self.submit(remaining, &[], false, false);
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -6824,7 +6927,7 @@ impl Host {
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            card_steps::cut_for(&runs)
+            shared_cut_for(&runs).or_else(|| card_steps::cut_for(&runs))
         } {
             match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
@@ -6856,12 +6959,13 @@ impl Host {
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, reads, lists: flying, target, .. } = &mut *line;
+            join_ranges(reads, sent.shared_reads.ranges());
             join_ranges(
                 written,
                 sent.back
                     .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
+                    .flat_map(|(shadow, ranges)| shadow.write_aliases(ranges))
                     .chain(sent.texture_back_ranges.iter().copied()),
             );
             *flying += order.len();
@@ -6873,6 +6977,7 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                shared_reads: sent.shared_reads,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -6920,12 +7025,13 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, reads, lists: flying, target, .. } = &mut *line;
+            join_ranges(reads, sent.shared_reads.ranges());
             join_ranges(
                 written,
                 sent.back
                     .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
+                    .flat_map(|(shadow, ranges)| shadow.write_aliases(ranges))
                     .chain(sent.texture_back_ranges.iter().copied()),
             );
             *flying += 1;
@@ -6937,6 +7043,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                shared_reads: sent.shared_reads,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -7081,6 +7188,7 @@ impl Host {
                 }
                 line.settling = true;
                 line.written.clear();
+                line.reads.clear();
                 line.lists = 0;
                 std::mem::take(&mut line.line)
             };
@@ -7313,9 +7421,13 @@ impl Host {
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
+        let shared_write_wait = own.is_some() && {
+            let line = line();
+            shared_writes_blocked(&line.reads, runs)
+        };
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
-        } else if own.is_none()
+        } else if (own.is_none() || shared_write_wait)
             && let Some(why) = late_blocked(runs)
         {
             waited_for_flights = true;
@@ -7323,7 +7435,8 @@ impl Host {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| {
-                    blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                    !shared_writes_blocked(&line.reads, runs)
+                        && blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
                 });
             } else {
                 self.settle(&mut submitted, why);
@@ -7520,6 +7633,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        let shared_reads = SharedReads::new(runs, this_submission);
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
@@ -7571,6 +7685,7 @@ impl Host {
                 number: this_submission,
                 card: None,
                 back,
+                shared_reads,
                 own,
                 texture_back_ranges,
                 writes,
@@ -7656,6 +7771,7 @@ impl Host {
                 number: this_submission,
                 card,
                 back,
+                shared_reads,
                 own,
                 texture_back_ranges,
                 writes,
@@ -8976,6 +9092,14 @@ impl HostList {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn shared_cpu_write(&self, dst: usize, len: usize) -> bool {
+        if !crate::shared::any_storage() { return false; }
+        self.deferred().shared_buffers.values().filter(|s| s.shares_storage()).any(|s| {
+            let (at, bytes) = s.span();
+            touches(&s.write_aliases(&[(at as usize, (at + bytes) as usize)]), dst, dst + len)
+        })
+    }
+
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
@@ -9076,6 +9200,10 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if shadow.in_place() {
+            deferred.shared_buffers.entry(key.0).or_insert_with(|| shadow.clone());
+            return;
+        }
         let scope = deferred.title_write;
         let previous = deferred.refreshed.insert(key, (scope, ()));
         if previous.is_some_and(|(before, ())| deferred.reusable_scratch(before, address, len)) {

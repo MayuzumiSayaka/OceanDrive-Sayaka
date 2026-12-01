@@ -65,3 +65,13 @@ background; downloading and installing require the player's action and a closed
 game. The official feed must be published before automatic updates are available.
 See [publishing updates](docs/launcher-updates.md) for the feed generator and
 hosting options. Runtime rendering and performance defaults are unchanged.
+
+## Ocean Drive 0.1.4
+
+The launcher now checks the self-hosted Ocean Drive update feed by default:
+https://vps-3a0340d4.vps.ovh.ca/updates/stable.json
+
+Source and releases are available at
+https://vps-3a0340d4.vps.ovh.ca/SpaYco/OceanDrive .
+This release changes the default hosting address; game rendering, controls and
+performance settings are unchanged.

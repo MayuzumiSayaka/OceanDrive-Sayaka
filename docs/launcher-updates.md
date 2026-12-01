@@ -23,9 +23,10 @@ An interrupted installation due to power loss may require extracting the ZIP aga
 
 The default feed is:
 
-https://codeberg.org/SpaYco/OceanDrive/raw/branch/main/updates/stable.json
+https://vps-3a0340d4.vps.ovh.ca/updates/stable.json
 
-**This file must be published before automatic checks can find a release.**
+The default feed is hosted on the Ocean Drive VPS starting with version 0.1.4.
+Publish a new feed only after its ZIP is available.
 Until then, the launcher explains that the feed is not published. Changing the
 feed URL on the Updates page supports GitHub, Bunny, R2, or another HTTPS host.
 Only use feeds you trust: HTTPS protects transport, and hashes detect damaged

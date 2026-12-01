@@ -145,3 +145,7 @@ and game files are preserved. The launcher restarts after installation.
 The official feed must be published before checks can find a release. A missing
 feed never prevents playing. Source/docs/launcher-updates.md explains hosting
 and publishing the feed; no hosting passwords are included in this package.
+
+Ocean Drive 0.1.4 uses the self-hosted update feed by default:
+https://vps-3a0340d4.vps.ovh.ca/updates/stable.json
+Source and releases: https://vps-3a0340d4.vps.ovh.ca/SpaYco/OceanDrive

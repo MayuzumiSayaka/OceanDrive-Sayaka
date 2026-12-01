@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$StreamlineDir,
     [string]$OutputDirectory,
-    [string]$ReleaseName = 'OceanDrive-0.1.3-by-SpaYco-windows-x64',
+    [string]$ReleaseName = 'OceanDrive-0.1.4-by-SpaYco-windows-x64',
     [string]$SourceRevision
 )
 $ErrorActionPreference = 'Stop'

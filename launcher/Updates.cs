@@ -35,7 +35,7 @@ namespace OceanDrive
 
     static class Updates
     {
-        public const string DefaultFeed = "https://codeberg.org/SpaYco/OceanDrive/raw/branch/main/updates/stable.json";
+        public const string DefaultFeed = "https://vps-3a0340d4.vps.ovh.ca/updates/stable.json";
         const long MaxArchive = 512L * 1024 * 1024;
         const long MaxExpanded = 1536L * 1024 * 1024;
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 65536 };

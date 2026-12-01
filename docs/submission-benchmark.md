@@ -40,3 +40,39 @@ This is a CPU resource-preparation suite, not a complete graphics replay. It
 does not reproduce the title's full command stream, driver stalls, GPU queue
 timing, image correctness, VRAM pressure, frame generation or gameplay FPS.
 Those require graphics workloads and occasional game validation.
+
+## Live stall capture
+
+`benchmark-game-stalls.ps1 -LauncherPath <OceanDrive.exe>` launches with the
+saved settings and the opt-in `--stall-benchmark` mode, then captures 90 seconds
+after the actual `run` process starts. Shader preparation processes are not
+sampled. Keep the game foreground and reproduce the slow scene. The game stays
+open after capture; no input, settings or scheduling priorities are changed.
+
+The optimized runtime retains all four recent memory changes. Ordinary play
+leaves internal stall accounting disabled. Benchmark mode records elapsed and
+thread CPU time for submission, presentation setup/recording/API calls,
+frame-meter/logging work, translated-list waits and queue signals. Parent and
+child phases overlap: do not add their totals. Thread CPU accounting is coarse
+for very short operations; interval totals are more useful. Elapsed minus CPU
+time includes both blocking and descheduling, rather than proving a lock wait.
+
+The external sampler records actual intervals, foreground PID comparisons,
+system and process CPU, the twelve busiest thread IDs, RAM and paging counters,
+and NVIDIA utilization, VRAM, clock and power readings when available. Collection
+latency is recorded; Windows counters and NVIDIA queries can make samples more
+than one second apart. It does not install a profiler or require elevation.
+
+Timestamped data, focus-separated frame/phase summaries and investigation hints
+are saved under `%LOCALAPPDATA%\OceanDrive\benchmarks\stall-<UTC timestamp>\`.
+`report.json` includes existing resource-preparation and list-translation timing
+lines for correlation. `summary.txt` highlights large wall/CPU gaps, expensive
+meter work, single-core saturation and memory pressure without treating those
+signals as automatic root-cause verdicts. Background phase timing is excluded
+from automatic stall findings. Unknown-focus logs remain labeled unknown.
+
+`-AnalyzeLog <log>` analyzes an existing run without starting the game; old logs
+cannot recover missing internal phases or historical foreground state.
+`-TargetProcessId` and `-CapturedLog` allow sampler validation against an existing
+process. They are not needed for normal game capture. This is a live diagnostic
+workload, not deterministic replay or a substitute for function-stack profiling.

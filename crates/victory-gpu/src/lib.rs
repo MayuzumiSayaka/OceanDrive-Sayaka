@@ -86,6 +86,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod stall;
+#[cfg(windows)]
 mod shared;
 #[cfg(windows)]
 mod root_pages;

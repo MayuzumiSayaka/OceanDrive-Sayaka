@@ -575,6 +575,7 @@ namespace OceanDrive
             "VICTORY_COMPILED_REFRESH",
             "VICTORY_DISJOINT_REFRESH_FRONT",
             "VICTORY_JOURNAL_BATCHES",
+            "VICTORY_STALL_BENCH",
             "VICTORY_COMPILED_DETILE",
             "VICTORY_DIRECT_TEXTURE_UPLOADS",
             "VICTORY_FRAGMENTED_TEXTURE_READS",
@@ -2060,6 +2061,7 @@ namespace OceanDrive
         readonly bool compiledRefresh;
         readonly bool disjointRefreshFront;
         readonly bool journalBatches;
+        readonly bool stallBenchmark;
         readonly bool compiledDetile;
         readonly bool directTextureUploads;
         readonly bool fragmentedTextureReads;
@@ -2093,6 +2095,7 @@ namespace OceanDrive
                 else if (args[n] == "--compiled-refresh") compiledRefresh = true;
                 else if (args[n] == "--disjoint-refresh-front") disjointRefreshFront = true;
                 else if (args[n] == "--journal-batches") journalBatches = true;
+                else if (args[n] == "--stall-benchmark") stallBenchmark = true;
                 else if (args[n] == "--compiled-detile") compiledDetile = true;
                 else if (args[n] == "--direct-texture-uploads") directTextureUploads = true;
                 else if (args[n] == "--fragmented-texture-reads") fragmentedTextureReads = true;
@@ -2637,6 +2640,7 @@ namespace OceanDrive
             if (compiledRefresh && !env.ContainsKey("VICTORY_COMPILED_REFRESH")) env["VICTORY_COMPILED_REFRESH"] = "1";
             if (disjointRefreshFront && !env.ContainsKey("VICTORY_DISJOINT_REFRESH_FRONT")) env["VICTORY_DISJOINT_REFRESH_FRONT"] = "1";
             if (journalBatches && !env.ContainsKey("VICTORY_JOURNAL_BATCHES")) env["VICTORY_JOURNAL_BATCHES"] = "1";
+            if (stallBenchmark) env["VICTORY_STALL_BENCH"] = "1";
             if (compiledDetile && !env.ContainsKey("VICTORY_COMPILED_DETILE")) env["VICTORY_COMPILED_DETILE"] = "1";
             if (directTextureUploads && !env.ContainsKey("VICTORY_DIRECT_TEXTURE_UPLOADS")) env["VICTORY_DIRECT_TEXTURE_UPLOADS"] = "1";
             if (fragmentedTextureReads && !env.ContainsKey("VICTORY_FRAGMENTED_TEXTURE_READS")) env["VICTORY_FRAGMENTED_TEXTURE_READS"] = "1";

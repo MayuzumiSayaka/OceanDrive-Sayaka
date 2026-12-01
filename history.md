@@ -1,5 +1,13 @@
 # Ocean Drive history
 
+## Unreleased: live stall benchmark
+
+Add opt-in elapsed/thread-CPU timings across submission, presentation and frame
+statistics. A live capture correlates them with game focus, CPU threads, GPU
+activity, VRAM, available RAM and paging. Normal play leaves the additional
+accounting off. The memory-enabled build retains shared backing, dirty texture
+uploads, remap tracking and paged root buffers.
+
 ## Unreleased: submission preparation
 
 Reuse the resource-range plan gathered for background write-watch queries;

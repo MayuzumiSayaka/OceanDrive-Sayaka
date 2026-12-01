@@ -509,6 +509,7 @@ impl Work for Job {
 
     fn settle(ask: &Ask) {
         if let Ask::Lists(recordings) = ask {
+            let _measured = crate::stall::begin(crate::stall::Phase::ListWait);
             recordings.iter().for_each(|r| r.wait());
         }
     }
@@ -621,6 +622,11 @@ impl Work for Job {
     }
 
     fn go(self, forced: bool) {
+        let _measured = crate::stall::begin(match &self {
+            Job::Run(..) | Job::Joined(..) => crate::stall::Phase::Submit,
+            Job::Present(..) => crate::stall::Phase::Present,
+            _ => crate::stall::Phase::Signal,
+        });
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
@@ -952,6 +958,7 @@ pub(super) fn present(
 
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
+    crate::stall::line(frames);
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
     tracing::info!(

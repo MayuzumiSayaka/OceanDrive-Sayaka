@@ -13140,6 +13140,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        let measured_setup = crate::stall::begin(crate::stall::Phase::PresentSetup);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -13220,6 +13221,8 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        drop(measured_setup);
+        let measured_record = crate::stall::begin(crate::stall::Phase::PresentRecord);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -13412,6 +13415,8 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            drop(measured_record);
+            let measured_present = crate::stall::begin(crate::stall::Phase::PresentApi);
             let mut showing = crate::timeline::span("the host's Present");
             // A first start's frames that lack the pipelines being made: the
             // last whole picture stays (`crate::pipeline::hold_present`).
@@ -13441,6 +13446,8 @@ impl Host {
                 crate::streamline::present_ends(presenting);
             }
             showing.next("the frame meter");
+            drop(measured_present);
+            let _measured_meter = crate::stall::begin(crate::stall::Phase::Meter);
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd, #[cfg(feature = "diagnostics")] frame);

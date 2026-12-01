@@ -644,15 +644,56 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    // The draw can use the pipeline before its cache entry is stored. In
+    // particular, a library serialization must not hold its compiler here.
+    if let Some(writer) = writer() {
+        if writer.try_send(Write::Store(name.to_owned(), pso.clone())).is_err() {
+            static MISSED: AtomicU64 = AtomicU64::new(0);
+            let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() { tracing::warn!(n, "pipeline cache writer behind; pipelines remain usable"); }
+        }
     }
     Ok(pso)
+}
+
+// All stores and saves run on this thread. The bounded queue never makes
+// a compiler wait for disk I/O; an overflow only loses a cache entry.
+enum Write {
+    Store(String, ID3D12PipelineState),
+    Save(Option<std::sync::mpsc::Sender<()>>),
+}
+
+static SAVE_QUEUED: AtomicBool = AtomicBool::new(false);
+
+fn writer() -> Option<&'static std::sync::mpsc::SyncSender<Write>> {
+    static WRITER: OnceLock<Option<std::sync::mpsc::SyncSender<Write>>> = OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+        std::thread::Builder::new().name("ocean-drive-pipeline-store".into()).spawn(move || {
+            for job in rx {
+                match job {
+                    Write::Store(name, pso) => {
+                        if let Some(library) = library() {
+                            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                            let _all = one_call();
+                            let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+                            let _call = call("store", &name);
+                            // SAFETY: the queued COM reference owns the live pipeline.
+                            if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+                                library.added.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Write::Save(done) => {
+                        save_inner(done.is_some());
+                        SAVE_QUEUED.store(false, Ordering::Release);
+                        if let Some(done) = done { let _ = done.send(()); }
+                    }
+                }
+            }
+        }).inspect_err(|e| tracing::warn!(error = %e, "pipeline cache writer unavailable")).ok()?;
+        Some(tx)
+    }).as_ref()
 }
 
 /// As [`save`], from a worker while more pipelines are still queued.
@@ -686,8 +727,8 @@ pub(crate) fn save_while_busy() {
     save(false);
 }
 
-/// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// Queues a library save; gameplay never waits for its serialization or disk I/O.
+/// At shutdown (`now`), earlier stores are processed before the final save.
 ///
 /// Under host memory pressure ([`crate::residency::pressured`]) the interval
 /// is `SAVE_EVERY_PRESSURED` instead: the serialised library (over a gigabyte
@@ -697,8 +738,23 @@ pub(crate) fn save_while_busy() {
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
 pub(crate) fn save(now: bool) {
+    let Some(writer) = writer() else { return };
+    if now {
+        // End of run: store every earlier entry before saving the library.
+        let (done, finished) = std::sync::mpsc::channel();
+        if writer.send(Write::Save(Some(done))).is_ok() {
+            let _ = finished.recv_timeout(std::time::Duration::from_secs(10));
+        }
+    } else if !SAVE_QUEUED.swap(true, Ordering::AcqRel) {
+        if writer.try_send(Write::Save(None)).is_err() {
+            SAVE_QUEUED.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn save_inner(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
@@ -814,7 +870,11 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    static WRITTEN: Mutex<Option<std::collections::HashMap<PathBuf, Vec<u8>>>> = Mutex::new(None);
     let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let written = written.get_or_insert_default();
+    if written.get(path).is_some_and(|old| old == bytes) { return Ok(()); }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}-{n}", std::process::id()));
@@ -822,6 +882,8 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    } else {
+        written.insert(path.to_owned(), bytes.to_vec());
     }
     res
 }

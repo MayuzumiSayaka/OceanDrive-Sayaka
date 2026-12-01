@@ -53,7 +53,7 @@ metrics and are not currently included in the baseline regression gate.
 ## Live stall capture
 
 `benchmark-game-stalls.ps1 -LauncherPath <OceanDrive.exe>` launches with the
-saved settings and the opt-in `--stall-benchmark` mode, then captures 90 seconds
+saved settings and the opt-in `--stall-benchmark` mode, then captures five minutes
 after the actual `run` process starts. Shader preparation processes are not
 sampled. Keep the game foreground and reproduce the slow scene. The game stays
 open after capture; no input, settings or scheduling priorities are changed.

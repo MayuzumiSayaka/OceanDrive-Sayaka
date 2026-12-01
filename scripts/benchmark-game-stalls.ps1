@@ -1,6 +1,6 @@
 param(
     [string]$LauncherPath,
-    [ValidateRange(5, 600)][int]$Seconds = 90,
+    [ValidateRange(5, 600)][int]$Seconds = 300,
     [ValidateRange(5, 1800)][int]$WaitSeconds = 600,
     [string]$AnalyzeLog,
     [int]$TargetProcessId,

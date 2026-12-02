@@ -41,6 +41,25 @@ resource loading or eliminate its original backing.
   that path. Hits, misses and matching/read cost are logged in aggregate.
   This bridge still reads and hashes Xbox source bytes and retains their backing;
   source provenance, CPU access adaptation and backing release remain open.
+  New conversions also write `source-index.bin`: a 16-byte `ODPCSRC` version-1
+  header followed by 128-byte records. Each record contains a decoded-chunk
+  BLAKE3 key, chunk size/offset, texture offset/length, total tiled size, the
+  44-byte layout identity and the converted DDS key. Hash input is the source
+  domain, decoded length as little-endian u64, then all decoded chunk bytes.
+  Records for each converted texture cover its tiled span in order, including
+  partial chunks and textures crossing chunk boundaries. A complete decoded
+  chunk is hashed once while resident in the converter's existing chunk cache.
+  Only its last hash and at most 16,386 source records for the current texture
+  are retained; index output streams to disk. Flushes must succeed before the
+  conversion's completion marker is written. No source paths or process pointers
+  enter this index. This is the on-disk provenance contract; DirectStorage
+  publication, live write/remap invalidation and direct first-load integration
+  remain to be implemented. The existing runtime does not consume the index yet.
+  Index validation passed 11 format/reader/converter tests. An installed-store
+  conversion produced eight DDS assets and 25 source segments; seven textures
+  crossed chunk boundaries. An independent parser confirmed complete gap-free
+  per-texture coverage, record bounds, referenced DDS files and matching geometry.
+  Generated validation payloads are not part of the source distribution.
   It is disabled by default until useful coverage and net live savings are shown.
   Bridge validation: 89 tests passed (five unrelated reference/benchmark tests
   were ignored). The native-row test covers exact source/layout selection,

@@ -13,6 +13,28 @@ use victory_game::ttpf::{ChunkReader, Store, Texture, decode_zlib};
 const MAX_TEXTURE: u64 = 64 << 20;
 const MAX_METADATA: usize = 32 << 20;
 const CHUNK_BUDGET: usize = 4 << 20;
+const MAX_SOURCE_SEGMENTS: usize = (MAX_TEXTURE / 4096) as usize + 2;
+
+fn source_segment(chunk: &victory_game::ttpf::Chunk, decoded: &[u8], from: usize, bytes: usize,
+    texture_offset: u64, layout: &Layout, cached: &mut Option<(u64, [u8; 32])>) -> pc_texture::source::Segment {
+    let hash = match cached {
+        Some((start, hash)) if *start == chunk.virtual_range.start => *hash,
+        _ => {
+            let mut hash = blake3::Hasher::new();
+            hash.update(pc_texture::source::HASH_DOMAIN);
+            hash.update(&(decoded.len() as u64).to_le_bytes());
+            hash.update(decoded);
+            let hash = *hash.finalize().as_bytes();
+            *cached = Some((chunk.virtual_range.start, hash));
+            hash
+        }
+    };
+    // The reader's chunk budget and converter's texture budget bound all
+    // offsets below u32::MAX. One digest is retained, never a second chunk.
+    pc_texture::source::Segment { chunk_hash: hash, chunk_bytes: decoded.len() as u32,
+        chunk_offset: from as u32, texture_offset: texture_offset as u32, bytes: bytes as u32,
+        tiled_bytes: layout.size as u32, identity: pc_texture::identity(&layout.desc), converted_key: [0; 32] }
+}
 
 fn format_geometry(format: u32) -> Option<(u32, u32)> {
     pc_texture::geometry(format)
@@ -122,6 +144,10 @@ pub fn run(input: PathBuf, output: PathBuf, limit: usize) -> Result<()> {
     let mut provenance = OpenOptions::new().write(true).create_new(true).open(output.join("source.txt"))?;
     writeln!(provenance, "Ocean Drive texture conversion format 1\nsource_blake3 {source_hash}\nindex_version 0x27a\nchunk_scratch_budget {CHUNK_BUDGET}\ntexture_budget {MAX_TEXTURE}")?;
     let mut manifest = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(output.join("manifest.tsv"))?);
+    let mut source_index = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(output.join("source-index.bin"))?);
+    source_index.write_all(&pc_texture::source::HEADER)?;
+    let mut chunk_hash = None;
+    let mut source_segments = 0u64;
     writeln!(manifest, "id\tvirtual_start\td0\td1\td2\td3\tstatus\tdetail")?;
     let (mut converted, mut skipped, mut failed) = (0usize, 0usize, 0usize);
     for (i, &texture) in textures.iter().enumerate().take(if limit == 0 { count } else { limit }) {
@@ -135,11 +161,18 @@ pub fn run(input: PathBuf, output: PathBuf, limit: usize) -> Result<()> {
             }
             Ok(layout) => {
                 let mut tiled = vec![0u8; layout.size as usize];
-                let result = reader.read_with(texture.virtual_start(), &mut tiled, |codec, packed, decoded| {
+                let mut segments = Vec::new();
+                let result = reader.read_observed(texture.virtual_start(), &mut tiled, |codec, packed, decoded| {
                     if codec == 0x20 { return decode_zlib(packed, decoded); }
                     let bc = match codec { 4 => 1, 12 => 3, 16 => 4, 20 => 5, 24 => 6, 28 => 7,
                         _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "unknown chunk codec")) };
                     bcpack::decode(bc, packed, decoded, &tables).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                }, |chunk, decoded, from, bytes, texture_offset| {
+                    if segments.len() == MAX_SOURCE_SEGMENTS {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "source segments exceed conversion budget"));
+                    }
+                    segments.push(source_segment(chunk, decoded, from, bytes, texture_offset, &layout, &mut chunk_hash));
+                    Ok(())
                 });
                 match result {
                     Err(error) => { failed += 1; ("error", error.to_string()) }
@@ -148,7 +181,8 @@ pub fn run(input: PathBuf, output: PathBuf, limit: usize) -> Result<()> {
                         key.update(pc_texture::CACHE_DOMAIN);
                         key.update(&pc_texture::identity(&layout.desc));
                         key.update(&tiled);
-                        let filename = format!("{}.dds", key.finalize().to_hex());
+                        let converted_key = key.finalize();
+                        let filename = format!("{}.dds", converted_key.to_hex());
                         let hash = match OpenOptions::new().write(true).create_new(true).open(output.join(&filename)) {
                             Ok(file) => {
                                 let mut file = BufWriter::new(file);
@@ -162,6 +196,11 @@ pub fn run(input: PathBuf, output: PathBuf, limit: usize) -> Result<()> {
                                 write_texture(io::sink(), texture, &layout, &tiled)?,
                             Err(e) => return Err(e.into()),
                         };
+                        for segment in &mut segments {
+                            segment.converted_key = *converted_key.as_bytes();
+                            source_index.write_all(&segment.encode())?;
+                        }
+                        source_segments += segments.len() as u64;
                         converted += 1;
                         ("converted", format!("{filename} blake3={hash} mips={}", layout.desc.mips))
                     }
@@ -174,14 +213,40 @@ pub fn run(input: PathBuf, output: PathBuf, limit: usize) -> Result<()> {
     manifest.flush()?;
     println!("Converted {converted}, unsupported {skipped}, decode errors {failed}. Output: {}", output.display());
     println!("PC rows can bypass detiling with VICTORY_PC_TEXTURES pointing to this directory; original backing is still retained.");
+    manifest.flush()?;
+    source_index.flush()?;
     anyhow::ensure!(failed == 0, "some chunks failed to decode; see manifest.tsv");
-    writeln!(provenance, "complete converted={converted} unsupported={skipped}")?;
+    writeln!(provenance, "source_segments {source_segments}\ncomplete converted={converted} unsupported={skipped}")?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_provenance_hashes_the_complete_chunk_and_preserves_partial_asset_offsets() {
+        let layout = Layout::new(&Desc { dimension: Dimension::Tex2d, width: 64, height: 64, depth: 1,
+            mips: 1, element_bytes: 1, block: 1, samples: 1, swizzle: Swizzle::LINEAR }).unwrap();
+        let chunk = victory_game::ttpf::Chunk { stored: 512..768, virtual_range: 4096..12288, codec: 0x20 };
+        let decoded = vec![73; 8192];
+        let mut cached = None;
+        let first = source_segment(&chunk, &decoded, 512, 1024, 0, &layout, &mut cached);
+        let second = source_segment(&chunk, &decoded, 4096, 1024, 1024, &layout, &mut cached);
+        let mut expected = blake3::Hasher::new();
+        expected.update(pc_texture::source::HASH_DOMAIN);
+        expected.update(&8192u64.to_le_bytes());
+        expected.update(&decoded);
+        assert_eq!(first.chunk_hash, *expected.finalize().as_bytes());
+        assert_eq!(first.chunk_hash, second.chunk_hash);
+        assert_eq!((second.chunk_offset, second.texture_offset, second.bytes), (4096, 1024, 1024));
+        assert_eq!(first.identity, pc_texture::identity(&layout.desc));
+        assert!(pc_texture::source::Segment::decode(&first.encode()).is_some());
+        let mut changed = decoded;
+        changed[0] ^= 1; // Outside the texture portion: source identity still changes.
+        let replaced = source_segment(&chunk, &changed, 512, 1024, 0, &layout, &mut None);
+        assert_ne!(first.chunk_hash, replaced.chunk_hash);
+    }
 
     #[test]
     fn dds_retains_native_blocks_srgb_and_every_mip() {

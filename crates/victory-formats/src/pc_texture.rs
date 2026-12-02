@@ -3,6 +3,8 @@
 
 use crate::texture::{Desc, Dimension};
 
+pub mod source;
+
 pub const CACHE_DOMAIN: &[u8] = b"OceanDrive-PC-texture-v1\0";
 
 pub fn geometry(format: u32) -> Option<(u32, u32)> {

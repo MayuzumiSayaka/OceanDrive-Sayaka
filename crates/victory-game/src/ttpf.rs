@@ -98,8 +98,19 @@ impl<R: Read + Seek> ChunkReader<R> {
     /// Reads exactly the requested virtual bytes. Unsupported codecs and corrupt
     /// streams must be errors from `decode`, never substituted pixels. On error
     /// the destination may contain an already completed prefix.
-    pub fn read_with(&mut self, mut at: u64, mut destination: &mut [u8],
-        mut decode: impl FnMut(u8, &[u8], &mut [u8]) -> io::Result<()>) -> io::Result<()> {
+    pub fn read_with(&mut self, at: u64, destination: &mut [u8],
+        decode: impl FnMut(u8, &[u8], &mut [u8]) -> io::Result<()>) -> io::Result<()> {
+        self.read_observed(at, destination, decode, |_, _, _, _, _| Ok(()))
+    }
+
+    /// As `read_with`, exposing each source chunk and the copied portion to
+    /// the converter. `observe` receives the complete decoded chunk, its byte
+    /// offset/length and the destination offset. Borrowed bytes never escape
+    /// this call; observing does not allocate another decoded chunk.
+    pub fn read_observed(&mut self, mut at: u64, mut destination: &mut [u8],
+        mut decode: impl FnMut(u8, &[u8], &mut [u8]) -> io::Result<()>,
+        mut observe: impl FnMut(&Chunk, &[u8], usize, usize, u64) -> io::Result<()>) -> io::Result<()> {
+        let requested = at;
         let end = at.checked_add(destination.len() as u64).ok_or_else(|| invalid("virtual range overflow"))?;
         if at < 4096 || end > self.store.header.virtual_bytes {
             return Err(invalid("virtual read outside store"));
@@ -135,6 +146,7 @@ impl<R: Read + Seek> ChunkReader<R> {
             let (chunk, decoded) = self.cached.as_ref().unwrap();
             let offset = (at - chunk.virtual_range.start) as usize;
             let n = destination.len().min(decoded.len() - offset);
+            observe(chunk, decoded, offset, n, at - requested)?;
             destination[..n].copy_from_slice(&decoded[offset..offset + n]);
             at += n as u64;
             destination = &mut destination[n..];
@@ -277,11 +289,21 @@ mod tests {
             Ok(())
         };
         let mut result = [0u8; 8];
-        reader.read_with(8188, &mut result, &mut decode).unwrap();
+        let mut observed = Vec::new();
+        let mut observe = |chunk: &Chunk, decoded: &[u8], from: usize, bytes: usize, to: u64| {
+            observed.push((chunk.virtual_range.start, decoded.len(), from, bytes, to, decoded[0]));
+            Ok(())
+        };
+        reader.read_observed(8188, &mut result, &mut decode, &mut observe).unwrap();
         assert_eq!(result, [11, 11, 11, 11, 22, 22, 22, 22]);
-        reader.read_with(9000, &mut result, &mut decode).unwrap();
+        reader.read_observed(9000, &mut result, &mut decode, &mut observe).unwrap();
         assert_eq!(result, [22; 8]);
+        assert_eq!(observed, [(4096, 4096, 4092, 4, 0, 11), (8192, 4096, 0, 4, 4, 22), (8192, 4096, 808, 8, 0, 22)]);
         assert_eq!(calls, 2);
+        result.fill(123);
+        assert!(reader.read_observed(9000, &mut result, |_, _, _| unreachable!(),
+            |_, _, _, _, _| Err(invalid("observer refused metadata"))).is_err());
+        assert_eq!(result, [123; 8], "a refused portion is not copied or accepted as converted");
         assert!(reader.read_with(12288, &mut result, |_, _, _| unreachable!()).is_err());
         reader.budget = 1;
         assert!(reader.read_with(4096, &mut result, |_, _, _| unreachable!()).is_err());

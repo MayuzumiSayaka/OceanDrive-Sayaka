@@ -68,6 +68,14 @@ runtime handling; static conversion must not bake in changing values.
     repeat their layout conversion while loading during gameplay.
 
 - [ ] **4. Load converted assets directly.**
+  - Offline conversions now emit bounded, versioned decoded-chunk-to-texture
+    provenance records, including cross-chunk coverage and exact layout/DDS keys.
+    The runtime still needs to publish these identities at DirectStorage
+    completion, expire them on CPU/GPU writes and remaps, and consume them before
+    making a tiled snapshot. This metadata alone does not eliminate source reads.
+    Validation: 11 relevant tests passed. Eight installed assets produced 25
+    source segments (seven textures crossed chunks); independent parsing verified
+    complete coverage, bounds and DDS references. No gameplay gain is claimed.
   - Current: opt-in preconverted DDS rows can bypass detiling after an exact
     source/layout match. This still reads Xbox source memory; it does not yet
     redirect the original loading request or eliminate duplicate backing.

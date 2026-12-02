@@ -229,9 +229,8 @@ runtime handling; static conversion must not bake in changing values.
       background builds. Preserve requested-work promotion, screen/bake priorities
       and slow-compile concurrency limits. Pipelines absent from earlier runs
       still need discovery and first-use handling; ranking is not proof of readiness.
-    - Retain Ocean Drive's complete shader/state identity and existing cache
-      invalidation. Do not substitute xcl's shader-set key for a complete pipeline
-      signature or share device-owned objects across devices/processes.
+    - Keep complete shader/state identity and existing cache invalidation in
+      pipeline signatures. Scope device-owned objects to their device/process.
     - Add optional first-use/build timing records: pipeline key, first-use rank,
       ready/cold state, queue wait, build duration and frame/present milestone.
       Use these to distinguish scheduling delays from translation/driver cost.
@@ -294,7 +293,7 @@ runtime handling; static conversion must not bake in changing values.
     - Current: `QUEUE_VTABLE` still has placeholders for fence signals (0x28),
       cancellation by tag (0x38), error event (0x48), error record (0x50) and queue
       information (0x58). Confirm argument layouts and interface versions before
-      replacing each slot; xcl's implementation is a reference, not ABI proof.
+      implementing each slot.
     - Fence signals must become visible only after preceding queue work completes,
       including failures/cancellation as required by the interface. Retain the
       fence until its queued signal is retired and preserve status-entry ordering.
@@ -312,28 +311,6 @@ runtime handling; static conversion must not bake in changing values.
       deterministic queue tests and a fixture that exercises each method. Check
       the current title for regressions and record which methods it actually
       calls. Broader API coverage alone does not establish an FPS improvement.
-
-## xcl comparison references
-
-The source review on 2 December 2026 identified the proposals in items 11 and 14.
-They remain unchecked implementation work; no runtime or performance gain was
-measured during that review. Start with ranked pipeline preparation for the xcl
-work, then complete decode-memory accounting and the missing queue methods.
-The existing overall priorities below still apply.
-
-References pinned to xcl commit `1c8b551475e1e7bfe48f94448492a4c3544a2e0f`:
-
-- [Pipeline ranking and preparation](https://github.com/xcl-dev/xcl/blob/1c8b551475e1e7bfe48f94448492a4c3544a2e0f/crates/xcl/src/hle/d3d12x/pso_async.rs),
-  [ordered background journal](https://github.com/xcl-dev/xcl/blob/1c8b551475e1e7bfe48f94448492a4c3544a2e0f/crates/xcl/src/hle/d3d12x/used_journal.rs),
-  and [first-use/build manifest](https://github.com/xcl-dev/xcl/blob/1c8b551475e1e7bfe48f94448492a4c3544a2e0f/crates/xcl/src/hle/d3d12x/pso_manifest.rs).
-- [Decode-memory reservations](https://github.com/xcl-dev/xcl/blob/1c8b551475e1e7bfe48f94448492a4c3544a2e0f/crates/xcl/src/hle/dstorage/parallel.rs)
-  and [DirectStorage queue methods](https://github.com/xcl-dev/xcl/blob/1c8b551475e1e7bfe48f94448492a4c3544a2e0f/crates/xcl/src/hle/dstorage.rs).
-
-Ocean Drive already has direct DXIL emission, background pipeline builds,
-persistent pipeline caching, scatter uploads and asynchronous file-write tracking.
-Audit gaps in those existing paths separately instead of treating them as new
-features to import. Any adapted implementation needs source attribution and
-preservation of applicable license notices.
 
 ## Final acceptance
 

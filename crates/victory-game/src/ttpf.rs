@@ -8,6 +8,30 @@ use std::ops::Range;
 fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 fn word(bytes: &[u8], at: usize) -> u32 { u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) }
 
+/// Exact-size zlib decoding for codec 0x20. A short, oversized, truncated or
+/// trailing stream is an error; no partially decoded texture is accepted.
+pub fn decode_zlib(packed: &[u8], output: &mut [u8]) -> io::Result<()> {
+    let mut state = zlib_rs::Inflate::new(true, 15);
+    let (mut input_at, mut output_at) = (0usize, 0usize);
+    loop {
+        let mut extra = [0u8; 1];
+        let destination = if output_at == output.len() { &mut extra[..] } else { &mut output[output_at..] };
+        let status = state.decompress(&packed[input_at..], destination, zlib_rs::InflateFlush::NoFlush)
+            .map_err(|_| invalid("invalid zlib chunk"))?;
+        let next_input = state.total_in() as usize;
+        let next_output = state.total_out() as usize;
+        if next_output > output.len() { return Err(invalid("zlib output exceeds chunk")); }
+        if status == zlib_rs::Status::StreamEnd {
+            return if next_output == output.len() && next_input == packed.len() { Ok(()) }
+                else { Err(invalid("zlib chunk size mismatch")) };
+        }
+        if status != zlib_rs::Status::Ok || (next_input == input_at && next_output == output_at) {
+            return Err(invalid("truncated zlib chunk"));
+        }
+        (input_at, output_at) = (next_input, next_output);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Header {
     pub file_bytes: u64,
@@ -58,7 +82,97 @@ fn entry(bytes: [u8; 8]) -> Option<Entry> {
 
 pub struct Store<R> { reader: R, pub header: Header }
 
+/// One decoded chunk is retained, never a complete store. The budget covers
+/// packed input plus decoded output; the caller owns its destination separately.
+pub struct ChunkReader<R> {
+    store: Store<R>,
+    budget: usize,
+    cached: Option<(Chunk, Box<[u8]>)>,
+}
+
+impl<R: Read + Seek> ChunkReader<R> {
+    pub fn new(store: Store<R>, budget: usize) -> Self {
+        Self { store, budget, cached: None }
+    }
+
+    /// Reads exactly the requested virtual bytes. Unsupported codecs and corrupt
+    /// streams must be errors from `decode`, never substituted pixels. On error
+    /// the destination may contain an already completed prefix.
+    pub fn read_with(&mut self, mut at: u64, mut destination: &mut [u8],
+        mut decode: impl FnMut(u8, &[u8], &mut [u8]) -> io::Result<()>) -> io::Result<()> {
+        let end = at.checked_add(destination.len() as u64).ok_or_else(|| invalid("virtual range overflow"))?;
+        if at < 4096 || end > self.store.header.virtual_bytes {
+            return Err(invalid("virtual read outside store"));
+        }
+        while !destination.is_empty() {
+            let hit = self.cached.as_ref().is_some_and(|(chunk, _)| chunk.virtual_range.contains(&at));
+            if !hit {
+                // Release the old allocation before allocating the next chunk.
+                self.cached = None;
+                let chunk = self.store.chunk_at(at)?;
+                let packed_len = usize::try_from(chunk.stored.end - chunk.stored.start)
+                    .map_err(|_| invalid("packed chunk too large"))?;
+                let decoded_len = usize::try_from(chunk.virtual_range.end - chunk.virtual_range.start)
+                    .map_err(|_| invalid("decoded chunk too large"))?;
+                let scratch = if chunk.codec == 0 { decoded_len } else {
+                    packed_len.checked_add(decoded_len).ok_or_else(|| invalid("chunk size overflow"))?
+                };
+                if scratch > self.budget { return Err(invalid("chunk exceeds scratch budget")); }
+                if chunk.codec == 0 && packed_len != decoded_len {
+                    return Err(invalid("stored chunk size mismatch"));
+                }
+                self.store.reader.seek(SeekFrom::Start(chunk.stored.start))?;
+                let mut decoded = vec![0u8; decoded_len].into_boxed_slice();
+                if chunk.codec == 0 {
+                    self.store.reader.read_exact(&mut decoded)?;
+                } else {
+                    let mut packed = vec![0u8; packed_len].into_boxed_slice();
+                    self.store.reader.read_exact(&mut packed)?;
+                    decode(chunk.codec, &packed, &mut decoded)?;
+                }
+                self.cached = Some((chunk, decoded));
+            }
+            let (chunk, decoded) = self.cached.as_ref().unwrap();
+            let offset = (at - chunk.virtual_range.start) as usize;
+            let n = destination.len().min(decoded.len() - offset);
+            destination[..n].copy_from_slice(&decoded[offset..offset + n]);
+            at += n as u64;
+            destination = &mut destination[n..];
+        }
+        Ok(())
+    }
+}
+
 impl<R: Read + Seek> Store<R> {
+    fn read_entry(&mut self, index: u32) -> io::Result<Entry> {
+        self.reader.seek(SeekFrom::Start(24 + u64::from(index) * 8))?;
+        let mut bytes = [0u8; 8];
+        self.reader.read_exact(&mut bytes)?;
+        entry(bytes).ok_or_else(|| invalid("empty chunk-table record"))
+    }
+
+    /// Binary search the on-disk table instead of retaining a million records
+    /// or scanning the whole table for every texture.
+    fn chunk_at(&mut self, at: u64) -> io::Result<Chunk> {
+        let (mut low, mut high) = (0, self.header.chunk_entries - 1);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.read_entry(mid)?.virtual_at <= at { low = mid + 1; } else { high = mid; }
+        }
+        if low == 0 || low >= self.header.chunk_entries - 1 {
+            return Err(invalid("virtual address has no chunk"));
+        }
+        let previous = self.read_entry(low - 1)?;
+        let next = self.read_entry(low)?;
+        let end = next.file.checked_sub(previous.padding).ok_or_else(|| invalid("chunk padding exceeds extent"))?;
+        if previous.file > end || next.file > self.header.file_bytes
+            || previous.virtual_at > at || at >= next.virtual_at {
+            return Err(invalid("invalid chunk extent"));
+        }
+        Ok(Chunk { stored: previous.file..end, virtual_range: previous.virtual_at..next.virtual_at,
+            codec: previous.codec })
+    }
+
     pub fn open(mut reader: R) -> io::Result<Self> {
         let file_bytes = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
@@ -142,6 +256,52 @@ mod tests {
         bytes[288..296].copy_from_slice(&12345u64.to_le_bytes());
         bytes[512..].fill(171);
         bytes
+    }
+
+    #[test]
+    fn virtual_reads_cross_chunks_and_reuse_the_last_decoded_chunk() {
+        let mut bytes = fixture();
+        bytes.resize(1024, 0);
+        for (at, value) in [(4, 4u32), (8, 12288), (24, 0x2000_0002),
+            (28, 0), (32, 0x6000_0003), (36, 0), (40, 0x8000_0004), (44, 0)] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[512..768].fill(11);
+        bytes[768..1024].fill(22);
+        let mut reader = ChunkReader::new(Store::open(Cursor::new(bytes)).unwrap(), 4352);
+        let mut calls = 0;
+        let mut decode = |codec, packed: &[u8], output: &mut [u8]| {
+            assert_eq!(codec, 0x20);
+            calls += 1;
+            output.fill(packed[0]);
+            Ok(())
+        };
+        let mut result = [0u8; 8];
+        reader.read_with(8188, &mut result, &mut decode).unwrap();
+        assert_eq!(result, [11, 11, 11, 11, 22, 22, 22, 22]);
+        reader.read_with(9000, &mut result, &mut decode).unwrap();
+        assert_eq!(result, [22; 8]);
+        assert_eq!(calls, 2);
+        assert!(reader.read_with(12288, &mut result, |_, _, _| unreachable!()).is_err());
+        reader.budget = 1;
+        assert!(reader.read_with(4096, &mut result, |_, _, _| unreachable!()).is_err());
+        assert!(reader.cached.is_none());
+    }
+
+    #[test]
+    fn zlib_requires_exact_output_and_a_complete_stream() {
+        let source = [77u8; 4096];
+        let mut compressed = vec![0; zlib_rs::compress_bound(source.len())];
+        let (packed, status) = zlib_rs::compress_slice(&mut compressed, &source, zlib_rs::DeflateConfig::new(6));
+        assert_eq!(status, zlib_rs::ReturnCode::Ok);
+        let mut output = [0u8; 4096];
+        decode_zlib(packed, &mut output).unwrap();
+        assert_eq!(output, source);
+        assert!(decode_zlib(packed, &mut output[..4095]).is_err());
+        assert!(decode_zlib(&packed[..packed.len() - 1], &mut output).is_err());
+        let mut trailing = packed.to_vec();
+        trailing.push(0);
+        assert!(decode_zlib(&trailing, &mut output).is_err());
     }
 
     #[test]

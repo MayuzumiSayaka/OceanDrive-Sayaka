@@ -15,6 +15,11 @@ resource loading or eliminate its original backing.
   The `texture-stores` CLI inventories standalone stores without decoding payloads.
   Raw descriptors remain authoritative; declared mip counts are not corrected.
 - [ ] Create a reproducible conversion manifest and payload converter.
+- [x] Add budgeted virtual-range reads using on-disk chunk-table binary search
+  and one retained decoded chunk. Stored chunks use no packed temporary copy.
+  Codec 0x20 has exact-size zlib decoding; other codecs require a decoder supplied
+  by the converter. Decoder workspace and caller output are separate from the
+  packed-plus-decoded chunk budget. This is not yet a texture conversion path.
 - [ ] Connect resource creation to the converted package using provenance from
   loading requests. Do not pass converted bytes to Xbox-layout CPU consumers.
 - [ ] Trace and adapt CPU reads/mutations before releasing original backing.

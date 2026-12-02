@@ -40,6 +40,10 @@ runtime handling; static conversion must not bake in changing values.
   - Acceptance: supported paths bypass their former runtime adaptation without
     changing output or ordering; remaining paths and reasons are documented.
   - Current: import interception exists; broader binary rewriting is proposed.
+  - The existing loader has four optional graphics call-site patches. The
+    read-only tool documented in `docs/native-graphics-inventory.md` inventories
+    IAT/thunk calls and unresolved indirect-call candidates in unwind ranges.
+    This does not yet establish complete producer coverage or patch eligibility.
 
 - [ ] **2. Make resource representation Windows-compatible throughout.**
   - Adapt handles, descriptors, GPU addresses, layouts and synchronization used

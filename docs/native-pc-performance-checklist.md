@@ -77,6 +77,14 @@ runtime handling; static conversion must not bake in changing values.
     to need them. Preserve in-flight GPU work and required CPU access.
   - Current: some buffers share title storage; textures and other buffers still
     have separate representations. Upload snapshots remain for pending work.
+  - Heap reclamation: sparse-heap relocation now claims the selected allocation
+    revision under the pool lock. Allocation/free/reuse invalidates an old
+    selection; cancellation cannot change a replacement heap in a reused slot.
+    Candidate membership uses a keyed lookup during the resource scan. This
+    fixes a reclamation race, but released bytes and live FPS still need capture.
+    Validation: 17 pool tests passed, including allocation-after-snapshot,
+    equal-byte piece reuse, and cancellation after heap-slot reuse; the runtime
+    compilation check passed.
 
 - [ ] **6. Adapt CPU reads and writes of converted resources.**
   - Trace CPU consumers, mutations, aliases and remaps that assume Xbox layouts.

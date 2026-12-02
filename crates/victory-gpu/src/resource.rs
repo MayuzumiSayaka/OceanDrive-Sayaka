@@ -2438,7 +2438,8 @@ fn drain_texture_block(all: &std::collections::BTreeSet<usize>) {
     NEXT.store(now + 1000, Relaxed);
     let budget = *BUDGET.get_or_init(|| std::env::var("VICTORY_POOL_MOVE_MB").ok()
         .and_then(|v| v.parse::<u64>().ok()).unwrap_or(128).clamp(8, 4096) << 20);
-    let candidates = crate::pool::drain_candidates();
+    let candidates: std::collections::BTreeMap<_, _> = crate::pool::drain_candidates()
+        .into_iter().map(|candidate| (candidate.block, candidate)).collect();
     if candidates.is_empty() { return; }
     let mut eligible = std::collections::BTreeMap::<usize, (u64, Vec<usize>)>::new();
     for &at in all {
@@ -2449,7 +2450,7 @@ fn drain_texture_block(all: &std::collections::BTreeSet<usize>) {
         let Ok(made) = r.host.made.try_lock() else { continue };
         let Some((host, None)) = made.as_ref() else { continue };
         let Some(piece) = host.piece else { continue };
-        if candidates.iter().any(|&(b, _)| b == piece.block()) {
+        if candidates.contains_key(&piece.block()) {
             let entry = eligible.entry(piece.block()).or_default();
             entry.0 += piece.bytes();
             entry.1.push(at);
@@ -2457,11 +2458,15 @@ fn drain_texture_block(all: &std::collections::BTreeSet<usize>) {
     }
     // Account for every allocated piece: GPU-written textures, stale copies
     // retained by slots, and quarantined pieces cannot strand this block.
-    let selected = candidates.into_iter().filter(|&(block, live)| {
-        live <= budget && eligible.get(&block).is_some_and(|e| e.0 == live)
-    }).min_by_key(|&(_, live)| live);
-    let Some((block, _)) = selected else { return };
-    crate::pool::drain(block, true);
+    let selected = candidates.values().copied().filter(|candidate| {
+        candidate.bytes <= budget && eligible.get(&candidate.block).is_some_and(|e| e.0 == candidate.bytes)
+    }).min_by_key(|candidate| candidate.bytes);
+    let Some(candidate) = selected else { return };
+    if !crate::pool::claim_drain(candidate) {
+        tracing::debug!(block = candidate.block, "texture pool: allocation changed during drain selection; retry later");
+        return;
+    }
+    let block = candidate.block;
     let moving = eligible.remove(&block).unwrap().1;
     let expected = moving.len();
     let mut bytes = 0;
@@ -2483,7 +2488,7 @@ fn drain_texture_block(all: &std::collections::BTreeSet<usize>) {
             moved += 1;
         }
     }
-    if moved != expected { crate::pool::drain(block, false); }
+    if moved != expected { crate::pool::cancel_drain(candidate); }
     tracing::info!(block, moved, mb = bytes >> 20, "texture pool: sparse block draining");
 }
 

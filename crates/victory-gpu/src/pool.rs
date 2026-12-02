@@ -254,6 +254,10 @@ struct Block<B> {
     memory: B,
     free: Ranges,
     draining: bool,
+    /// Distinguishes a reused block slot and invalidates drain snapshots at
+    /// allocation/free producers, rather than trusting a stale byte count.
+    generation: u64,
+    revision: u64,
     /// The end of the highest piece ever taken: above it the memory is as
     /// it was made (zeros).
     used_to: u64,
@@ -277,12 +281,13 @@ struct Pool<B> {
     most: usize,
     block_size: u64,
     retry_growth_at: u64,
+    next_revision: u64,
 }
 
 impl<B: Clone> Pool<B> {
     /// `block_size` 0: [`texture_block`].
     const fn new(most: usize, block_size: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0, next_revision: 0 }
     }
 
     fn size(&self) -> u64 {
@@ -366,6 +371,8 @@ impl<B: Clone> Pool<B> {
             }
         }
         let block = self.blocks[i].as_mut()?;
+        self.next_revision += 1;
+        block.revision = self.next_revision;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
@@ -390,7 +397,9 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), draining: false, used_to: 0, made, since: crate::host::now_ms() });
+        self.next_revision += 1;
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), draining: false,
+            generation: self.next_revision, revision: self.next_revision, used_to: 0, made, since: crate::host::now_ms() });
         i
     }
 
@@ -400,8 +409,10 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give_finished(&mut self, piece: Piece) {
-        self.blocks[piece.block].as_mut().expect("live upload piece's block")
-            .free.give(piece.start, piece.len);
+        let block = self.blocks[piece.block].as_mut().expect("live upload piece's block");
+        block.free.give(piece.start, piece.len);
+        self.next_revision += 1;
+        block.revision = self.next_revision;
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -420,6 +431,8 @@ impl<B: Clone> Pool<B> {
             self.resting_bytes -= piece.len;
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                self.next_revision += 1;
+                block.revision = self.next_revision;
                 any |= block.free.whole(block_size);
             }
         }
@@ -442,6 +455,28 @@ impl<B: Clone> Pool<B> {
 
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
+    }
+
+    fn drain_candidate(&self, block: usize) -> Option<DrainCandidate> {
+        let b = self.blocks.get(block)?.as_ref()?;
+        (!b.draining).then_some(DrainCandidate { block, bytes: self.size() - b.free.1,
+            generation: b.generation, revision: b.revision })
+    }
+
+    fn claim_drain(&mut self, candidate: DrainCandidate) -> bool {
+        let Some(block) = self.blocks.get_mut(candidate.block).and_then(Option::as_mut) else { return false };
+        if block.draining || block.generation != candidate.generation || block.revision != candidate.revision { return false; }
+        block.draining = true;
+        true
+    }
+
+    fn cancel_drain(&mut self, candidate: DrainCandidate) {
+        // A draining heap can become empty and disappear while resources are
+        // being moved. Cancellation must not alter a new heap in the same slot.
+        if let Some(block) = self.blocks.get_mut(candidate.block).and_then(Option::as_mut)
+            && block.generation == candidate.generation {
+            block.draining = false;
+        }
     }
 }
 
@@ -815,7 +850,15 @@ pub(crate) fn piece(texture: &ID3D12Resource) -> Option<Piece> {
 
 /// Partly empty blocks whose current allocations could all be relocated.
 /// Wait for one draining block to retire before starting another.
-pub(crate) fn drain_candidates() -> Vec<(usize, u64)> {
+#[derive(Clone, Copy)]
+pub(crate) struct DrainCandidate {
+    pub(crate) block: usize,
+    pub(crate) bytes: u64,
+    generation: u64,
+    revision: u64,
+}
+
+pub(crate) fn drain_candidates() -> Vec<DrainCandidate> {
     let pool = lock(&TEXTURES);
     if pool.blocks.iter().flatten().any(|b| b.draining) { return Vec::new(); }
     let size = pool.size();
@@ -823,12 +866,18 @@ pub(crate) fn drain_candidates() -> Vec<(usize, u64)> {
     pool.blocks.iter().enumerate().filter_map(|(i, b)| {
         let b = b.as_ref()?;
         (b.free.1 >= size / 2 && b.free.1 < size && now.saturating_sub(b.since) >= 5000)
-            .then_some((i, size - b.free.1))
+            .then(|| pool.drain_candidate(i)).flatten()
     }).collect()
 }
 
-pub(crate) fn drain(block: usize, draining: bool) {
-    lock(&TEXTURES).blocks[block].as_mut().unwrap().draining = draining;
+/// Claim only the allocation set selected by the resource scan. The same mutex
+/// serializes allocation and this claim, so a claimed heap cannot gain pieces.
+pub(crate) fn claim_drain(candidate: DrainCandidate) -> bool {
+    lock(&TEXTURES).claim_drain(candidate)
+}
+
+pub(crate) fn cancel_drain(candidate: DrainCandidate) {
+    lock(&TEXTURES).cancel_drain(candidate);
 }
 
 impl Piece {
@@ -1053,6 +1102,57 @@ unsafe fn texture_in_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_claim_rejects_allocations_after_the_resource_snapshot() {
+        let mut pool = Pool::<u64>::new(2, 1024);
+        let (first, _, _) = pool.take(128, 1, 0, || Some(1)).unwrap();
+        let before = pool.drain_candidate(first.block).unwrap();
+        let (second, _, _) = pool.take(128, 1, 0, || Some(2)).unwrap();
+        assert_eq!(first.block, second.block);
+        assert!(!pool.claim_drain(before));
+        assert!(!pool.blocks[first.block].as_ref().unwrap().draining);
+        let current = pool.drain_candidate(first.block).unwrap();
+        assert_eq!(current.bytes, 256);
+        assert!(pool.claim_drain(current));
+        let (next, _, _) = pool.take(128, 1, 0, || Some(2)).unwrap();
+        assert_ne!(next.block, first.block, "allocation cannot enter the claimed block");
+    }
+
+    #[test]
+    fn drain_claim_rejects_equal_byte_totals_after_piece_reuse() {
+        let mut pool = Pool::<u64>::new(2, 1024);
+        let (piece, _, _) = pool.take(128, 1, 0, || Some(1)).unwrap();
+        let before = pool.drain_candidate(piece.block).unwrap();
+        pool.give(piece, 0);
+        pool.reclaim(REST, 2, false);
+        let (replacement, _, _) = pool.take(128, 1, REST, || Some(2)).unwrap();
+        assert_eq!(replacement.block, piece.block);
+        let current = pool.drain_candidate(piece.block).unwrap();
+        assert_eq!(before.bytes, current.bytes);
+        assert!(!pool.claim_drain(before), "matching byte totals do not identify the same allocation set");
+        assert!(pool.claim_drain(current));
+    }
+
+    #[test]
+    fn cancelling_an_old_drain_does_not_change_a_reused_heap_slot() {
+        let mut pool = Pool::<u64>::new(2, 1024);
+        let (piece, _, _) = pool.take(128, 1, 0, || Some(1)).unwrap();
+        let before = pool.drain_candidate(piece.block).unwrap();
+        assert!(pool.claim_drain(before));
+        pool.give_finished(piece);
+        pool.reclaim(0, 2, true);
+        assert!(pool.blocks[piece.block].is_none(), "completed draining heap is released");
+        pool.cancel_drain(before); // Completion may already have removed the heap.
+        let (replacement, _, _) = pool.take(128, 1, 0, || Some(2)).unwrap();
+        assert_eq!(replacement.block, piece.block);
+        let current = pool.drain_candidate(replacement.block).unwrap();
+        assert!(pool.claim_drain(current));
+        pool.cancel_drain(before);
+        assert!(pool.blocks[replacement.block].as_ref().unwrap().draining);
+        pool.cancel_drain(current);
+        assert!(!pool.blocks[replacement.block].as_ref().unwrap().draining);
+    }
 
     #[test]
     fn draining_blocks_are_not_refilled_even_by_the_unripe_fallback() {

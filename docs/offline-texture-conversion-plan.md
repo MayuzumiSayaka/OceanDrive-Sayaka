@@ -1,8 +1,8 @@
 # Offline texture conversion and direct loading
 
+This work remains incomplete. Offline output does not replace the game's
 resource loading or eliminate its original backing.
 
-- [ ] Add a bounded, seek-based reader for standalone texture-store metadata.
 - [ ] Preserve stable asset identifiers, dimensions, exact GPU formats, mip
   chains, array slices, cube faces and volume geometry.
 - [ ] Convert a supported static texture class using synthetic reference cases
@@ -15,6 +15,17 @@ resource loading or eliminate its original backing.
   The `texture-stores` CLI inventories standalone stores without decoding payloads.
   Raw descriptors remain authoritative; declared mip counts are not corrected.
 - [ ] Create a reproducible conversion manifest and payload converter.
+  A first `convert-texture-store INPUT OUTPUT [--limit N]` implementation writes
+  DDS files, a per-entry status/hash manifest and source BLAKE3 provenance into a
+  new directory outside the repository. It supports bounded 2D/array conversion
+  using the existing BC decoder and texture layout code. Unsupported formats,
+  ambiguous mip spans and decode failures remain explicit. Independent validation
+  and the native loading package are still required before this item is complete.
+  Initial validation: 26 relevant tests passed; two installed stores produced
+  20 DDS files without decoding errors, with one unsupported entry. A separate
+  parser confirmed DDS structure and complete subresource payload sizes. A third
+  store had no supported layout. These checks do not establish pixel equivalence
+  or gameplay gains.
 - [x] Add budgeted virtual-range reads using on-disk chunk-table binary search
   and one retained decoded chunk. Stored chunks use no packed temporary copy.
   Codec 0x20 has exact-size zlib decoding; other codecs require a decoder supplied

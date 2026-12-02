@@ -6,6 +6,7 @@
 #[cfg(windows)]
 mod agility;
 mod assets;
+mod texture_convert;
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -34,6 +35,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Convert a standalone texture store to native-format DDS files outside the source tree.
+    ConvertTextureStore {
+        input: PathBuf,
+        output: PathBuf,
+        /// Stop after this many metadata entries (zero converts the complete store).
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+    },
     /// Inspect standalone texture-store metadata with bounded memory; no game execution.
     TextureStores {
         #[arg(required = true)]
@@ -211,6 +220,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::TextureStores { paths } => assets::run(paths),
+        Command::ConvertTextureStore { input, output, limit } => texture_convert::run(input, output, limit),
         Command::Inspect {
             file,
             imports,

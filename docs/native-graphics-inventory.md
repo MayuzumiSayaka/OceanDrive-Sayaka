@@ -50,3 +50,16 @@ graphics-table patch starts; twelve additional guards occur in three functions
 whose graphics object types remain unproven. Those three functions are the next
 ABI/control-flow investigation targets. Their matches are not new binary patches,
 nor evidence of a gameplay performance improvement.
+
+The follow-up source/ABI review identified these as packet-writing command-list
+paths. `List::put` and its limits are kept at zero by the compatibility runtime
+(`list::tests::every_inline_command_falls_back_to_the_table`), so the packet
+branches already reach typed methods. Removing those guard branches alone does
+not remove graphics preparation or memory adaptation.
+
+Scalar compute/graphics root-constant entry points now emit packed, stage-specific
+updates into the existing recording stream. Adjacent updates share a header,
+worker dispatch and draw-state lock, while preserving every value, slot, offset
+and ordered overwrite. Other commands and stage changes end the batch. This is
+an optimization of the existing frontend; it is not a native recompilation of
+the title, and live performance gains remain unmeasured.

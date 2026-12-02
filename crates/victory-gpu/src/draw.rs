@@ -1619,6 +1619,13 @@ impl State {
         self.rebound(CONSTANTS, changed);
     }
 
+    /// Ordered scalar updates packed by the typed recording entry points.
+    pub(crate) fn set_constant_bindings(&mut self, compute: bool, bindings: &[u64]) {
+        for binding in bindings.chunks_exact(2) {
+            self.set_constants(compute, binding[0] as u32, &[binding[1] as u32], (binding[0] >> 32) as u32);
+        }
+    }
+
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         let mut changed = false;
         for (i, v) in views.iter().enumerate() {
@@ -6725,6 +6732,27 @@ mod tests {
             }
             crate::watch::title_memory_freed(at as usize, crate::watch::PAGE);
             assert_ne!(VirtualFree(at, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn packed_constant_bindings_preserve_scalar_values_offsets_and_rebinds() {
+        let bindings = [1, 9, 1 | 3 << 32, 19, 3 | 2 << 32, 0,
+            1 | 3 << 32, 19, 7, u32::MAX as u64, 1, 23];
+        for compute in [true, false] {
+            let mut scalar = super::State::default();
+            let mut batched = super::State::default();
+            for state in [&mut scalar, &mut batched] {
+                state.set_table(compute, 1, 42);
+                state.set_constants(!compute, 2, &[8, 9], 0);
+            }
+            for binding in bindings.chunks_exact(2) {
+                scalar.set_constants(compute, binding[0] as u32, &[binding[1] as u32], (binding[0] >> 32) as u32);
+            }
+            batched.set_constant_bindings(compute, &bindings);
+            assert_eq!(batched.compute, scalar.compute);
+            assert_eq!(batched.graphics, scalar.graphics);
+            assert_eq!(batched.rebinds(), scalar.rebinds());
         }
     }
 

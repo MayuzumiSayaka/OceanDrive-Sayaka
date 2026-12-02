@@ -44,6 +44,12 @@ runtime handling; static conversion must not bake in changing values.
     read-only tool documented in `docs/native-graphics-inventory.md` inventories
     IAT/thunk calls and unresolved indirect-call candidates in unwind ranges.
     This does not yet establish complete producer coverage or patch eligibility.
+  - Typed scalar root-constant producers now pack adjacent same-stage updates
+    into one recording header and one worker state-lock batch. Draws, dispatches,
+    other bindings and stage changes preserve batch boundaries. Nine recording,
+    state-equivalence and zero-cursor invariant tests passed; runtime compilation
+    passed. Existing game logs use the affected thin path. Actual live batch sizes
+    and net CPU savings remain to be measured.
 
 - [ ] **2. Make resource representation Windows-compatible throughout.**
   - Adapt handles, descriptors, GPU addresses, layouts and synchronization used

@@ -150,7 +150,7 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
-    /// Header of the current native table batch, when it is the last command.
+    /// Header of the current packed binding batch, when it is the last command.
     native_table_start: Option<usize>,
     closed: bool,
     submitted: bool,
@@ -310,6 +310,10 @@ impl Front {
     /// Adjacent bindings for one pipeline type share a worker callback
     /// and one draw-state lock.
     fn put_native_table(&mut self, op: u64, slot: u32, handle: u64) {
+        self.put_native_binding(op, u64::from(slot), handle);
+    }
+
+    fn put_native_binding(&mut self, op: u64, key: u64, value: u64) {
         if self.closed || self.recording.is_none() {
             return;
         }
@@ -322,8 +326,8 @@ impl Front {
                 start
             }
         };
-        self.words.push(u64::from(slot));
-        self.words.push(handle);
+        self.words.push(key);
+        self.words.push(value);
         self.words[start] += 2 << 16;
         if self.here {
             self.run_here();
@@ -349,6 +353,7 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static NATIVE_TABLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PACKED_CONSTANT_BINDINGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static NATIVE_COMPUTE_BINDINGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static NATIVE_INDIRECT_DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PREPARED_INDIRECT_DRAWS: AtomicU64 = AtomicU64::new(0);
@@ -588,6 +593,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    let [values, batches] = PACKED_CONSTANT_BINDINGS.each_ref().map(|n| n.swap(0, Relaxed));
+    if values > 0 {
+        tracing::info!("packed root constants per frame: {:.1} values in {:.1} state-lock batches",
+            values as f64 / frames, batches as f64 / frames);
+    }
     #[cfg(feature = "diagnostics")]
     crate::shadow::indirect_buffer_line(frames);
     let [bindings, batches] = NATIVE_TABLES.each_ref().map(|n| n.swap(0, Relaxed));
@@ -784,6 +794,20 @@ impl Word for f32 {
 
 /// The methods whose arguments are all plain values: the one the title calls,
 /// and the call made of it later.
+macro_rules! record_plain {
+    (COMPUTE_CONSTANT, $front:expr, $words:expr) => {{
+        let words = $words;
+        ($front).put_native_binding(PACKED_COMPUTE_CONSTANTS, words[0] | words[2] << 32, words[1]);
+    }};
+    (GRAPHICS_CONSTANT, $front:expr, $words:expr) => {{
+        let words = $words;
+        ($front).put_native_binding(PACKED_GRAPHICS_CONSTANTS, words[0] | words[2] << 32, words[1]);
+    }};
+    ($op:ident, $front:expr, $words:expr) => {
+        ($front).put(Plain::$op as u64, $words)
+    };
+}
+
 macro_rules! plain {
     ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
@@ -796,7 +820,7 @@ macro_rules! plain {
             {
                 sample_callsite(stringify!($op));
             }
-            front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            record_plain!($op, front(this), &[$(Word::word($a)),*]);
         })*
         /// Whether `op` was one of them; done on `list`.
         #[inline]
@@ -873,6 +897,8 @@ const NATIVE_INDIRECT_DRAW: u64 = after(19);
 const PREPARED_INDIRECT_DRAW: u64 = after(20);
 const NATIVE_COMPUTE_TABLES: u64 = after(21);
 const PREPARED_SINGLE_INDIRECT: u64 = after(22);
+const PACKED_COMPUTE_CONSTANTS: u64 = after(23);
+const PACKED_GRAPHICS_CONSTANTS: u64 = after(24);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -1140,6 +1166,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut prepared_draws = 0;
     let mut compute_tables = [0, 0];
+    let mut constant_bindings = [0, 0];
     let mut prepared_single = [0, 0, 0];
     let mut skip = left();
     let single_graphics = native_single_graphics();
@@ -1147,7 +1174,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
-        let count = if matches!(op, NATIVE_GRAPHICS_TABLES | NATIVE_COMPUTE_TABLES) {
+        let count = if matches!(op, NATIVE_GRAPHICS_TABLES | NATIVE_COMPUTE_TABLES | PACKED_COMPUTE_CONSTANTS | PACKED_GRAPHICS_CONSTANTS) {
             (len / 2) as u64
         } else {
             1
@@ -1225,6 +1252,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 super::with_binding(list, |state| state.set_tables(true, w));
                 compute_tables[0] += count;
                 compute_tables[1] += 1;
+            }
+            PACKED_COMPUTE_CONSTANTS | PACKED_GRAPHICS_CONSTANTS => {
+                super::with_binding(list, |state| state.set_constant_bindings(op == PACKED_COMPUTE_CONSTANTS, w));
+                constant_bindings[0] += count;
+                constant_bindings[1] += 1;
             }
             RESET => {
                 // (Only whether there is an allocator is looked at.)
@@ -1307,6 +1339,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     if compute_tables[1] != 0 {
         NATIVE_COMPUTE_BINDINGS[0].fetch_add(compute_tables[0], Relaxed);
         NATIVE_COMPUTE_BINDINGS[1].fetch_add(compute_tables[1], Relaxed);
+    }
+    if constant_bindings[1] != 0 {
+        PACKED_CONSTANT_BINDINGS[0].fetch_add(constant_bindings[0], Relaxed);
+        PACKED_CONSTANT_BINDINGS[1].fetch_add(constant_bindings[1], Relaxed);
     }
     for (total, count) in PREPARED_SINGLE.iter().zip(prepared_single) {
         if count != 0 {
@@ -1517,6 +1553,29 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    #[test]
+    fn scalar_constants_pack_values_without_crossing_pipeline_or_draw_boundaries() {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        record_plain!(COMPUTE_CONSTANT, f, &[1u64, 7, 0]);
+        record_plain!(COMPUTE_CONSTANT, f, &[1u64, u32::MAX as u64, 3]);
+        record_plain!(GRAPHICS_CONSTANT, f, &[2u64, 9, 1]);
+        f.put_native_table(NATIVE_GRAPHICS_TABLES, 3, 40);
+        record_plain!(GRAPHICS_CONSTANT, f, &[2u64, 10, 1]);
+        f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        record_plain!(GRAPHICS_CONSTANT, f, &[2u64, 11, 1]);
+        assert_eq!(f.words, [
+            PACKED_COMPUTE_CONSTANTS | 4 << 16, 1, 7, 1 | 3 << 32, u32::MAX as u64,
+            PACKED_GRAPHICS_CONSTANTS | 2 << 16, 2 | 1 << 32, 9,
+            NATIVE_GRAPHICS_TABLES | 2 << 16, 3, 40,
+            PACKED_GRAPHICS_CONSTANTS | 2 << 16, 2 | 1 << 32, 10,
+            Plain::DRAW as u64 | 4 << 16, 3, 1, 0, 0,
+            PACKED_GRAPHICS_CONSTANTS | 2 << 16, 2 | 1 << 32, 11,
+        ]);
+        assert_ne!(PACKED_COMPUTE_CONSTANTS, PREPARED_SINGLE_INDIRECT);
+        assert_ne!(PACKED_GRAPHICS_CONSTANTS, PREPARED_SINGLE_INDIRECT);
     }
 
     #[test]

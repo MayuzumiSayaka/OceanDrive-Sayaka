@@ -58,6 +58,9 @@ runtime handling; static conversion must not bake in changing values.
     repeat their layout conversion while loading during gameplay.
 
 - [ ] **4. Load converted assets directly.**
+  - Current: opt-in preconverted DDS rows can bypass detiling after an exact
+    source/layout match. This still reads Xbox source memory; it does not yet
+    redirect the original loading request or eliminate duplicate backing.
   - Redirect supported loading requests to the converted package while preserving
     the game's identifiers, metadata, streaming behavior and range semantics.
   - Acceptance: loading creates PC-ready resources without first constructing

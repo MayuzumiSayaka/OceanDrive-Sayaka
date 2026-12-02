@@ -7,7 +7,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use victory_formats::{bcpack, texture::{Desc, Dimension, Layout, Swizzle}};
+use victory_formats::{bcpack, pc_texture, texture::{Desc, Dimension, Layout, Swizzle}};
 use victory_game::ttpf::{ChunkReader, Store, Texture, decode_zlib};
 
 const MAX_TEXTURE: u64 = 64 << 20;
@@ -15,16 +15,7 @@ const MAX_METADATA: usize = 32 << 20;
 const CHUNK_BUDGET: usize = 4 << 20;
 
 fn format_geometry(format: u32) -> Option<(u32, u32)> {
-    Some(match format {
-        2 => (16, 1),
-        10 | 16 => (8, 1),
-        28 | 29 | 34 | 41 | 87 | 91 => (4, 1),
-        49 | 54 => (2, 1),
-        61 => (1, 1),
-        71 | 72 | 80 | 81 => (8, 4),
-        74 | 75 | 77 | 78 | 83 | 84 | 95 | 96 | 98 | 99 => (16, 4),
-        _ => return None,
-    })
+    pc_texture::geometry(format)
 }
 
 fn plan(texture: Texture, span: u64) -> std::result::Result<Layout, &'static str> {
@@ -153,10 +144,24 @@ pub fn run(input: PathBuf, output: PathBuf, limit: usize) -> Result<()> {
                 match result {
                     Err(error) => { failed += 1; ("error", error.to_string()) }
                     Ok(()) => {
-                        let filename = format!("{:016x}-{i}.dds", texture.id);
-                        let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(output.join(&filename))?);
-                        let hash = write_texture(&mut file, texture, &layout, &tiled).context("write converted texture")?;
-                        file.flush()?;
+                        let mut key = blake3::Hasher::new();
+                        key.update(pc_texture::CACHE_DOMAIN);
+                        key.update(&pc_texture::identity(&layout.desc));
+                        key.update(&tiled);
+                        let filename = format!("{}.dds", key.finalize().to_hex());
+                        let hash = match OpenOptions::new().write(true).create_new(true).open(output.join(&filename)) {
+                            Ok(file) => {
+                                let mut file = BufWriter::new(file);
+                                let hash = write_texture(&mut file, texture, &layout, &tiled).context("write converted texture")?;
+                                file.flush()?;
+                                hash
+                            }
+                            // This new output directory is owned by this conversion;
+                            // identical snapshots share one file even across asset IDs.
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists =>
+                                write_texture(io::sink(), texture, &layout, &tiled)?,
+                            Err(e) => return Err(e.into()),
+                        };
                         converted += 1;
                         ("converted", format!("{filename} blake3={hash} mips={}", layout.desc.mips))
                     }
@@ -168,8 +173,7 @@ pub fn run(input: PathBuf, output: PathBuf, limit: usize) -> Result<()> {
     }
     manifest.flush()?;
     println!("Converted {converted}, unsupported {skipped}, decode errors {failed}. Output: {}", output.display());
-    println!("Intermediate DDS output only; gameplay does not load this package yet.");
-    manifest.flush()?;
+    println!("PC rows can bypass detiling with VICTORY_PC_TEXTURES pointing to this directory; original backing is still retained.");
     anyhow::ensure!(failed == 0, "some chunks failed to decode; see manifest.tsv");
     writeln!(provenance, "complete converted={converted} unsupported={skipped}")?;
     Ok(())
@@ -194,6 +198,8 @@ mod tests {
         }
         let mut dds = Vec::new();
         write_texture(&mut dds, texture, &layout, &tiled).unwrap();
+        let parsed = pc_texture::Dds::parse(dds[..148].try_into().unwrap(), &layout.desc, dds.len() as u64).unwrap();
+        assert_eq!(parsed.part(0, 0).unwrap().row_bytes, 256);
         assert_eq!(&dds[..4], b"DDS ");
         assert_eq!(u32::from_le_bytes(dds[128..132].try_into().unwrap()), 99);
         assert_eq!(&dds[148..], expected);

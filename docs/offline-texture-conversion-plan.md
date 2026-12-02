@@ -20,7 +20,7 @@ resource loading or eliminate its original backing.
   new directory outside the repository. It supports bounded 2D/array conversion
   using the existing BC decoder and texture layout code. Unsupported formats,
   ambiguous mip spans and decode failures remain explicit. Independent validation
-  and the native loading package are still required before this item is complete.
+  and full source-loading integration are still required before this item is complete.
   Initial validation: 26 relevant tests passed; two installed stores produced
   20 DDS files without decoding errors, with one unsupported entry. A separate
   parser confirmed DDS structure and complete subresource payload sizes. A third
@@ -33,6 +33,20 @@ resource loading or eliminate its original backing.
   packed-plus-decoded chunk budget. This is not yet a texture conversion path.
 - [ ] Connect resource creation to the converted package using provenance from
   loading requests. Do not pass converted bytes to Xbox-layout CPU consumers.
+  An opt-in `VICTORY_PC_TEXTURES` directory now supplies preconverted DDS rows
+  for complete source snapshots whose exact content and layout match the cache
+  key. Matching happens on changed texture content, not every draw. The upload
+  reads native rows with a bounded 64 KiB buffer; incomplete/changed subresource
+  updates retain the regular detiler. Missing or incompatible entries also use
+  that path. Hits, misses and matching/read cost are logged in aggregate.
+  This bridge still reads and hashes Xbox source bytes and retains their backing;
+  source provenance, CPU access adaptation and backing release remain open.
+  It is disabled by default until useful coverage and net live savings are shown.
+  Bridge validation: 89 tests passed (five unrelated reference/benchmark tests
+  were ignored). The native-row test covers exact source/layout selection,
+  padded host rows, invalid subresources and short destination spans. A real
+  small store generated four content-keyed entries with zero decode errors;
+  gameplay coverage and speed have not been measured.
 - [ ] Trace and adapt CPU reads/mutations before releasing original backing.
 - [ ] Release redundant source data after the actual last CPU/GPU use. Preserve
   pending work and resource ownership rather than retaining permanent duplicates.

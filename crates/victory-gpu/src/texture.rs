@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+mod converted;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -629,6 +630,7 @@ fn compiled_detile() -> bool {
 static COMPILED_DETILE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 pub(crate) fn compiled_detile_line(frames: f64) {
+    converted::line(frames);
     use std::sync::atomic::Ordering::Relaxed;
     let [mips, time, compile] = COMPILED_DETILE.each_ref().map(|n| n.swap(0, Relaxed));
     if mips > 0 || compile > 0 {
@@ -2270,6 +2272,13 @@ impl Staging {
         };
         let mut compiled = 0;
         let mut compiled_ns = 0;
+        // Only complete immutable snapshots can select an offline conversion.
+        // Partial updates and streamed mip prefixes keep their existing path.
+        let mut converted = if changed.is_none() && !self.on_demand && self.first == 0
+            && self.layout.desc.dimension == victory_formats::texture::Dimension::Tex2d
+            && self.layout.desc.samples == 1 && tiled.len() as u64 == self.layout.size {
+            converted::Rows::open(&self.layout.desc, tiled)
+        } else { None };
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             if changed.is_some_and(|parts| !parts[i]) { continue; }
             pending[i] = true;
@@ -2288,6 +2297,9 @@ impl Staging {
             if mip < 32 && held & (1 << mip) == 0 {
                 // Not the title's: zeros, not what lies in that memory.
                 linear.fill(0);
+                continue;
+            }
+            if converted.as_mut().is_some_and(|rows| rows.copy(mip, slice, linear, pitch)) {
                 continue;
             }
             let result = if let Some(plan) = plan.filter(|plan| plan.has_mip(mip)) {

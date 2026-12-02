@@ -297,10 +297,23 @@ runtime handling; static conversion must not bake in changing values.
 
 - [ ] **14. Complete DirectStorage memory accounting and queue behavior.**
   - [ ] Charge all temporary decode allocations to the streaming budget (item 7).
-    - Current: `crates/victory-hle/src/modules/dstorage.rs::staging_bytes` charges
-      compressed file input. Combined zlib/BCPack requests also allocate an
-      `intermediate_size` buffer in `execute`, which that charge omits. Memory
-      sources bypass the input charge but can still require intermediate storage.
+    - Implemented: admission now reserves file input, combined intermediate
+      capacity, possible scattered output and BCPack records/history. The decoder
+      exposes scratch size from its shared format geometry. Borrowed memory and
+      final title backing are not additional staging. Combined decode explicitly
+      drops compressed input before BCPack/output allocation, so its reservation
+      is the maximum overlapping phase rather than the sum of disjoint phases.
+      Oversized reads fail without allocation; eligible heads in other queues
+      can use spare budget while one lane waits. Running jobs retire reservations
+      on both success and failure. Aggregate logs expose current/peak/limit,
+      waits, oversized counts and persistent zlib-state count. Ownership and
+      exclusions are documented in `docs/streaming-memory.md`. Controlled live
+      memory/throughput/readiness and driving-tail acceptance remain open.
+      Validation: 12 retained BCPack tests and 23 DirectStorage tests passed;
+      three existing benchmark/reference cases were ignored. Coverage includes
+      file/memory inputs, combined decode into scattered pages across a partial
+      page boundary, concurrent queue reservations, budget waits, close/discard,
+      failure retirement and ordered oversized failure followed by valid work.
     - Inventory owned input, intermediate buffers, destination staging and codec
       scratch for each request path. Charge actual temporary ownership; borrowed
       input and the title's final destination are not additional staging copies.

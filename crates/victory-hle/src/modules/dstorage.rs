@@ -12,7 +12,8 @@
 //! console's hardware runs them: in parallel, started in queue order,
 //! queues served by weighted round robin over their priorities (about 10x
 //! per level, counted in bytes), with at most the staging buffer's worth of
-//! compressed source in flight. Each request reads its source (a file or
+//! temporary input, intermediate, output and codec scratch in flight. Each
+//! request reads its source (a file or
 //! memory), inflates zlib data and/or unpacks BCPack data, and writes the
 //! destination (an address, or physical pages). Completion is what stays
 //! in order: a status entry is written once every request enqueued before
@@ -553,6 +554,8 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    staging_peak: u64,
+    oversized: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -599,6 +602,7 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    admission_error: Option<HRESULT>,
 }
 
 // SAFETY: as for `Lane`.
@@ -618,6 +622,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    staging_peak: 0,
+                    oversized: 0,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -816,7 +822,7 @@ fn work(scheduler: &'static Scheduler) {
                 started, read: std::time::Duration::ZERO, decode: std::time::Duration::ZERO,
             }));
         }
-        let result = execute(&job.request);
+        let result = job.admission_error.map_or_else(|| execute(&job.request), Err);
         STREAM_TIMING.set(None);
         reading.end();
         walls_request(&job.request, &result, started);
@@ -835,7 +841,7 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
-    /// Counts a finished request; every 5 s a debug line sums them up.
+    /// Counts a finished request; every 5 s one line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
@@ -850,12 +856,17 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
+                staging_bytes = self.staged,
+                staging_peak_bytes = self.staging_peak,
+                staging_limit_bytes = self.staging,
+                oversized_requests = self.oversized,
+                retained_zlib_states = INFLATE_STATES.load(Ordering::Relaxed),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
@@ -868,27 +879,36 @@ impl Lanes {
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// Starts the next eligible lane without letting a blocked lane prevent
+    /// another queue from using available budget. Each lane stays FIFO.
+    /// Oversized/invalid requests complete with an error, without allocating.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
+        let mut choice = None;
+        for (&id, lane) in &self.lanes {
+            let Some((seq, read)) = lane.reads.front() else { continue };
+            let (staging, error) = match staging_bytes(&read.request) {
+                Ok(bytes) if bytes <= self.staging => (bytes, None),
+                Ok(_) => (0, Some(E_OUTOFMEMORY)),
+                Err(hr) => (0, Some(hr)),
+            };
+            if staging > self.staging.saturating_sub(self.staged) {
+                self.starved = true;
+                self.refused += 1;
+                continue;
+            }
+            let order = (self.clock[lane.class], lane.class, lane.clock, *seq, id);
+            if choice.as_ref().is_none_or(|(before, _, _)| order < *before) {
+                choice = Some((order, staging, error));
+            }
+        }
+        let ((_, class, _, _, id), staging, admission_error) = choice?;
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
-        }
         lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
+        self.staging_peak = self.staging_peak.max(self.staged);
+        self.oversized += u64::from(admission_error == Some(E_OUTOFMEMORY));
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -900,6 +920,7 @@ impl Lanes {
             request,
             note,
             staging,
+            admission_error,
         })
     }
 
@@ -997,16 +1018,29 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
-fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
-    }
+/// Peak temporary ownership reserved before any worker allocation. Page
+/// destinations reserve their scatter fallback even when a direct window can
+/// avoid it. Borrowed memory and the title's final backing are not staging.
+/// Reusable per-thread zlib states and immutable tables have separate bounded
+/// lifetimes; they are not per-request buffers (see INFLATE_STATES).
+fn staging_bytes(request: &Request) -> Result<u64, HRESULT> {
+    let compressed = request.options & (ZLIB | BCPACK) != 0;
+    let input = if compressed && request.options & MEMORY_SOURCE == 0 { u64::from(request.source_size) } else { 0 };
+    let intermediate = if request.options & ZLIB != 0 && request.options & BCPACK != 0 {
+        u64::from(request.intermediate_size)
+    } else { 0 };
+    let output = if request.options & PAGE_DESTINATION != 0 {
+        u64::from(if compressed { request.destination_size } else { request.source_size })
+    } else { 0 };
+    let bc = ((request.options & BCPACK) >> 1) as u8;
+    let scratch = if bc != 0 {
+        bcpack::scratch_bytes(bc, request.destination_size as usize).map_err(|_| INVALID_DATA)? as u64
+    } else { 0 };
+    // Combined decode releases the compressed input before allocating output
+    // staging and BC records. Reserve the larger phase, not their sum.
+    Ok(if compressed && request.options & ZLIB != 0 && bc != 0 {
+        (input + intermediate).max(intermediate + output + scratch)
+    } else { input + output + scratch })
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1049,7 +1083,7 @@ struct Request {
     source: *const c_void,
     offset: u64,
     source_size: u32,
-    /// Compressed size between two decompression stages; unused here.
+    /// Capacity of the zlib output consumed by the BCPack stage.
     intermediate_size: u32,
     /// Matched by cancellation; the title leaves it 0.
     tag: u64,
@@ -1452,6 +1486,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = timed_decode(|| inflate(&source, &mut packed)).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
+        drop(source);
         Cow::Owned(packed)
     } else {
         source
@@ -1480,12 +1515,31 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
+// One retained codec state per worker that has used zlib; no payload is kept.
+// zlib-rs 0.6.8 owns one fixed state + 32 KiB window per instance. These are
+// bounded by the worker count and reported separately from temporary staging.
+static INFLATE_STATES: AtomicU64 = AtomicU64::new(0);
+
+struct InflateState(zlib_rs::Inflate);
+
+impl InflateState {
+    fn new() -> Self {
+        let state = zlib_rs::Inflate::new(true, 15);
+        INFLATE_STATES.fetch_add(1, Ordering::Relaxed);
+        Self(state)
+    }
+}
+
+impl Drop for InflateState {
+    fn drop(&mut self) { INFLATE_STATES.fetch_sub(1, Ordering::Relaxed); }
+}
+
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+        static INFLATE: std::cell::RefCell<InflateState> = std::cell::RefCell::new(InflateState::new());
     }
     INFLATE.with_borrow_mut(|state| {
+        let state = &mut state.0;
         state.reset(true);
         // `Inflate::decompress` cannot distinguish a valid empty stream from
         // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
@@ -2293,6 +2347,8 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            staging_peak: 0,
+            oversized: 0,
             starved: false,
             clock: [0; 3],
             now: 0,
@@ -2350,12 +2406,99 @@ mod tests {
         let second = l.start().unwrap();
         let raw = l.start().unwrap();
         assert_eq!((second.staging, raw.staging), (60, 0));
-        // Alone, a request larger than the buffer still runs.
+        // Oversized requests complete as failures without waiting for budget.
         read(&mut l, 0, ZLIB, 500);
         l.submit(0, false);
-        assert!(l.start().is_none());
+        let oversized = l.start().unwrap();
+        assert_eq!((oversized.staging, oversized.admission_error), (0, Some(E_OUTOFMEMORY)));
+        l.finish(&oversized, Err(E_OUTOFMEMORY));
         l.finish(&second, Ok(()));
-        assert!(l.start().is_some());
+        l.finish(&raw, Ok(()));
+        assert_eq!((l.staged, l.staging_peak, l.oversized), (0, 60, 1));
+    }
+
+    #[test]
+    fn staging_accounts_for_borrowed_input_combined_decode_and_scatter_output() {
+        let mut r = request(0, std::ptr::null_mut(), 16, std::ptr::null(), 0, 32);
+        r.intermediate_size = 48;
+        for (options, expected) in [(0, 0), (MEMORY_SOURCE, 0), (PAGE_DESTINATION, 32),
+            (PAGE_DESTINATION | MEMORY_SOURCE, 32), (ZLIB, 32), (ZLIB | MEMORY_SOURCE, 0),
+            (ZLIB | PAGE_DESTINATION, 48), (ZLIB | MEMORY_SOURCE | PAGE_DESTINATION, 16),
+            (4 << 1, 32 + 24 + 10240), (4 << 1 | MEMORY_SOURCE, 24 + 10240),
+            (ZLIB | 4 << 1 | PAGE_DESTINATION, 48 + 16 + 24 + 10240),
+            (ZLIB | 4 << 1 | MEMORY_SOURCE | PAGE_DESTINATION, 48 + 16 + 24 + 10240)] {
+            r.options = options;
+            assert_eq!(staging_bytes(&r), Ok(expected), "options {options:#x}");
+        }
+        r.options = ZLIB | 4 << 1 | PAGE_DESTINATION;
+        r.source_size = 100_000;
+        assert_eq!(staging_bytes(&r), Ok(100_048), "zlib input and intermediate overlap");
+        r.options = 2 << 1;
+        assert_eq!(staging_bytes(&r), Err(INVALID_DATA));
+        r.options = ZLIB | 4 << 1 | PAGE_DESTINATION;
+        r.source_size = 100_000;
+        assert_eq!(staging_bytes(&r), Ok(100_048), "compressed-input and intermediate phase dominates");
+    }
+
+    #[test]
+    fn budget_wait_in_one_lane_does_not_block_another_and_failed_jobs_release_budget() {
+        let mut l = lanes(100);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 80);
+        read(&mut l, 0, ZLIB, 80);
+        l.submit(0, false);
+        let first = l.start().unwrap();
+        read(&mut l, 1, ZLIB | MEMORY_SOURCE | PAGE_DESTINATION, 16);
+        l.submit(1, false);
+        let small = l.start().unwrap();
+        assert_eq!((small.lane, l.staged), (1, 96));
+        assert!(l.start().is_none());
+        l.finish(&small, Err(INVALID_DATA));
+        l.finish(&first, Err(INVALID_DATA));
+        let last = l.start().unwrap();
+        l.finish(&last, Ok(()));
+        assert_eq!((l.staged, l.staging_peak), (0, 96));
+    }
+
+    #[test]
+    fn combined_memory_decode_is_bounded_across_queues_and_close_discards_no_reservation() {
+        let charge = 48 + 16 + 24 + 10240;
+        let mut l = lanes(2 * charge);
+        for id in 0..3 {
+            l.lanes.insert(id, Lane::new(0, 64));
+            let mut r = request(ZLIB | 4 << 1 | MEMORY_SOURCE | PAGE_DESTINATION,
+                std::ptr::null_mut(), 16, std::ptr::null(), 0, 32);
+            r.intermediate_size = 48;
+            l.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(Read { request: r, note: Note::default() }));
+            l.submit(id, false);
+        }
+        let (a, b) = (l.start().unwrap(), l.start().unwrap());
+        assert!(l.start().is_none());
+        let pending = l.lanes.values_mut().find(|lane| !lane.reads.is_empty()).unwrap();
+        pending.closed = true;
+        pending.reads.clear();
+        l.finish(&a, Err(INVALID_DATA));
+        l.finish(&b, Ok(()));
+        assert!(l.start().is_none());
+        assert_eq!((l.staged, l.staging_peak), (0, 2 * charge));
+    }
+
+    #[test]
+    fn oversized_request_reports_failure_in_order_and_the_next_request_still_completes() {
+        let (queue, array) = (new_queue(1), status_array(2));
+        let mut out = [0u8; 4];
+        // Null input is safe even if admission regresses: execute would return
+        // E_INVALIDARG. E_OUTOFMEMORY proves rejection before decode/read.
+        enqueue(queue, &request(ZLIB, out.as_mut_ptr().cast(), out.len(), std::ptr::null(), 0, u32::MAX as usize));
+        enqueue_status(queue, array, 0);
+        let plain = [3u8, 7, 11, 19];
+        enqueue(queue, &request(MEMORY_SOURCE, out.as_mut_ptr().cast(), out.len(), plain.as_ptr().cast(), 0, plain.len()));
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), E_OUTOFMEMORY);
+        assert_eq!(wait(array, 1), S_OK);
+        assert_eq!(out, plain);
     }
 
     #[test]
@@ -2402,6 +2545,30 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    #[test]
+    fn combined_memory_decode_writes_scattered_pages_across_an_unaligned_boundary() {
+        with_test_tables();
+        let packed = compress_zlib(&BC4_STREAM);
+        let mut pages = [0usize; 2];
+        for page in &mut pages {
+            let mut count = 1;
+            assert_eq!(super::super::xmem::XMemAllocatePhysicalPages(0, &mut count, page), 1);
+        }
+        let (queue, array) = (new_queue(1), status_array(1));
+        let mut r = request(ZLIB | 4 << 1 | MEMORY_SOURCE | PAGE_DESTINATION,
+            pages.as_mut_ptr().cast(), 16, packed.as_ptr().cast(), 0, packed.len());
+        r.page_offset = (PAGE - 8) as u64;
+        r.intermediate_size = BC4_STREAM.len() as u32;
+        enqueue(queue, &r);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        let expected = bc4_blocks();
+        assert_eq!(super::super::xmem::page_window(&pages[..1], PAGE - 8, 8).unwrap().bytes(), &expected[..8]);
+        assert_eq!(super::super::xmem::page_window(&pages[1..], 0, 8).unwrap().bytes(), &expected[8..]);
+        assert_eq!(super::super::xmem::XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,

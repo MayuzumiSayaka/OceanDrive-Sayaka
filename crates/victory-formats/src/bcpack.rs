@@ -252,19 +252,16 @@ impl Tables {
     }
 }
 
-/// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
-/// the block count. The stream carries no size: bytes after the last one the
-/// lanes need are ignored, a stream that runs out is an error.
-pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+fn decode_layout(bc: u8, bytes: usize) -> Result<(usize, &'static [u8], usize), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
         _ => return Err(Error("unsupported BC format")),
     };
-    if dst.is_empty() || !dst.len().is_multiple_of(block) {
+    if bytes == 0 || !bytes.is_multiple_of(block) {
         return Err(Error("destination is not a whole number of blocks"));
     }
-    let blocks = dst.len() / block;
+    let blocks = bytes / block;
     let (widths, per): (&[u8], usize) = match bc {
         1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
         3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
@@ -273,7 +270,29 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
+    Ok((blocks, widths, per))
+}
+
+/// Peak owned decode scratch, excluding source, destination and shared tables.
+/// The lane records remain live while the 256-block history is constructed.
+pub fn scratch_bytes(bc: u8, bytes: usize) -> Result<usize, Error> {
+    let (blocks, widths, per) = decode_layout(bc, bytes)?;
+    let history = HISTORY * match bc {
+        6 => std::mem::size_of::<(Bc6Ep, Bc6Ix)>(),
+        7 => std::mem::size_of::<(Bc7Ep, Bc7Ix)>(),
+        _ => std::mem::size_of::<Plain>(),
+    };
+    blocks.checked_mul(widths.len() * per).and_then(|n| n.checked_add(history))
+        .ok_or(Error("decode scratch size overflow"))
+}
+
+/// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
+/// the block count. The stream carries no size: bytes after the last one the
+/// lanes need are ignored, a stream that runs out is an error.
+pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    let (blocks, widths, per) = decode_layout(bc, dst.len())?;
     let stride = widths.len() * per;
+    let block = dst.len() / blocks;
     let mut records = vec![0u8; blocks * stride];
     let mut next = src.iter().copied();
     lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
@@ -1172,6 +1191,20 @@ fn bc6<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scratch_budget_covers_records_and_live_history_for_every_format() {
+        for (bc, block, stride, history) in [(1, 8, 12, 40), (3, 16, 24, 40),
+            (4, 8, 12, 40), (5, 16, 24, 40), (6, 16, 32, 58), (7, 16, 32, 116)] {
+            for blocks in [1, 2, 256, 4096] {
+                assert_eq!(super::scratch_bytes(bc, block * blocks).unwrap(), stride * blocks + 256 * history);
+            }
+            assert!(super::scratch_bytes(bc, 0).is_err());
+            assert!(super::scratch_bytes(bc, block + 1).is_err());
+        }
+        assert!(super::scratch_bytes(2, 16).is_err());
+        assert!(super::scratch_bytes(7, usize::MAX - 15).is_err());
+    }
+
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());

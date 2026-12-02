@@ -2268,6 +2268,9 @@ impl<'a> Lower<'a> {
                     let at = self.s.m.bin(c, Bin::Add, off, four);
                     dword(self, at)?
                 }
+                Some((width, signed)) if paged_src.is_some() => {
+                    self.paged_root_narrow(paged_src.as_ref().unwrap(), off, width, signed)
+                }
                 Some((width, signed)) => {
                     // shortcut: the field is taken not to cross a dword.
                     let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
@@ -3607,12 +3610,13 @@ impl<'a> Lower<'a> {
         let used = self.x.native.used.iter().find(|u| u.user_data == rp.user_data)?;
         if used.kind != ResourceType::Srv { return None; }
         // A root slot must have one interpretation throughout the shader.
-        // Typed/narrow accesses keep the old path until their conversion is paged.
+        // Typed accesses keep the old path until their conversion is paged.
         for ((site, _), source) in &self.descriptors {
             if source.leaves().iter().any(|leaf| matches!(leaf, Source::Built { address: a, .. } if a.param == address.param)) {
                 if !matches!(source, Source::Built { .. }) { return None; }
                 let name = self.x.p.blocks[site.0].insts[site.1].name();
                 if !name.starts_with("s_buffer_load_dword") && !name.starts_with("buffer_load_dword")
+                    && !matches!(name, "buffer_load_ubyte" | "buffer_load_sbyte" | "buffer_load_ushort" | "buffer_load_sshort")
                     && !name.starts_with("global_load_") { return None; }
             }
         }
@@ -3621,6 +3625,12 @@ impl<'a> Lower<'a> {
 
     /// Resolve each dword separately: a vector load may cross a physical page.
     fn paged_root_dword(&mut self, src: &Source, off: V) -> Option<V> {
+        self.paged_root_word(src, off, off, 4)
+    }
+
+    /// Fetch a containing word, with bounds belonging to the logical access.
+    /// A valid byte/halfword near the view end need not contain four bytes.
+    fn paged_root_word(&mut self, src: &Source, off: V, request: V, bytes: u32) -> Option<V> {
         use super::shader::USER_ROOT_PAGE_BIAS;
         let slot = self.paged_root_slot(src)?;
         let bias = self.host_word(RootType::Other(USER_ROOT_PAGE_BIAS), slot, 0);
@@ -3659,10 +3669,11 @@ impl<'a> Lower<'a> {
         let start = self.s.m.extract(c, entry, 1);
         let (index, start) = (self.as_int(index), self.as_int(start));
         let fits_page = self.s.m.cmp(c, pred::IULT, page, count);
-        let no_wrap = self.s.m.cmp(c, pred::IULE, off, total);
-        let three = self.s.m.i32(3);
-        let end = self.s.m.bin(c, Bin::Add, total, three);
-        let end_no_wrap = self.s.m.cmp(c, pred::IULE, total, end);
+        let requested = self.s.m.bin(c, Bin::Add, request, bias);
+        let no_wrap = self.s.m.cmp(c, pred::IULE, request, requested);
+        let last_byte = self.s.m.i32(bytes - 1);
+        let end = self.s.m.bin(c, Bin::Add, requested, last_byte);
+        let end_no_wrap = self.s.m.cmp(c, pred::IULE, requested, end);
         let fits_len = self.s.m.cmp(c, pred::IULT, end, len);
         let valid = self.s.m.bin(c, Bin::And, fits_page, no_wrap);
         let valid = self.s.m.bin(c, Bin::And, valid, fits_len);
@@ -3678,6 +3689,33 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align]);
         let value = self.s.m.extract(c, result, 0);
         Some(self.as_int(value))
+    }
+
+    fn paged_root_narrow(&mut self, src: &Source, byte: V, bits: u32, signed: bool) -> V {
+        let slot = self.paged_root_slot(src).unwrap();
+        let bias = self.host_word(RootType::Other(super::shader::USER_ROOT_PAGE_BIAS), slot, 0);
+        let c = self.cur;
+        let three = self.s.m.i32(3);
+        let absolute = self.s.m.bin(c, Bin::Add, byte, bias);
+        let within = self.s.m.bin(c, Bin::And, absolute, three);
+        let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
+        let shift = self.s.m.bin(c, Bin::Shl, within, three);
+        let low = self.paged_root_word(src, aligned, byte, bits / 8).unwrap();
+        let mut value = self.s.m.bin(c, Bin::LShr, low, shift);
+        if bits == 16 {
+            let four = self.s.m.i32(4);
+            let next = self.s.m.bin(c, Bin::Add, aligned, four);
+            let high = self.paged_root_word(src, next, byte, 2).unwrap();
+            let eight = self.s.m.i32(8);
+            let high = self.s.m.bin(c, Bin::Shl, high, eight);
+            let crossing = self.s.m.cmp(c, pred::EQ, within, three);
+            let zero = self.s.m.i32(0);
+            let high = self.s.m.select(c, crossing, high, zero);
+            value = self.s.m.bin(c, Bin::Or, value, high);
+        }
+        let extension = self.s.m.i32(32 - bits);
+        let value = self.s.m.bin(c, Bin::Shl, value, extension);
+        self.s.m.bin(c, if signed { Bin::AShr } else { Bin::LShr }, value, extension)
     }
 
     /// For an access through such a root view: the raw view of the host copy
@@ -12711,13 +12749,18 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if !typed && narrow.is_none() && !store && atomic.is_none() && self.paged_root_slot(src).is_some() {
+        if !typed && !store && atomic.is_none() && self.paged_root_slot(src).is_some() {
             let mut byte = off;
             if let Some(element) = index {
                 if used.is_none_or(|u| u.stride != 1) { return Err("an indexed paged root buffer of unknown stride"); }
                 byte = self.s.m.bin(self.cur, Bin::Add, byte, element);
             }
             let Some(Operand::Vector { reg, .. }) = *data else { return Err("a paged buffer result") };
+            if let Some((bits, signed)) = narrow {
+                let value = self.paged_root_narrow(src, byte, bits, signed);
+                self.write(inst, Reg::V(reg), value, guard);
+                return Ok(());
+            }
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let at = self.s.m.bin(self.cur, Bin::Add, byte, four);

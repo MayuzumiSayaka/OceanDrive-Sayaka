@@ -20,10 +20,24 @@ fn shader(load: &str) -> HostShader {
             for k in 0..4 { words.push(0x7E00_0000 | (4 + k) << 17 | 1 << 9 | (16 + k)); }
         }
         "vector" => words.extend([0xE038_0000, 0x0800_0400]), // buffer_load_dwordx4 v[4:7], off, s[0:3], s8
+        "ubyte" | "sbyte" | "ushort" | "sshort" | "mixed" => {
+            let opcode = match load { "ubyte" | "mixed" => 8, "sbyte" => 9, "ushort" => 10, "sshort" => 11, _ => unreachable!() };
+            for k in 0..4 {
+                let opcode = if load == "mixed" && k % 2 == 0 { 12 } else { opcode };
+                words.extend([0xE000_0000 | opcode << 18 | 4 * k, 0x0800_0000 | (4 + k) << 8]);
+            }
+        }
         "global" => words.extend([
             0x7E02_0280, // v_mov_b32 v1, 0
             0xDC38_8000, 0x040A_0001, // global_load_dwordx4 v[4:7], v1, s[10:11]
         ]),
+        "global_ubyte" | "global_sbyte" | "global_ushort" | "global_sshort" => {
+            let opcode = match load { "global_ubyte" => 8, "global_sbyte" => 9, "global_ushort" => 10, "global_sshort" => 11, _ => unreachable!() };
+            words.push(0x7E02_0208); // v_mov_b32 v1, s8
+            for k in 0..4 {
+                words.extend([0xDC00_8000 | opcode << 18 | 4 * k, 0x000A_0001 | (4 + k) << 24]);
+            }
+        }
         _ => unreachable!(),
     }
     for k in 0..4 {
@@ -60,6 +74,72 @@ fn shader(load: &str) -> HostShader {
         root_uavs: l.root_uavs, root_indexed_views: Vec::new() };
     assert!(cs.user_data.iter().any(|u| u.root == RootType::Other(super::USER_ROOT_PAGE_BIAS)));
     cs
+}
+
+#[test]
+fn translated_narrow_root_reads_share_pages_and_keep_signed_and_boundary_semantics() {
+    if !super::shared_root_pages() {
+        eprintln!("run separately with VICTORY_SHARED_ROOT_PAGES=1");
+        return;
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes: Vec<u8> = (0..131072).map(|k| (k * 73 + k / 65536 * 19 + 131) as u8).collect();
+    let words = |data: &[u8]| data.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap())).collect::<Vec<_>>();
+    let first = words(&bytes[..65536]);
+    let second = words(&bytes[65536..]);
+    for load in ["ubyte", "sbyte", "ushort", "sshort", "mixed", "global_ubyte", "global_sbyte", "global_ushort", "global_sshort"] {
+        let cs = shader(load);
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = Host::new(warp).unwrap();
+            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+            for (bias, len, page, linear) in [
+                (65520u32, 65552u32, 1u32, false),
+                (65535, 65552, 1, false), // unaligned root starts at a page's last byte
+                (65520, 65552, 3, false), // missing second page
+                (65520, 65535, 1, false), // partial final dword
+                (65520, 65537, 1, false), // one byte in the second page
+                (512, 529, 1, true),
+                (513, 530, 1, true),
+                (0, 0, 3, false),
+            ] {
+                let directory = [bias, len, 3, if linear { 0x8000_0001 } else { 2 }, 0, 0, page, 0];
+                for offset in [0u32, 1, 2, 3, 12, 13, 14, 15, 16, 17, 31, 0xffff_fffc, 0xffff_ffff] {
+                    if load == "mixed" && (offset % 4 != 0 || bias % 4 != 0) { continue; }
+                    let mut ud = vec![0; cs.user_data_dwords() as usize];
+                    for u in &cs.user_data {
+                        ud[u.index as usize] = match u.root {
+                            RootType::Table => 2 * 32,
+                            RootType::Constants => offset,
+                            RootType::Other(super::USER_ROOT_PAGE_BIAS) => bias,
+                            _ => panic!("unexpected user data: {u:?}"),
+                        };
+                    }
+                    let out = host.dispatch(&root, &pso, &Dispatch {
+                        roots: vec![(0, Root::Constants(ud)), (1, Root::View { srv: true, data: directory.to_vec() })],
+                        views: &[View::Buffer { data: &first, stride: Stride::Raw },
+                            View::Buffer { data: &second, stride: Stride::Raw }, View::RawUav(4),
+                            View::Buffer { data: &[0], stride: Stride::Raw }],
+                        samplers: &[], groups: [1, 1, 1],
+                    }).unwrap();
+                    let expected = (0..4).map(|k| {
+                        let off = offset.wrapping_add(k * 4);
+                        let Some(at) = off.checked_add(bias) else { return 0 };
+                        let width = if load == "mixed" && k % 2 == 0 { 4 } else if load.contains("short") { 2 } else { 1 };
+                        if u64::from(at) + width as u64 > u64::from(len) { return 0; }
+                        let mut value = 0;
+                        for byte in 0..width {
+                            let source = at as usize + byte;
+                            let present = linear || source / 65536 == 0 || page == 1;
+                            if present { value |= u32::from(bytes[source]) << (byte * 8); }
+                        }
+                        let kind = load.strip_prefix("global_").unwrap_or(load);
+                        if kind.starts_with('s') { ((value << (32 - width * 8)) as i32 >> (32 - width * 8)) as u32 } else { value }
+                    }).collect::<Vec<_>>();
+                    assert_eq!(out[0], expected, "{load}/{label}, bias={bias}, len={len}, offset={offset:#x}, page={page}, linear={linear}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

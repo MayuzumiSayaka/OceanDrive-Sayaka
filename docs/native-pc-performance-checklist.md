@@ -94,6 +94,22 @@ runtime handling; static conversion must not bake in changing values.
     pending flights and landing workers retain ownership until copy-back ends.
     Existing opt-in retained references keep their separate lifetime/budget.
     This does not eliminate the original source or GPU buffer representation.
+  - Scattered read-only root SRVs: byte and 16-bit buffer loads now use the
+    existing physical-page directory instead of excluding the entire root slot
+    from that path. Mixed dword/narrow reads retain a single interpretation.
+    Signed extension, containing-word alignment, page-crossing halfwords and
+    logical byte/halfword bounds are handled in the precompiled PC shader.
+    Global narrow reads also use those rules. Typed buffer accesses and registered
+    GPU-authored buffers still retain their existing representations; this does
+    not establish that every buffer can discard its mirror. The translator's
+    source fingerprint invalidates affected cached translations automatically.
+    Global VGPR offsets copied from root constants are now classified as numeric
+    offsets rather than second root addresses. Validation: both executable
+    page-read tests passed on hardware and WARP (nine narrow/mixed access modes,
+    plus existing scalar/vector/global dword reads), and 38 resource-tracking
+    checks passed. Coverage includes unaligned roots, signed extension, missing
+    pages, word/page crossings, partial/empty views and offset overflow. Actual
+    game mirror savings, coverage and frame-time effects remain unmeasured.
   - Heap reclamation: sparse-heap relocation now claims the selected allocation
     revision under the pool lock. Allocation/free/reuse invalidates an old
     selection; cancellation cannot change a replacement heap in a reused slot.

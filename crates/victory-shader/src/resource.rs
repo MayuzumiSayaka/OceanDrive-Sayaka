@@ -914,8 +914,15 @@ impl<'a> Tracer<'a> {
                 };
                 let v = inst.read(Reg::V(reg)).ok_or("a global address")?;
                 let mut extra = self.sum(self.vorigin(v));
-                if extra.base.is_some() {
-                    return Err("an offset from a root parameter");
+                if let Some(base) = extra.base {
+                    // Root constants supply numeric byte offsets too. Keep
+                    // their complete VGPR expression as the computed term;
+                    // descriptor/table addresses remain distinct pointers.
+                    let constant = self.inputs[base.0 as usize]
+                        .and_then(|reg| self.param_of(reg))
+                        .is_some_and(|(param, _)| self.layout[param].root == RootType::Constants);
+                    if !constant { return Err("an offset from a root parameter"); }
+                    extra = Sum { base: None, offset: 0, dynamic: Some(v) };
                 }
                 extra.offset = extra.offset.wrapping_add(off);
                 self.address(lo, hi, extra)

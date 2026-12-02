@@ -1,6 +1,5 @@
 # Offline texture conversion and direct loading
 
-This work remains incomplete. Exporting an image does not replace the game's
 resource loading or eliminate its original backing.
 
 - [ ] Add a bounded, seek-based reader for standalone texture-store metadata.
@@ -12,6 +11,10 @@ resource loading or eliminate its original backing.
 - [ ] Write a versioned PC package outside both source and original game data.
 - [ ] Include PC upload geometry so repeated loading does not repeat layout
   conversion. Bound decompression scratch and chunk-cache memory.
+- [x] Add a seek-based RDS5/ETPF metadata reader using fixed-size batches.
+  The `texture-stores` CLI inventories standalone stores without decoding payloads.
+  Raw descriptors remain authoritative; declared mip counts are not corrected.
+- [ ] Create a reproducible conversion manifest and payload converter.
 - [ ] Connect resource creation to the converted package using provenance from
   loading requests. Do not pass converted bytes to Xbox-layout CPU consumers.
 - [ ] Trace and adapt CPU reads/mutations before releasing original backing.
@@ -23,3 +26,7 @@ The first reader targets standalone texture stores. Structured archive access,
 mesh conversion and binary command rewriting remain separate open work. Keep all
 per-install manifests and converted payloads outside this repository, following
 the existing asset policy.
+
+Format research reference: SixNG, revision
+`82d48558f562c9a0c5357f7b244b5f7dc5c4db2a`,
+https://github.com/holdmysocks/SixNG/blob/82d48558f562c9a0c5357f7b244b5f7dc5c4db2a/crates/sixng-core/src/ttpf.rs.

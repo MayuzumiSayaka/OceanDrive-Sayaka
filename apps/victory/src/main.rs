@@ -5,6 +5,7 @@
 
 #[cfg(windows)]
 mod agility;
+mod assets;
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -33,6 +34,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect standalone texture-store metadata with bounded memory; no game execution.
+    TextureStores {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -204,6 +210,7 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.command {
+        Command::TextureStores { paths } => assets::run(paths),
         Command::Inspect {
             file,
             imports,

@@ -48,6 +48,9 @@ Miquella135, adrianmjim, Robotniq, Capt-Speed,
 henriazz10, shawn, Spexivus, joroyt, tightfall,
 Joshua Odom, Geckomacabre, cxy0072019-sketch and JokerAttack.
 
+holdmysocks / SixNG - RDS5/ETPF texture-store format research
+https://github.com/holdmysocks/SixNG
+
 Thank you to the upstream maintainers and contributors whose work made this port possible.
 
 License notices are included separately in LICENSE, THIRD_PARTY_NOTICES.txt streamline/ and D3D12/.

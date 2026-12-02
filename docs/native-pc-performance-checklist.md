@@ -48,6 +48,8 @@ runtime handling; static conversion must not bake in changing values.
     dependence on the retired Xbox representation.
 
 - [ ] **3. Convert eligible static assets offline.**
+  - [x] Identify standalone texture stores as a first entry point and record
+    the implementation sequence in `docs/offline-texture-conversion-plan.md`.
   - Identify archive/index formats, compression, texture layouts, mesh layouts
     and asset identifiers; build a reproducible converter and manifest.
   - Validate converted bytes, mip chains, formats and geometry against source

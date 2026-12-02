@@ -216,6 +216,33 @@ runtime handling; static conversion must not bake in changing values.
     first-use misses and compilation stalls are measured and explained.
   - Current: content-keyed shader caches, pipeline libraries, startup reuse and
     background persistence already exist. New runtime states can still miss.
+  - [ ] Preserve first-use order and rank background pipeline preparation.
+    - Current: `crates/victory-gpu/src/pipeline/library.rs` records used pipeline
+      keys in a `HashSet`, so persistence loses their first-use order.
+      `pipeline/make.rs` queues early builds in creation order. Membership alone
+      cannot put the opening scene's first-needed pipelines ahead of later ones.
+    - Record the first request for each complete pipeline key in an ordered,
+      deduplicated journal. Persist through a background writer; keep file I/O
+      out of draw/dispatch submission. Flush pending entries on normal shutdown,
+      tolerate a partial final record, and preserve earlier valid entries.
+    - Assign stable ranks when loading the journal and use them to order eligible
+      background builds. Preserve requested-work promotion, screen/bake priorities
+      and slow-compile concurrency limits. Pipelines absent from earlier runs
+      still need discovery and first-use handling; ranking is not proof of readiness.
+    - Retain Ocean Drive's complete shader/state identity and existing cache
+      invalidation. Do not substitute xcl's shader-set key for a complete pipeline
+      signature or share device-owned objects across devices/processes.
+    - Add optional first-use/build timing records: pipeline key, first-use rank,
+      ready/cold state, queue wait, build duration and frame/present milestone.
+      Use these to distinguish scheduling delays from translation/driver cost.
+    - Validate duplicate keys, stable ordering across reload, old unordered-list
+      migration, incomplete writes, shutdown flushing and promotion of queued
+      work without duplicate builds. Preserve current warm-cache behavior.
+    - Acceptance: a matched repeated launch starts earlier-needed pipelines
+      first and reduces first-use waits or missed passes without starving urgent
+      work or losing one-time scene/bake output. Compare startup time, first-world
+      frame time, missed passes, median/p95 frame time and retained cache memory.
+      Test cold and warm caches separately; a new scene can still introduce misses.
 
 - [ ] **12. Precompute/cache reusable calculations with bounded memory.**
   - Audit immutable layouts, command-list dependencies, descriptor metadata,
@@ -237,6 +264,76 @@ runtime handling; static conversion must not bake in changing values.
   - Validation: the GPU smoke check completed 120 upscales/presents, and the
     subsequent game run reported the proxy active with no missing-presentation
     error. This does not establish that all driver/runtime memory is reclaimed.
+
+- [ ] **14. Complete DirectStorage memory accounting and queue behavior.**
+  - [ ] Charge all temporary decode allocations to the streaming budget (item 7).
+    - Current: `crates/victory-hle/src/modules/dstorage.rs::staging_bytes` charges
+      compressed file input. Combined zlib/BCPack requests also allocate an
+      `intermediate_size` buffer in `execute`, which that charge omits. Memory
+      sources bypass the input charge but can still require intermediate storage.
+    - Inventory owned input, intermediate buffers, destination staging and codec
+      scratch for each request path. Charge actual temporary ownership; borrowed
+      input and the title's final destination are not additional staging copies.
+    - Compute the required reservation before admitting a request. Transfer its
+      ownership with queued/running work and release it on success, decode/read
+      failure, cancellation and queue close. Include overlapping decode-stage
+      lifetimes rather than assuming one buffer replaces another immediately.
+    - Define oversized-request handling explicitly: fail with the appropriate
+      result or use a bounded supported path, without waiting forever for a
+      reservation larger than the budget. Keep arithmetic and size validation at
+      request admission, rather than adding repeated checks to consuming paths.
+    - Expose aggregate current/peak staging bytes and budget waits alongside
+      existing streaming timings. Distinguish budgeted bytes from resident RAM.
+    - Validate file and memory sources, zlib-only, BCPack-only and combined paths,
+      concurrent queues, oversized requests, failures and close with work pending.
+    - Acceptance: all temporary decode ownership is accounted for, reservations
+      return to zero after drain/close, and concurrent streaming stays within the
+      configured budget. Measure process commitment, staging peaks, throughput,
+      read-to-first-usable-draw latency and driving p95 at the same budget.
+  - [ ] Implement missing queue methods using the supported console interface ABI.
+    - Current: `QUEUE_VTABLE` still has placeholders for fence signals (0x28),
+      cancellation by tag (0x38), error event (0x48), error record (0x50) and queue
+      information (0x58). Confirm argument layouts and interface versions before
+      replacing each slot; xcl's implementation is a reference, not ABI proof.
+    - Fence signals must become visible only after preceding queue work completes,
+      including failures/cancellation as required by the interface. Retain the
+      fence until its queued signal is retired and preserve status-entry ordering.
+    - Match cancellation tags with the requested mask/value and an enqueue-sequence
+      cutoff. Cancel eligible work that has not started; do not cancel later
+      requests accidentally or release buffers still used by running workers.
+      Preserve completion ordering and the interface's cancellation/error rules.
+    - Implement error-event ownership, error-record layout and retrieval/reset
+      semantics, plus queue-information fields from authoritative queue state.
+      Preserve the first-failure ordering already used for status entries.
+    - Validate fence/status ordering, matching and nonmatching tags, cancellation
+      before/after submit and during admission waits, later enqueues, error
+      retrieval/reset, repeated queries, and close with queued/in-flight work.
+    - Acceptance: supported methods return correct results and lifetimes under
+      deterministic queue tests and a fixture that exercises each method. Check
+      the current title for regressions and record which methods it actually
+      calls. Broader API coverage alone does not establish an FPS improvement.
+
+## xcl comparison references
+
+The source review on 2 December 2026 identified the proposals in items 11 and 14.
+They remain unchecked implementation work; no runtime or performance gain was
+measured during that review. Start with ranked pipeline preparation for the xcl
+work, then complete decode-memory accounting and the missing queue methods.
+The existing overall priorities below still apply.
+
+References pinned to xcl commit `1c8b551475e1e7bfe48f94448492a4c3544a2e0f`:
+
+- [Pipeline ranking and preparation](https://github.com/xcl-dev/xcl/blob/1c8b551475e1e7bfe48f94448492a4c3544a2e0f/crates/xcl/src/hle/d3d12x/pso_async.rs),
+  [ordered background journal](https://github.com/xcl-dev/xcl/blob/1c8b551475e1e7bfe48f94448492a4c3544a2e0f/crates/xcl/src/hle/d3d12x/used_journal.rs),
+  and [first-use/build manifest](https://github.com/xcl-dev/xcl/blob/1c8b551475e1e7bfe48f94448492a4c3544a2e0f/crates/xcl/src/hle/d3d12x/pso_manifest.rs).
+- [Decode-memory reservations](https://github.com/xcl-dev/xcl/blob/1c8b551475e1e7bfe48f94448492a4c3544a2e0f/crates/xcl/src/hle/dstorage/parallel.rs)
+  and [DirectStorage queue methods](https://github.com/xcl-dev/xcl/blob/1c8b551475e1e7bfe48f94448492a4c3544a2e0f/crates/xcl/src/hle/dstorage.rs).
+
+Ocean Drive already has direct DXIL emission, background pipeline builds,
+persistent pipeline caching, scatter uploads and asynchronous file-write tracking.
+Audit gaps in those existing paths separately instead of treating them as new
+features to import. Any adapted implementation needs source attribution and
+preservation of applicable license notices.
 
 ## Final acceptance
 

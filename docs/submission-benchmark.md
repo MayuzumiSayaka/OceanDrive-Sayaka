@@ -112,3 +112,19 @@ workload, not deterministic replay or a substitute for function-stack profiling.
 The capture uses .NET SHA-256 rather than depending on the `Get-FileHash`
 command. Re-running the launcher capture attaches to a matching game that is
 already running instead of starting another copy.
+
+### Materialization and mapping attribution
+
+The opt-in live capture keeps `mapping_wait` as the combined legacy phase and
+also reports `materialize_source`, `materialize_destination`, `mapping_acquire`,
+`alias_resolve`, `read_drain` and `copy_bytes`. Mapping writers report
+`remap_acquire` and `remap_hold`; the latter includes their lifetime, not merely
+the call that obtains the writer. These are nested scopes, so their times must
+not be added to parent phases or to concurrent threads as a frame total.
+
+Copies whose source and destination both have retained port-owned private
+reservations bypass unrelated global remapping. Ownership, rather than a
+per-copy memory query, establishes their fixed backing. Native title allocations
+and section/soft mappings still acquire the mapping lease. The offline regression
+holds a mapping writer on another thread and requires the owned copy to finish
+with all bytes correct before that writer is released.

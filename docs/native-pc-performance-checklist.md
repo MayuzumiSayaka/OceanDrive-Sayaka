@@ -94,6 +94,11 @@ runtime handling; static conversion must not bake in changing values.
 - [ ] **8. Fix materialization and mapping-access stalls.**
   - Separate page preparation, mapping-lock acquisition, retries, alias draining
     and copying in the current combined timer; identify the actual wait owner.
+  - [x] Split the opt-in combined timer into materialization, lock acquisition,
+    alias resolution, read draining and byte-copy phases; measure mapping-writer
+    acquisition and hold times too.
+  - [x] Copies with retained owners for both private reservations no longer
+    materialize xmem views or wait for unrelated global remapping.
   - Remove avoidable blocking/repeated work at its producer while preserving
     mapping stability for active CPU/GPU operations.
   - Acceptance: reproduce and reduce the measured waits without lost writes,

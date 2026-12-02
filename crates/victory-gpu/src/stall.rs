@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Phase { Submit, Present, PresentSetup, PresentRecord, PresentApi, Meter, ListWait, Signal, SharedCut, CardCut, HostSubmit, AfterSend, TitleCopy, TitleMove, MappingWait, UploadFill }
-const NAMES: [&str; 16] = ["submit", "present", "present_setup", "present_record", "present_api", "meter", "list_wait", "signal", "shared_cut", "card_cut", "host_submit", "after_send", "title_copy", "title_move", "mapping_wait", "upload_fill"];
+pub(crate) enum Phase { Submit, Present, PresentSetup, PresentRecord, PresentApi, Meter, ListWait, Signal, SharedCut, CardCut, HostSubmit, AfterSend, TitleCopy, TitleMove, MappingWait, UploadFill, MaterializeSource, MaterializeDestination, MappingAcquire, AliasResolve, ReadDrain, CopyBytes, RemapAcquire, RemapHold }
+const NAMES: [&str; 24] = ["submit", "present", "present_setup", "present_record", "present_api", "meter", "list_wait", "signal", "shared_cut", "card_cut", "host_submit", "after_send", "title_copy", "title_move", "mapping_wait", "upload_fill", "materialize_source", "materialize_destination", "mapping_acquire", "alias_resolve", "read_drain", "copy_bytes", "remap_acquire", "remap_hold"];
 // Calls, wall microseconds, CPU microseconds, maximum wall microseconds.
-static TIMES: [[AtomicU64; 4]; 16] = [const { [const { AtomicU64::new(0) }; 4] }; 16];
+static TIMES: [[AtomicU64; 4]; 24] = [const { [const { AtomicU64::new(0) }; 4] }; 24];
 
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

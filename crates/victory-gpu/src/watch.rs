@@ -3838,7 +3838,10 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping(
+    #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
+    #[allow(dead_code)] Option<crate::stall::Scope>,
+);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -3995,10 +3998,12 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
+    let measured = crate::stall::begin(crate::stall::Phase::RemapAcquire);
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    drop(measured);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    Remapping(changing, crate::stall::begin(crate::stall::Phase::RemapHold))
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).

@@ -11651,17 +11651,30 @@ impl Batch {
         let (Some(end), Some(_)) = (dst.checked_add(len), src.checked_add(len)) else {
             return false;
         };
-        let _source = crate::watch::hold_private_watched(src, len);
+        let source = crate::watch::hold_private_watched(src, len);
         let private = crate::watch::hold_private_watched(dst, len);
         let mut written = Vec::new();
         loop {
             // Materialization can change mappings; do it before taking the
             // reading lease, including after workers ran in the prior pass.
             let measured_mapping = crate::stall::begin(crate::stall::Phase::MappingWait);
-            crate::watch::materialize(src, len);
-            crate::watch::materialize(dst, len);
-            let mapping = crate::watch::title_memory_reading();
+            // These owners retain committed private reservations at fixed
+            // addresses; neither xmem materialization nor unrelated remaps
+            // can change their backing while this copy is pending.
+            if source.is_none() {
+                let _measured = crate::stall::begin(crate::stall::Phase::MaterializeSource);
+                crate::watch::materialize(src, len);
+            }
+            if private.is_none() {
+                let _measured = crate::stall::begin(crate::stall::Phase::MaterializeDestination);
+                crate::watch::materialize(dst, len);
+            }
+            let mapping = if source.is_some() && private.is_some() { None } else {
+                let _measured = crate::stall::begin(crate::stall::Phase::MappingAcquire);
+                Some(crate::watch::title_memory_reading())
+            };
             drop(measured_mapping);
+            let measured_aliases = crate::stall::begin(crate::stall::Phase::AliasResolve);
             let private_backing = private.is_some() || crate::watch::native_private(dst, len);
             let known = private_backing || matches!(
                 crate::inplace::cover(dst, len), crate::inplace::Cover::Run(..) | crate::inplace::Cover::Scattered
@@ -11673,6 +11686,7 @@ impl Batch {
                 }
                 join_ranges(&mut written, [(dst, end)]);
             }
+            drop(measured_aliases);
             let pending = if known {
                 self.refreshes.iter().any(|&(_, from, to)| touches(&written, from, to))
                     || self.due.iter().any(|staging| {
@@ -11684,11 +11698,15 @@ impl Batch {
             };
             if pending {
                 drop(mapping);
+                let _measured = crate::stall::begin(crate::stall::Phase::ReadDrain);
                 drain(self, known.then_some(written.as_slice()));
                 continue;
             }
             let writing = crate::watch::kernel_writing_materialized(dst, len);
-            let copied = write();
+            let copied = {
+                let _measured = crate::stall::begin(crate::stall::Phase::CopyBytes);
+                write()
+            };
             // A failed kernel copy can still have written its first pages.
             if known {
                 self.invalidate_written_reads(&written);
@@ -14969,6 +14987,41 @@ mod refresh_tests {
             crate::inplace::title_memory_section_gone(section as usize);
             CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn owned_private_copies_do_not_wait_for_unrelated_remapping() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let _one = one_submission();
+        let source = crate::watch::allocate_private_watched(PAGE, PAGE).unwrap();
+        let destination = crate::watch::allocate_private_watched(PAGE, PAGE).unwrap();
+        let (src, dst) = (source.as_ptr() as usize, destination.as_ptr() as usize);
+        unsafe { source.as_ptr().write_bytes(37, PAGE); }
+        let (ready, acquired) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _mapping = crate::watch::title_memory_remapping();
+            ready.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        acquired.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (done, completed) = mpsc::channel();
+        let copy = std::thread::spawn(move || {
+            let mut batch = Batch::default();
+            let copied = batch.copy_native_title_with(dst, src, PAGE, |_, _| panic!("no pending reads"));
+            let bytes = unsafe { std::slice::from_raw_parts(dst as *const u8, PAGE) };
+            done.send(copied && bytes.iter().all(|&byte| byte == 37)).unwrap();
+        });
+        let result = completed.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        copy.join().unwrap();
+        unsafe {
+            crate::watch::free_private_watched(source);
+            crate::watch::free_private_watched(destination);
+        }
+        assert_eq!(result.ok(), Some(true), "owned copies must complete while an unrelated mapping writer still holds its lock");
     }
 
     #[test]

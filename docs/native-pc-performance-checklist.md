@@ -112,6 +112,19 @@ runtime handling; static conversion must not bake in changing values.
     acquisition and hold times too.
   - [x] Copies with retained owners for both private reservations no longer
     materialize xmem views or wait for unrelated global remapping.
+  - [x] Shared-backed sources can now be borrowed directly into owned private
+    destinations. Contiguous or fragmented source windows stay alive through
+    their callback; borrowing occurs after pending destination reads drain.
+    This avoids source materialization and the global mapping lease for covered
+    copies, with no additional payload snapshot. Other copies retain the normal
+    path. Aggregate logs report coverage; live savings are still unmeasured.
+    Validation: 30 refresh tests passed, three ignored, using the existing
+    harness's serial execution requirement. Includes borrowing during an
+    unrelated remap, reader ordering, protected destinations, and retained
+    destination ownership through successful borrowing and native fallback.
+    The HLE test retaining real section windows after their views and physical
+    pages are released also passed. Runtime compilation passed. This does not
+    establish a live frame-time gain or permit removal of the original backing.
   - Remove avoidable blocking/repeated work at its producer while preserving
     mapping stability for active CPU/GPU operations.
   - Acceptance: reproduce and reduce the measured waits without lost writes,

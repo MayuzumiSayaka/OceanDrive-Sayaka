@@ -2390,6 +2390,7 @@ fn soft_views() -> u8 {
 /// and made real ([`soft_views`]).
 fn use_soft_views() {
     victory_gpu::use_soft_views(victory_gpu::SoftViews {
+        may_contain: maybe_lazy,
         materialize: |at, len| materialize_for(at, len, Touch::Asked),
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,

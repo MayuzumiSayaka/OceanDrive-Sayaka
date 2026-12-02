@@ -10019,6 +10019,7 @@ impl std::hash::Hasher for AddressHash {
 /// reads a submission, for the frame line's split of the submitting thread
 /// ([`submit_split_line`]).
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static BORROWED_TITLE_COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Diagnostics, since the last frame-rate line, of the refreshes done in front of a submission's
 /// steps ([`Batch::refresh_front`]): the bytes of the one span each copy is refreshed over (its
@@ -10133,6 +10134,11 @@ static PACKED_FILL_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
+    let [copies, bytes] = BORROWED_TITLE_COPIES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if copies > 0 {
+        tracing::info!("borrowed title copies per frame: {:.0} copies, {:.2} MiB without view materialization or a mapping lease",
+            copies as f64 / frames, bytes as f64 / ((1 << 20) as f64 * frames));
+    }
     let [reads, fills, failed] = PACKED_FILL_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     if reads + failed > 0 {
         tracing::info!(
@@ -11532,11 +11538,89 @@ impl Batch {
 
     fn copy_native_title_with(
         &mut self, dst: usize, src: usize, len: usize,
-        drain: impl FnMut(&mut Self, Option<&[(usize, usize)]>),
+        mut drain: impl FnMut(&mut Self, Option<&[(usize, usize)]>),
     ) -> bool {
+        let ordinary = {
+            #[cfg(feature = "diagnostics")]
+            { crate::copystat::mode() == 0 }
+            #[cfg(not(feature = "diagnostics"))]
+            { true }
+        };
+        let soft = ordinary.then(crate::watch::soft).flatten().filter(|soft| (soft.may_contain)(src, len));
+        // Keep this owner through the normal fallback too: workers drained by
+        // the borrow attempt may release the title's ownership of its address.
+        let destination = soft.and_then(|_| crate::watch::hold_private_watched(dst, len));
+        if let (Some(soft), Some(destination)) = (soft, destination.as_ref())
+            && let Some(copied) = self.copy_borrowed_title_pinned_with(dst, src, len, destination, &mut drain, |at, bytes, visit| {
+                if (soft.visit)(at, bytes, &mut |one| visit(&[one])) { true }
+                else { (soft.visit_segments)(at, bytes, visit) }
+            }) {
+            return copied;
+        }
         self.write_title_with(dst, src, len, drain, || {
             copy_mapped_nonempty::<false, true>(dst as *mut u8, src as *const u8, len, true)
         })
+    }
+
+    /// The destination owner pins its private address; the visitor pins the
+    /// source section windows. Select those windows only after draining prior
+    /// destination readers, since workers can replace the source mappings.
+    /// `borrow` calls its visitor once with exactly `len` bytes only on success.
+    fn copy_borrowed_title_pinned_with(
+        &mut self, dst: usize, src: usize, len: usize,
+        _destination: &std::sync::Arc<crate::watch::PrivateWatched>,
+        drain: &mut impl FnMut(&mut Self, Option<&[(usize, usize)]>),
+        mut borrow: impl FnMut(usize, usize, &mut dyn FnMut(&[&[u8]])) -> bool,
+    ) -> Option<bool> {
+        if len == 0 { return Some(true); }
+        let end = dst.checked_add(len)?;
+        src.checked_add(len)?;
+        let written = [(dst, end)];
+        loop {
+            let pending = self.refreshes.iter().any(|&(_, from, to)| touches(&written, from, to))
+                || self.due.iter().any(|staging| {
+                    let (at, bytes) = staging.memory();
+                    touches(&written, at, at.saturating_add(bytes))
+                });
+            if pending {
+                let _measured = crate::stall::begin(crate::stall::Phase::ReadDrain);
+                drain(self, Some(&written));
+                continue;
+            }
+            let mut complete = true;
+            let borrowed = borrow(src, len, &mut |parts| {
+                let writing = crate::watch::kernel_writing_materialized(dst, len);
+                let _measured = crate::stall::begin(crate::stall::Phase::CopyBytes);
+                let mut offset = 0;
+                for part in parts {
+                    // The owner retains committed destination backing, while
+                    // the title can still change CPU protection. Preserve the
+                    // existing fault-safe copy policy for those changes.
+                    if !read_plain(part.as_ptr(), (dst + offset) as *mut u8, part.len()) {
+                        complete = false;
+                        break;
+                    }
+                    offset += part.len();
+                }
+                self.invalidate_written_reads(&written);
+                writing.complete_written(Some(&written));
+            });
+            if borrowed && complete {
+                BORROWED_TITLE_COPIES[0].fetch_add(1, Ordering::Relaxed);
+                BORROWED_TITLE_COPIES[1].fetch_add(len as u64, Ordering::Relaxed);
+            }
+            return borrowed.then_some(complete);
+        }
+    }
+
+    #[cfg(test)]
+    fn copy_borrowed_title_with(
+        &mut self, dst: usize, src: usize, len: usize,
+        drain: &mut impl FnMut(&mut Self, Option<&[(usize, usize)]>),
+        borrow: impl FnMut(usize, usize, &mut dyn FnMut(&[&[u8]])) -> bool,
+    ) -> Option<bool> {
+        let destination = crate::watch::hold_private_watched(dst, len)?;
+        self.copy_borrowed_title_pinned_with(dst, src, len, &destination, drain, borrow)
     }
 
     /// Drain reads of the destination's current aliases, then write while
@@ -15022,6 +15106,165 @@ mod refresh_tests {
             crate::watch::free_private_watched(destination);
         }
         assert_eq!(result.ok(), Some(true), "owned copies must complete while an unrelated mapping writer still holds its lock");
+    }
+
+    #[test]
+    fn borrowed_title_copies_do_not_wait_for_unrelated_remapping() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let _one = one_submission();
+        crate::watch::test_books::books();
+        let destination = crate::watch::allocate_private_watched(PAGE, PAGE).unwrap();
+        let dst = destination.as_ptr() as usize;
+        let (ready, acquired) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _mapping = crate::watch::title_memory_remapping();
+            ready.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        acquired.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (done, completed) = mpsc::channel();
+        let copy = std::thread::spawn(move || {
+            let source = [vec![19u8; PAGE / 2], vec![43u8; PAGE / 2]];
+            crate::watch::test_books::IN_BOOKS.lock().unwrap().extend([
+                (0x4000_0000, PAGE / 2, source[0].as_ptr() as usize),
+                (0x4000_0000 + PAGE / 2, PAGE / 2, source[1].as_ptr() as usize),
+            ]);
+            let mut batch = Batch::default();
+            let copied = batch.copy_native_title_with(dst, 0x4000_0000, PAGE,
+                |_, _| panic!("no pending reads"));
+            let bytes = unsafe { std::slice::from_raw_parts(dst as *const u8, PAGE) };
+            done.send(copied && bytes[..PAGE / 2].iter().all(|&b| b == 19)
+                && bytes[PAGE / 2..].iter().all(|&b| b == 43)).unwrap();
+            crate::watch::test_books::IN_BOOKS.lock().unwrap().retain(|&(base, _, _)|
+                !(0x4000_0000..0x4000_0000 + PAGE).contains(&base));
+        });
+        let result = completed.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        copy.join().unwrap();
+        unsafe { crate::watch::free_private_watched(destination); }
+        assert_eq!(result.ok(), Some(true), "retained source windows do not require the global mapping lease");
+    }
+
+    #[test]
+    fn borrowed_title_sources_are_selected_after_readers_drain() {
+        let _one = one_submission();
+        use std::cell::Cell;
+        let destination = crate::watch::allocate_private_watched(PAGE, PAGE).unwrap();
+        let dst = destination.as_ptr() as usize;
+        unsafe { destination.as_ptr().write_bytes(7, PAGE); destination.as_ptr().add(32).write_bytes(13, 16); }
+        let mut before = [0u8; 16];
+        let mut unrelated = [0u8; 16];
+        let a = Shadow::unbacked(dst as u64, before.as_mut_ptr(), 16, false);
+        let b = Shadow::unbacked((dst + 32) as u64, unrelated.as_mut_ptr(), 16, false);
+        let mut batch = Batch::default();
+        batch.add(&a, dst, 16);
+        batch.add(&b, dst + 32, 16);
+        let current_source = Cell::new(19u8);
+        let mut drains = 0;
+        let result = batch.copy_borrowed_title_with(dst, 0x4000_0000, 16, &mut |batch, writes| {
+            let writes = writes.unwrap();
+            batch.flush_written_textures(writes);
+            batch.flush_written_reads(writes);
+            current_source.set(43);
+            drains += 1;
+        }, |_, _, visit| {
+            let source = [current_source.get(); 16];
+            visit(&[&source]);
+            true
+        });
+        assert_eq!(result, Some(true));
+        assert_eq!(drains, 1);
+        assert_eq!(before, [7; 16], "queued reads see the destination before it is overwritten");
+        assert_eq!(unrelated, [0; 16], "unrelated queued reads stay pending");
+        assert_eq!(unsafe { std::slice::from_raw_parts(dst as *const u8, 16) }, [43; 16]);
+        batch.flush();
+        assert_eq!(unrelated, [13; 16]);
+        unsafe { crate::watch::free_private_watched(destination); }
+    }
+
+    #[test]
+    fn unsuccessful_source_borrow_preserves_destination_and_refresh_proof() {
+        let _one = one_submission();
+        let destination = crate::watch::allocate_private_watched(PAGE, PAGE).unwrap();
+        let dst = destination.as_ptr() as usize;
+        unsafe { destination.as_ptr().write_bytes(29, PAGE); }
+        let mut bytes = [0u8; 16];
+        let shadow = Shadow::unbacked(dst as u64, bytes.as_mut_ptr(), 16, false);
+        shadow.update(dst, 16);
+        let mut batch = Batch::default();
+        assert_eq!(batch.copy_borrowed_title_with(dst, 0x4000_0000, 16,
+            &mut |_, _| panic!("no pending reads"), |_, _, _| false), None);
+        assert_eq!(shadow.update(dst, 16), 0, "a failed borrow did not publish a destination write");
+        assert_eq!(bytes, [29; 16]);
+        unsafe { crate::watch::free_private_watched(destination); }
+    }
+
+    #[test]
+    fn borrowed_title_copy_holds_destination_through_owner_release() {
+        let _one = one_submission();
+        let destination = crate::watch::allocate_private_watched(PAGE, PAGE).unwrap();
+        let dst = destination.as_ptr() as usize;
+        let mut batch = Batch::default();
+        let source = [61u8; 16];
+        assert_eq!(batch.copy_borrowed_title_with(dst, 0x4000_0000, 16,
+            &mut |_, _| panic!("no pending reads"), |_, _, visit| {
+                unsafe { crate::watch::free_private_watched(destination); }
+                visit(&[&source]);
+                assert_eq!(unsafe { std::slice::from_raw_parts(dst as *const u8, 16) }, source);
+                true
+            }), Some(true));
+        // The copy's retained owner released the reservation on return.
+    }
+
+    #[test]
+    fn borrowed_title_copy_reports_unwritable_destination_without_faulting() {
+        let _one = one_submission();
+        use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READONLY, PAGE_READWRITE};
+        let destination = crate::watch::allocate_private_watched(PAGE, PAGE).unwrap();
+        let dst = destination.as_ptr() as usize;
+        unsafe { destination.as_ptr().write_bytes(29, PAGE); }
+        let mut previous = 0;
+        assert_ne!(unsafe { VirtualProtect(destination.as_ptr().cast(), PAGE, PAGE_READONLY, &mut previous) }, 0);
+        let mut batch = Batch::default();
+        let source = [61u8; 16];
+        let result = batch.copy_borrowed_title_with(dst, 0x4000_0000, 16,
+            &mut |_, _| panic!("no pending reads"), |_, _, visit| { visit(&[&source]); true });
+        assert_eq!(result, Some(false));
+        assert_eq!(unsafe { destination.as_ptr().read() }, 29);
+        assert_ne!(unsafe { VirtualProtect(destination.as_ptr().cast(), PAGE, PAGE_READWRITE, &mut previous) }, 0);
+        unsafe { crate::watch::free_private_watched(destination); }
+    }
+
+    #[test]
+    fn failed_source_borrow_retains_destination_through_native_fallback() {
+        let _one = one_submission();
+        crate::watch::test_books::books();
+        let destination = crate::watch::allocate_private_watched(PAGE, PAGE).unwrap();
+        let dst = destination.as_ptr() as usize;
+        unsafe { destination.as_ptr().write_bytes(7, PAGE); }
+        let source = [61u8; 16];
+        let src = source.as_ptr() as usize;
+        // The cheap classifier can be positive for a range whose retained
+        // borrow is unavailable; the actual bytes remain ordinary native data.
+        crate::watch::test_books::IN_BOOKS.lock().unwrap().push((src, 16, 0));
+        let mut before = [0u8; 16];
+        let shadow = Shadow::unbacked(dst as u64, before.as_mut_ptr(), 16, false);
+        let mut batch = Batch::default();
+        batch.add(&shadow, dst, 16);
+        let mut drains = 0;
+        let copied = batch.copy_native_title_with(dst, src, 16, |batch, writes| {
+            batch.flush_written_reads(writes.unwrap());
+            drains += 1;
+            unsafe { crate::watch::free_private_watched(destination); }
+        });
+        crate::watch::test_books::IN_BOOKS.lock().unwrap().retain(|&(base, _, _)| base != src);
+        assert!(copied, "the borrow attempt must retain the destination through its native fallback");
+        assert_eq!(drains, 1);
+        assert_eq!(before, [7; 16]);
+        // Both the title's and the copy's ownership have now ended.
     }
 
     #[test]

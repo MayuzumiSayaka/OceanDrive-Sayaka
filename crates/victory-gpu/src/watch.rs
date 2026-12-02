@@ -4215,6 +4215,9 @@ pub(crate) fn materialize(at: usize, len: usize) -> bool {
 /// what that handler does not see ([`materialize`]: our writes through the
 /// kernel, the kernel's writes the runtime announces).
 pub struct SoftViews {
+    /// Cheap conservative range classification. False means no soft backing;
+    /// true still requires a successful retained borrow before reading bytes.
+    pub may_contain: fn(usize, usize) -> bool,
     /// `(address, bytes)`: makes every such view that overlaps the range a
     /// mapping of the host's; whether there was one and all could be made.
     pub materialize: fn(usize, usize) -> bool,
@@ -4499,6 +4502,8 @@ pub(crate) mod test_books {
     /// makes none real itself.
     pub(crate) fn books() {
         super::use_soft_views(super::SoftViews {
+            may_contain: |at, len| super::test_books::IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner()).iter()
+                .any(|&(base, bytes, _)| at < base + bytes && base < at.saturating_add(len)),
             materialize: |_, _| false,
             fault: |_, _| false,
             visit: |_, _, _| false,

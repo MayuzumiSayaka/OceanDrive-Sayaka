@@ -153,5 +153,5 @@ pub use gpu_protection::{title_memory_gpu_readonly, title_memory_gpu_writable};
 pub use watch::{
     KernelWrite, SoftViews, allocate_private_watched, free_private_watched, allocate_pooled_watched, allocate_pooled_watched_zeroed, free_pooled_watched, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_committed, title_memory_freed, title_memory_made_real,
     title_memory_reading, title_memory_protecting, title_memory_protected, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, title_memory_private_reserved, title_memory_private_released, use_lazy_views, use_soft_views, writing as kernel_will_write,
+    title_memory_written, title_memory_aliases_written, title_memory_private_reserved, title_memory_private_released, use_lazy_views, use_soft_views, writing as kernel_will_write,
 };

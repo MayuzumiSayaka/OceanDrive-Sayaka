@@ -1096,10 +1096,12 @@ pub(crate) fn pages_written(
         return;
     }
     let ranges = shown_at(pages, offset, len);
-    for &(at, bytes) in &ranges {
-        if stream_notice() {
-            victory_gpu::kernel_will_write(at, bytes);
-        } else {
+    if stream_notice() {
+        // The data was written through our section view, not these title
+        // aliases. Publish new bytes without opening their CPU write guards.
+        victory_gpu::title_memory_aliases_written(&ranges);
+    } else {
+        for &(at, bytes) in &ranges {
             victory_gpu::title_memory_written(at, bytes, true);
         }
     }

@@ -76,6 +76,17 @@ runtime handling; static conversion must not bake in changing values.
     Validation: 11 relevant tests passed. Eight installed assets produced 25
     source segments (seven textures crossed chunks); independent parsing verified
     complete coverage, bounds and DDS references. No gameplay gain is claimed.
+  - Streaming producer correction: completed writes through runtime-owned section
+    aliases now publish all shown title ranges in one write-journal transaction
+    without opening the title aliases' CPU write guards. Changed source proofs
+    expire; later native CPU stores still fault. Raw writes through title virtual
+    addresses retain their required kernel-write handling. Direct provenance
+    publication/consumption remains open; this fixes its write-tracking prerequisite.
+    Validation: 50 write-tracking tests, 18 DirectStorage tests and three physical
+    page tests passed (one existing benchmark ignored). The regression uses a
+    third writable section view, confirms both title aliases remain read-only,
+    preserves an untouched block's proof and observes a later native atomic store.
+    Live fault/reprotection counts and frame-time savings remain unmeasured.
   - Current: opt-in preconverted DDS rows can bypass detiling after an exact
     source/layout match. This still reads Xbox source memory; it does not yet
     redirect the original loading request or eliminate duplicate backing.

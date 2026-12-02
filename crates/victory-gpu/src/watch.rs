@@ -3615,10 +3615,14 @@ impl KernelWrite {
 /// Completion is authoritative even outside a submission asking and when
 /// Windows' dirty flags were consumed while the operation was in flight.
 fn publish_completed_writes(written: &[(usize, usize)]) {
+    publish_write_ranges(written.iter().copied());
+}
+
+fn publish_write_ranges(written: impl Iterator<Item = (usize, usize)> + Clone) {
     let mut j = journal_mut();
     let now = next_asking();
     j.ahead_asked = now;
-    for &(from, to) in written {
+    for (from, to) in written.clone() {
         for page in from / PAGE..to.div_ceil(PAGE) {
             let base = page * PAGE;
             let first = (from.max(base) - base) / KERNEL_PAGE;
@@ -3628,7 +3632,7 @@ fn publish_completed_writes(written: &[(usize, usize)]) {
         }
     }
     drop(j);
-    for &(from, to) in written {
+    for (from, to) in written {
         crate::descriptor::host::remapped(from, to - from);
     }
 }
@@ -3636,16 +3640,29 @@ fn publish_completed_writes(written: &[(usize, usize)]) {
 /// GPU stores bypass CPU page protection and Windows write watching. Expire
 /// their proofs at declaration and completion without changing protections.
 pub(crate) fn gpu_written(written: &[(usize, usize)]) {
+    aliased_write_ranges(written.iter().copied());
+}
+
+/// Completed writes through a runtime-owned section alias. `ranges` names
+/// every currently shown title alias as (address, byte length). The caller
+/// wrote through another view, so these CPU mappings must stay protected:
+/// opening them would hide subsequent native CPU stores until the next refresh.
+pub fn title_memory_aliases_written(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() { return; }
+    aliased_write_ranges(ranges.iter().map(|&(at, len)| (at, at + len)));
+}
+
+fn aliased_write_ranges(written: impl Iterator<Item = (usize, usize)> + Clone) {
     {
         let mut g = guards();
-        for &(from, to) in written {
+        for (from, to) in written.clone() {
             for block in from / BLOCK..to.div_ceil(BLOCK) {
                 g.clean.remove(block);
                 PUBLISHED.clear(block);
             }
         }
     }
-    publish_completed_writes(written);
+    publish_write_ranges(written);
 }
 
 impl Drop for KernelWrite {
@@ -5781,6 +5798,47 @@ mod tests {
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
         drop_views(section, &[guarded, other], SIZE);
+    }
+
+    #[test]
+    fn completed_section_alias_writes_preserve_guards_and_unrelated_revisions() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use windows_sys::Win32::System::Memory::{
+            FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile, VirtualQuery,
+        };
+        const SIZE: usize = 2 * BLOCK;
+        let (section, at, alias) = two_views(SIZE);
+        // SAFETY: a runtime-owned third view, outside the title's alias map.
+        // Its writes bypass the title views' protection, as DirectStorage's do.
+        let own = unsafe { MapViewOfFile(section as _, FILE_MAP_WRITE, 0, 0, SIZE) };
+        assert!(!own.Value.is_null());
+        writes(at, at + SIZE, true).unwrap();
+        let before = published_revision(at, BLOCK).unwrap();
+        let unrelated = published_revision(at + BLOCK, BLOCK).unwrap();
+        let protection = |address: usize| {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            assert_ne!(unsafe { VirtualQuery(address as _, &mut info, std::mem::size_of_val(&info)) }, 0);
+            info.Protect
+        };
+        assert_eq!(protection(at), PAGE_READONLY);
+        assert_eq!(protection(alias), PAGE_READONLY);
+        unsafe { own.Value.cast::<u8>().add(8).write(73) };
+        title_memory_aliases_written(&[(at + 8, 1), (alias + 8, 1)]);
+        assert!(published_revision(at, BLOCK).is_none(), "old texture proof must expire");
+        assert_eq!(published_revision(at + BLOCK, BLOCK), Some(unrelated));
+        assert_eq!(protection(at), PAGE_READONLY, "completion must not open the title view");
+        assert_eq!(protection(alias), PAGE_READONLY, "nor another title alias");
+        writes(at, at + BLOCK, true).unwrap();
+        let refreshed = published_revision(at, BLOCK).unwrap();
+        assert_ne!(refreshed, before);
+        assert_eq!(unsafe { (at as *const u8).add(8).read() }, 73);
+        // A later native CPU store must still fault and expire both views.
+        unsafe { (&*((alias + 8) as *const AtomicU8)).fetch_add(1, Ordering::SeqCst) };
+        assert!(published_revision(at, BLOCK).is_none());
+        assert!(published_revision(alias, BLOCK).is_none());
+        assert_eq!(published_revision(at + BLOCK, BLOCK), Some(unrelated));
+        unsafe { assert_ne!(UnmapViewOfFile(own), 0) };
+        drop_views(section, &[at, alias], SIZE);
     }
 
     #[test]

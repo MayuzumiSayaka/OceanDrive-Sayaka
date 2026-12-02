@@ -60,6 +60,13 @@ resource loading or eliminate its original backing.
   crossed chunk boundaries. An independent parser confirmed complete gap-free
   per-texture coverage, record bounds, referenced DDS files and matching geometry.
   Generated validation payloads are not part of the source distribution.
+  Stream completion now distinguishes writes through runtime-owned section views
+  from writes through title addresses. The former publish exact shown ranges while
+  preserving title write protection, rather than opening whole guarded blocks
+  after data has already arrived. This is needed to retain provenance across
+  independently completed chunks without hiding later native stores. A live
+  provenance receiver still needs complete recipe assembly, bounded metadata,
+  cancellation when guard coverage is opened, and remap/alias lifetime handling.
   It is disabled by default until useful coverage and net live savings are shown.
   Bridge validation: 89 tests passed (five unrelated reference/benchmark tests
   were ignored). The native-row test covers exact source/layout selection,

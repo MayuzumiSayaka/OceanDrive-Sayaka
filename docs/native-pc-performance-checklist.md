@@ -70,10 +70,15 @@ runtime handling; static conversion must not bake in changing values.
 - [ ] **4. Load converted assets directly.**
   - Offline conversions now emit bounded, versioned decoded-chunk-to-texture
     provenance records, including cross-chunk coverage and exact layout/DDS keys.
-    The runtime still needs to publish these identities at DirectStorage
-    completion, expire them on CPU/GPU writes and remaps, and consume them before
-    making a tiled snapshot. This metadata alone does not eliminate source reads.
-    Validation: 11 relevant tests passed. Eight installed assets produced 25
+    Runtime publication now assembles matched decoded chunks across completed
+    requests and mapped aliases, before reporting completion. Known writes,
+    opened guard scope, remaps and unclassified writes expire affected evidence.
+    Full, guarded 2D/array chains can read DDS rows before making a tiled snapshot;
+    incomplete/untracked cases retain the old path. Candidate metadata is bounded
+    and retains no payload or title allocation. The upload carries a guarded
+    revision instead of requiring a source digest. The original stream decode
+    and backing remain; skipping them and adapting CPU consumers are still open.
+    Offline-index validation: 11 relevant tests passed. Eight installed assets produced 25
     source segments (seven textures crossed chunks); independent parsing verified
     complete coverage, bounds and DDS references. No gameplay gain is claimed.
   - Streaming producer correction: completed writes through runtime-owned section
@@ -81,15 +86,22 @@ runtime handling; static conversion must not bake in changing values.
     without opening the title aliases' CPU write guards. Changed source proofs
     expire; later native CPU stores still fault. Raw writes through title virtual
     addresses retain their required kernel-write handling. Direct provenance
-    publication/consumption remains open; this fixes its write-tracking prerequisite.
+    publication/consumption now uses these preserved guards.
     Validation: 50 write-tracking tests, 18 DirectStorage tests and three physical
     page tests passed (one existing benchmark ignored). The regression uses a
     third writable section view, confirms both title aliases remain read-only,
     preserves an untouched block's proof and observes a later native atomic store.
     Live fault/reprotection counts and frame-time savings remain unmeasured.
-  - Current: opt-in preconverted DDS rows can bypass detiling after an exact
-    source/layout match. This still reads Xbox source memory; it does not yet
-    redirect the original loading request or eliminate duplicate backing.
+  - Runtime validation: 126 tests passed, eight existing measurement/reference
+    cases ignored. The isolated streamed-source fixture uploads every mip from
+    DDS with zero tiled snapshot bytes and no source digest, then observes a
+    native write through another alias and falls back to the changed source.
+    Interval coverage is checked against an independent byte oracle; metadata
+    eviction retires tokens. Completion retains the actual written sections
+    through publication instead of resolving page numbers a second time.
+  - Current: opt-in preconverted DDS rows can bypass snapshot/hash/detiling using
+    complete streamed provenance, or bypass detiling after an exact source match.
+    Original decompression/backing remain; duplicate backing is not eliminated.
   - Redirect supported loading requests to the converted package while preserving
     the game's identifiers, metadata, streaming behavior and range semantics.
   - Acceptance: loading creates PC-ready resources without first constructing

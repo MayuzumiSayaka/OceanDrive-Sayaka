@@ -968,9 +968,11 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
-    let Some(runs) = runs(pages, offset, data.len()) else {
-        return false;
-    };
+    write_physical_owned(pages, offset, data).is_some()
+}
+
+pub(crate) fn write_physical_owned(pages: &[usize], offset: usize, data: &[u8]) -> Option<WrittenPages> {
+    let runs = runs(pages, offset, data.len())?;
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
@@ -979,14 +981,19 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             // holds; the title's other uses of them race as on the console.
             unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
         } else {
-            let Some(mut view) = View::map(slice, *n) else {
-                return false;
-            };
+            let mut view = View::map(slice, *n)?;
             view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
         }
         (within, done) = (0, done + k);
     }
-    true
+    Some(WrittenPages { runs, within: offset % PAGE })
+}
+
+/// The physical section slices actually written, retained until publication.
+/// A recycled page number must never attribute these bytes to its new owner.
+pub(crate) struct WrittenPages {
+    runs: Vec<(Slice, usize)>,
+    within: usize,
 }
 
 /// Bytes `[offset, offset + len)` of physical pages, writable in place
@@ -994,6 +1001,7 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
 /// would then copy.
 pub(crate) struct PageWindow {
     view: Window,
+    written: WrittenPages,
     within: usize,
     len: usize,
 }
@@ -1005,6 +1013,10 @@ enum Window {
 }
 
 impl PageWindow {
+    pub(crate) fn publish_converted(&self, source: &victory_gpu::DecodedTextureSource, bytes: usize) {
+        self.written.publish_converted(source, bytes);
+    }
+
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         let (within, len) = (self.within, self.len);
         match &mut self.view {
@@ -1033,6 +1045,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     };
     Some(PageWindow {
         view,
+        written: WrittenPages { runs, within: offset % PAGE },
         within: offset % PAGE,
         len,
     })
@@ -1077,6 +1090,32 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
         }
     }
     runs
+}
+
+impl WrittenPages {
+    /// Snapshot aliases of the written slices, then release SHOWN before the
+    /// GPU mapping lease. The retained sections make handle identity stable.
+    pub(crate) fn publish_converted(&self, source: &victory_gpu::DecodedTextureSource, len: usize) {
+        let mut parts = Vec::new();
+        {
+            let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            let (mut within, mut done) = (self.within, 0);
+            for (first, count) in &self.runs {
+                for i in 0..*count {
+                    if done == len { break; }
+                    let slice = Slice { section: first.section.clone(), index: first.index + i };
+                    let bytes = (PAGE - within).min(len - done);
+                    for (at, _) in shown.at(&slice) {
+                        parts.push(victory_gpu::ConvertedSourcePart { address: at + within, bytes,
+                            source_offset: done, section: slice.section.handle as usize,
+                            section_offset: (slice.index * PAGE + within) as u64 });
+                    }
+                    (within, done) = (0, done + bytes);
+                }
+            }
+        }
+        source.publish(&parts);
+    }
 }
 
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
@@ -4427,6 +4466,21 @@ mod tests {
         assert!(!busy_after(true, ms(5), ms(4000)));
     }
 
+    #[test]
+    fn completed_writes_retain_the_actual_sections_after_page_numbers_are_freed() {
+        let (a, b) = (allocate(1), allocate(1));
+        let pages = [a[0], b[0]];
+        let written = write_physical_owned(&pages, PAGE - 3, &[1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(written.runs.len(), 2);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert!(runs(&pages, PAGE - 3, 6).is_none());
+        for ((slice, _), (offset, expected)) in written.runs.iter().zip([(PAGE - 3, [1u8, 2, 3]), (0, [4, 5, 6])]) {
+            let at = slice.section.window(slice.index, 1).unwrap();
+            // SAFETY: the completion owns these committed section slices even
+            // though no physical page number refers to them any longer.
+            assert_eq!(unsafe { std::slice::from_raw_parts((at + offset) as *const u8, 3) }, expected);
+        }
+    }
     #[test]
     fn page_windows_cover_one_run_in_place() {
         let (a, b) = (allocate(3), allocate(1));

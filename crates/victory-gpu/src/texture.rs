@@ -16,7 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
-mod converted;
+pub(crate) mod converted;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -1708,6 +1708,18 @@ impl Staging {
             last.guarded = guarded;
             return 0;
         }
+        if !self.on_demand && self.first == 0 && size as u64 == self.layout.size
+            && let Some((mut rows, revision)) = converted::Rows::from_source(&self.layout.desc, start, size)
+            && self.fill_converted_rows(&mut rows)
+        {
+            if let Some(Fingerprint::Uploading(upload)) = &self.upload_evidence { upload.record_revision(revision); }
+            last.hash = None;
+            last.guarded = Some(GuardedSnapshot::Whole(revision));
+            last.partial = None;
+            converted::DIRECT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            converted::DIRECT[1].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
+            return 0; // No Xbox snapshot, content hash or detile was performed.
+        }
         if !alone && guarded.is_none()
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false))
         {
@@ -2239,6 +2251,22 @@ impl Staging {
         }).collect()
     }
 
+    fn fill_converted_rows(&self, converted: &mut converted::Rows) -> bool {
+        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            let (mip, slice) = self.part(i);
+            let pitch = footprint.Footprint.RowPitch as usize;
+            let len = (pitch * rows as usize * footprint.Footprint.Depth as usize)
+                .min(self.bytes.saturating_sub(footprint.Offset) as usize);
+            // SAFETY: this footprint is within the mapped staging allocation;
+            // refresh's last lock excludes concurrent staging writers.
+            let linear = unsafe { std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len) };
+            if !converted.copy(mip, slice, linear, pitch) { return false; }
+        }
+        self.pending_parts.lock().unwrap_or_else(|e| e.into_inner()).fill(true);
+        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     fn detile_parts(&self, tiled: &[u8], hash: Option<Digest>, changed: Option<&[bool]>) {
         let mut pending = self.pending_parts.lock().unwrap_or_else(|e| e.into_inner());
         if changed.is_none_or(|parts| parts.iter().any(|&part| part)) {
@@ -2350,7 +2378,7 @@ impl Staging {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct UploadSample(std::sync::atomic::AtomicU64);
+pub(crate) struct UploadSample(std::sync::atomic::AtomicU64, Mutex<Option<crate::watch::PublishedRevision>>);
 
 impl PartialEq for UploadSample {
     fn eq(&self, other: &Self) -> bool {
@@ -2361,7 +2389,8 @@ impl PartialEq for UploadSample {
 impl Eq for UploadSample {}
 
 impl UploadSample {
-    const ABANDONED: u64 = 2; // completed samples are always odd
+    const ABANDONED: u64 = 2; // completed byte-digest samples are always odd
+    const GUARDED: u64 = 4;
 
     fn abandon(&self) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
@@ -2370,6 +2399,16 @@ impl UploadSample {
 
     fn record_digest(&self, digest: Digest) {
         self.0.store(digest.fingerprint(), std::sync::atomic::Ordering::Release);
+    }
+
+    fn record_revision(&self, revision: crate::watch::PublishedRevision) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(revision);
+        self.0.store(Self::GUARDED, std::sync::atomic::Ordering::Release);
+    }
+
+    fn revision(&self) -> Option<crate::watch::PublishedRevision> {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) != Self::GUARDED { return None; }
+        *self.1.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self) -> Option<u64> {
@@ -2440,7 +2479,13 @@ impl Fingerprint {
             Self::Revision(SampleRevision::Sparse(before)) => {
                 return (crate::watch::sparse_revision(start, bytes) == Some(*before)).then(|| self.clone());
             }
-            Self::Uploading(upload) => upload.get()?,
+            Self::Uploading(upload) => {
+                if let Some(before) = upload.revision() {
+                    return (crate::watch::published_revision(start, bytes) == Some(before))
+                        .then_some(Self::Revision(SampleRevision::Guarded(before)));
+                }
+                upload.get()?
+            }
             Self::Sample(before) => *before,
         };
         // Take the proof before comparing to the upload's actual bytes.

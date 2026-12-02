@@ -1670,6 +1670,7 @@ fn into_destination(
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out);
+        let converted = filled.as_ref().ok().and_then(|&n| victory_gpu::decoded_texture_source(&out[..n]));
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
@@ -1683,6 +1684,9 @@ fn into_destination(
             && let Some(timing) = STREAM_TIMING.get()
         {
             victory_gpu::stream_bytes_ready(request.destination as usize, bytes, timing);
+        }
+        if let (Some(source), Ok(n)) = (converted, &filled) {
+            source.publish_virtual(request.destination as usize, *n);
         }
         return filled.map(drop);
     }
@@ -1723,11 +1727,16 @@ fn into_pages(
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
         let filled = fill(window.bytes());
+        let converted = filled.as_ref().ok().and_then(|&n| victory_gpu::decoded_texture_source(&window.bytes()[..n]));
         super::xmem::pages_written(pages, offset, len, filled.as_ref().ok().copied().zip(STREAM_TIMING.get()));
+        if let (Some(source), Ok(n)) = (converted, &filled) {
+            window.publish_converted(&source, *n);
+        }
         return filled.map(drop);
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
+    let converted = victory_gpu::decoded_texture_source(&data[..n]);
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
@@ -1736,15 +1745,18 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut written = super::xmem::write_physical_owned(pages, offset, &data[..n]);
     let mut tries = 0;
-    while !written && tries < retries {
+    while written.is_none() && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+        written = super::xmem::write_physical_owned(pages, offset, &data[..n]);
     }
-    if written {
+    if let Some(written) = written {
         super::xmem::pages_written(pages, offset, n, Some(n).zip(STREAM_TIMING.get()));
+        if let Some(source) = converted {
+            written.publish_converted(&source, n);
+        }
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }

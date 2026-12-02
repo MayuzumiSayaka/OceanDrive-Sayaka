@@ -52,9 +52,12 @@ resource loading or eliminate its original backing.
   Only its last hash and at most 16,386 source records for the current texture
   are retained; index output streams to disk. Flushes must succeed before the
   conversion's completion marker is written. No source paths or process pointers
-  enter this index. This is the on-disk provenance contract; DirectStorage
-  publication, live write/remap invalidation and direct first-load integration
-  remain to be implemented. The existing runtime does not consume the index yet.
+  enter this index. The opt-in runtime now consumes this index at DirectStorage
+  completion. It hashes each decoded chunk once, retains metadata only and
+  assembles complete texture coverage across requests and shown aliases. Matching
+  destinations acquire guards before completion is reported. Snapshots of shown
+  mappings are validated against the retained section identity under the mapping
+  lease, after physical-table/shown-view locks have been released.
   Index validation passed 11 format/reader/converter tests. An installed-store
   conversion produced eight DDS assets and 25 source segments; seven textures
   crossed chunk boundaries. An independent parser confirmed complete gap-free
@@ -64,10 +67,28 @@ resource loading or eliminate its original backing.
   from writes through title addresses. The former publish exact shown ranges while
   preserving title write protection, rather than opening whole guarded blocks
   after data has already arrived. This is needed to retain provenance across
-  independently completed chunks without hiding later native stores. A live
-  provenance receiver still needs complete recipe assembly, bounded metadata,
-  cancellation when guard coverage is opened, and remap/alias lifetime handling.
+  independently completed chunks without hiding later native stores. The live
+  receiver cancels overlapping claims on known writes, cancels guard scope when
+  it is opened, and cancels remapped/unclassified state. Retired source-owner
+  tokens cannot be replaced by new guards at a reused address. Index metadata is
+  capped at 32 MiB; candidate/interval/page-reference caches are bounded and old
+  vector capacity is released after coalescing/retirement. There are no payload
+  snapshots or title-allocation owners in that cache.
+  A complete, guarded, full-chain 2D/array texture can now upload directly from
+  DDS rows without reading, hashing or detiling its tiled source again. Upload
+  evidence carries the pre-read guard revision rather than inventing a source
+  digest. Missing files, incomplete recipes, untracked destinations and streamed
+  prefixes keep the existing path. The game still receives decoded original
+  bytes: skipping that decompression, adapting CPU consumers and releasing that
+  original backing remain open. This is not yet the final direct-load acceptance.
   It is disabled by default until useful coverage and net live savings are shown.
+  Runtime validation: 126 checks passed; eight existing measurement/reference
+  cases were ignored. A section-backed, cross-chunk fixture uploads and compares
+  every mip directly from DDS with zero tiled snapshot bytes, then detects a CPU
+  mutation through another alias and falls back. Coverage mutations match an
+  independent byte oracle, and eviction retires outstanding tokens. Physical
+  write completion retains its actual section slices through alias publication;
+  freeing their page numbers does not replace the written data with a new lookup.
   Bridge validation: 89 tests passed (five unrelated reference/benchmark tests
   were ignored). The native-row test covers exact source/layout selection,
   padded host rows, invalid subresources and short destination spans. A real

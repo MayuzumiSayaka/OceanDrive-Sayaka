@@ -1033,6 +1033,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
 /// Publish it where the write occurs rather than accepting old guard proofs
 /// or making every reader compare a separate verification generation.
 pub(crate) fn wrote_unknown() {
+    crate::texture::converted::provenance::invalidate_all();
     let pages: Vec<_> = {
         let g = guards();
         g.protected.range(0..usize::MAX).chain(g.held.range(0..usize::MAX)).collect()
@@ -1869,6 +1870,7 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// ordinary initial rechecks still apply to samples handed out meanwhile.
 fn fault_written(block: usize) {
     let at = block * BLOCK;
+    crate::texture::converted::provenance::invalidate(at, BLOCK);
     if !native_private(at, BLOCK) && hold_private_watched(at, BLOCK).is_none()
         && !matches!(crate::inplace::cover(at, BLOCK), crate::inplace::Cover::Run(..) | crate::inplace::Cover::Scattered)
     {
@@ -1877,6 +1879,7 @@ fn fault_written(block: usize) {
     }
     crate::descriptor::host::remapped(at, BLOCK);
     crate::inplace::each_write_alias(at, at + BLOCK, |from, to| {
+        crate::texture::converted::provenance::invalidate(from, to - from);
         crate::descriptor::host::remapped(from, to - from);
     });
 }
@@ -2183,6 +2186,8 @@ pub(crate) fn mapping_revision(start: usize, end: usize) -> u64 {
 }
 
 fn mapping_changed(start: usize, len: usize) {
+    if len == 0 { crate::texture::converted::provenance::invalidate_all(); }
+    else { crate::texture::converted::provenance::invalidate(start, len); }
     MAPPING_REVISIONS.write().unwrap_or_else(|e| e.into_inner()).change(start, len);
     crate::shadow::backing_changed(start, len);
 }
@@ -3222,6 +3227,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         // SAFETY: as above.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
     }
+    crate::texture::converted::provenance::invalidate(block * BLOCK, BLOCK);
     PROTECTED.clear(block);
     false
 }
@@ -3285,6 +3291,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             note(g, block, block + 1);
             continue;
         }
+        crate::texture::converted::provenance::invalidate(block * BLOCK, BLOCK);
         PROTECTED.clear(block);
         if block >= uncommitted_until {
             uncommitted_until = uncommitted_end(block);
@@ -3338,6 +3345,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                 let other = other / BLOCK;
                 if one {
                     // Before the first can be written.
+                    crate::texture::converted::provenance::invalidate(other * BLOCK, BLOCK);
                     g.clean.remove(other);
                     PUBLISHED.clear(other);
                     continue;
@@ -3363,6 +3371,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
+        crate::texture::converted::provenance::invalidate(block * BLOCK, BLOCK);
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
@@ -3653,6 +3662,9 @@ pub fn title_memory_aliases_written(ranges: &[(usize, usize)]) {
 }
 
 fn aliased_write_ranges(written: impl Iterator<Item = (usize, usize)> + Clone) {
+    for (from, to) in written.clone() {
+        crate::texture::converted::provenance::invalidate(from, to - from);
+    }
     {
         let mut g = guards();
         for (from, to) in written.clone() {

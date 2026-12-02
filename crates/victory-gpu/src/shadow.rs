@@ -24,6 +24,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod snapshot;
+use snapshot::Snapshot;
+
 struct Copied {
     pages: Vec<u64>,
     /// Two ranges of title memory taken whole, the last one and the longest,
@@ -111,9 +114,9 @@ pub(crate) struct Shadow {
     flights: Mutex<Flights>,
     /// The copy's bytes before the submission ran, for the ranges its
     /// shaders write (`pending`), each at its offset in the copy: what the
-    /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
-    /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    /// GPU wrote differs. Addresses cover the whole copy, but backing is
+    /// committed only for declared ranges; only their bytes are set/read.
+    before: Mutex<Option<Snapshot>>,
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
@@ -1855,14 +1858,14 @@ mod relay_tests {
     }
 }
 
-/// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Completed snapshots kept for reuse, bounded by committed backing.
+static POOL: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
-fn pooled(n: usize) -> Vec<u8> {
+fn pooled(n: usize) -> Snapshot {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
     let fit = pool
@@ -1871,12 +1874,10 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
+    match fit {
         Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
-    v.clear();
-    v
+        None => Snapshot::new(n),
+    }
 }
 
 /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
@@ -1893,10 +1894,9 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
-fn give_back(v: Vec<u8>) {
+/// Returns a completed snapshot to the pool. Retention is bounded by entry
+/// count and committed backing, with smaller snapshots preferred under pressure.
+fn give_back(v: Snapshot) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     let gone = keep_snapshots(&mut pool, crate::residency::reclaim_idle_buffers());
@@ -1905,22 +1905,9 @@ fn give_back(v: Vec<u8>) {
     drop(gone);
 }
 
-fn keep_snapshots(pool: &mut Vec<Vec<u8>>, pressured: bool) -> Vec<Vec<u8>> {
+fn keep_snapshots(pool: &mut Vec<Snapshot>, pressured: bool) -> Vec<Snapshot> {
     let limit = if pressured { 128 << 20 } else { 512 << 20 };
-    if pressured {
-        pool.sort_by_key(Vec::capacity);
-    } else {
-        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    }
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if (pressured || kept > 0) && total > limit {
-            break;
-        }
-        kept += 1;
-    }
-    pool.split_off(kept)
+    snapshot::retain(pool, snapshots_kept(), limit, pressured)
 }
 
 /// Only buffers which have already been returned after copy-back.
@@ -1929,7 +1916,7 @@ pub(crate) fn trim_idle_snapshots() -> u64 {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         keep_snapshots(&mut pool, true)
     };
-    gone.iter().map(|v| v.capacity() as u64).sum()
+    gone.iter().map(|v| v.committed_bytes() as u64).sum()
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -2705,6 +2692,15 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    let (reserved, committed) = snapshot::totals();
+    let idle = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.committed_bytes() as u64).sum::<u64>();
+    tracing::info!(
+        "CPU buffer snapshots: {:.1} MiB reserved address space, {:.1} MiB committed backing ({:.1} MiB active, {:.1} MiB idle pool); not resident-RAM accounting",
+        reserved as f64 / (1 << 20) as f64,
+        committed as f64 / (1 << 20) as f64,
+        committed.saturating_sub(idle) as f64 / (1 << 20) as f64,
+        idle as f64 / (1 << 20) as f64,
+    );
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -4031,7 +4027,7 @@ pub(crate) fn let_go_idle() {
 
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
-/// buffers kept for reuse and the bytes they reserve.
+/// buffers kept for reuse and their committed backing bytes.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
@@ -4047,7 +4043,7 @@ pub(crate) fn memory() -> [u64; 6] {
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        (pool.len() as u64, pool.iter().map(|v| v.committed_bytes() as u64).sum::<u64>())
     };
     [
         LIVE[0].load(Ordering::Relaxed),
@@ -4422,6 +4418,7 @@ impl Shadow {
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
+        snapshot.prepare(&parts);
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
             // piece the part holds whole is current from now on; of a
@@ -5678,6 +5675,7 @@ impl Shadow {
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            snapshot.prepare(&[(from, to)]);
             // SAFETY: the snapshot's allocation holds the copy's length.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
         }
@@ -6080,7 +6078,7 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Snapshot::as_mut_ptr) else {
             return 0;
         };
         // SAFETY: inside the copy's mapping (checked above), which only the

@@ -87,6 +87,13 @@ runtime handling; static conversion must not bake in changing values.
     to need them. Preserve in-flight GPU work and required CPU access.
   - Current: some buffers share title storage; textures and other buffers still
     have separate representations. Upload snapshots remain for pending work.
+  - CPU references used to detect GPU buffer writes now reserve a stable virtual
+    address range and commit backing only for declared write ranges, rounded to
+    64 KiB. They no longer allocate full-buffer heap capacity. These references
+    remain necessary to distinguish GPU writes from concurrent CPU writes;
+    pending flights and landing workers retain ownership until copy-back ends.
+    Existing opt-in retained references keep their separate lifetime/budget.
+    This does not eliminate the original source or GPU buffer representation.
   - Heap reclamation: sparse-heap relocation now claims the selected allocation
     revision under the pool lock. Allocation/free/reuse invalidates an old
     selection; cancellation cannot change a replacement heap in a reused slot.
@@ -113,6 +120,18 @@ runtime handling; static conversion must not bake in changing values.
     and repeated sessions do not accumulate unnecessary memory.
   - Current: upload-ahead, memory reclamation and bounded texture draining exist;
     fragmentation and streaming stalls remain.
+  - Completed CPU buffer references now obey a strict committed-byte pool budget
+    (512 MiB normally, 128 MiB under pressure), plus the configured entry count.
+    Oversized entries are released without discarding smaller entries that fit.
+    Reserved virtual space, committed backing, and idle-pool commitment are
+    logged separately at the existing aggregate reporting interval; none is
+    presented as measured resident RAM. Live savings and FPS remain unmeasured.
+    Validation: 53 snapshot/copy-back checks and 30 refresh checks passed (five
+    existing benchmark cases ignored); the diagnostics runtime compilation check
+    passed. A 128 MiB synthetic reservation with two separated write ranges
+    committed only 128 KiB, left the gap reserved, and preserved pointer offsets
+    and bytes across repeated preparation. This is an allocator result, not a
+    measured reduction in the game's working set.
 
 - [ ] **8. Fix materialization and mapping-access stalls.**
   - Separate page preparation, mapping-lock acquisition, retries, alias draining

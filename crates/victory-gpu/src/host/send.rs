@@ -220,8 +220,15 @@ fn memory(host: &Host, size: u64, limit: u64) -> Option<Memory> {
     let minimum = (if crate::residency::reclaim_idle_buffers() { 1 << 20 } else { 8 << 20 }).min(limit);
     let size = size.max(minimum).next_power_of_two();
     POOL_STATS[4].fetch_max(size, Ordering::Relaxed);
-    if let Some(memory) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size) {
+    // A changing size class must not trigger native allocations while a
+    // suitable completed buffer is idle. Limit excess capacity to one size
+    // class and the current part limit; retain its actual size/lifetime.
+    if let Some(memory) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_fitting(size, size.saturating_mul(2).min(limit)) {
         POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+        if memory.size > size {
+            FIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+            FIT_STATS[1].fetch_add(memory.size - size, Ordering::Relaxed);
+        }
         return Some(memory);
     }
     POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -283,6 +290,9 @@ pub(super) static NATIVE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2
 pub(super) static TAKE_PARTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Pool hits/misses, allocated/evicted bytes, largest request, allocation us.
 pub(super) static POOL_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Reuse from the next size class, and excess capacity held by those leases.
+/// This is traffic per interval, not additional allocation or resident memory.
+pub(super) static FIT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// One copy's sends: its slice of the submission's runs, and its
 /// scatter pairs (where in the upload memory, how many).

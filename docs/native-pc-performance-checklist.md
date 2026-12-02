@@ -132,6 +132,21 @@ runtime handling; static conversion must not bake in changing values.
     committed only 128 KiB, left the gap reserved, and preserved pointer offsets
     and bytes across repeated preparation. This is an allocator result, not a
     measured reduction in the game's working set.
+  - Upload acquisition: the latest pre-change run spent 5.20 ms/frame acquiring
+    submission upload memory, including 5.19 ms in native allocation, despite
+    118 MiB idle in the upload pool. Exact-size-only reuse could churn between
+    size classes at its existing byte cap. Acquisition now prefers an exact
+    completed buffer, then the smallest completed buffer no more than twice
+    the requested capacity and no larger than the current part limit. It never
+    borrows an in-flight buffer or increases the pool's byte budget. Aggregate
+    counters report larger-class reuse and excess leased capacity, separately
+    from resident usage. Live allocation/frame-time improvement remains unmeasured.
+    Validation: five pool-retention/reuse tests and six upload tests passed;
+    two existing benchmarks were ignored. Coverage includes exact-size LIFO,
+    best-fit bounds, part limits, in-flight exclusion, GPU byte preservation,
+    and native/direct scatter equivalence. A synthetic 100-request alternating
+    size-class sequence incurred 100 allocations with exact-only reuse and zero
+    with fitted reuse after the same initial allocation and at the same byte cap.
 
 - [ ] **8. Fix materialization and mapping-access stalls.**
   - Separate page preparation, mapping-lock acquisition, retries, alias draining

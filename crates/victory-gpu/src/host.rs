@@ -2513,6 +2513,20 @@ impl<T> Spare<T> {
         Some(thing)
     }
 
+    /// Preserve exact-size LIFO reuse, then use the smallest completed
+    /// allocation within the caller's permitted capacity range.
+    fn take_fitting(&mut self, size: u64, largest: u64) -> Option<T> {
+        if let Some(thing) = self.take(size) {
+            return Some(thing);
+        }
+        let at = self.kept.iter().enumerate()
+            .filter(|&(_, &(_, bytes))| bytes > size && bytes <= largest)
+            .min_by_key(|&(_, &(_, bytes))| bytes).map(|(index, _)| index)?;
+        let (thing, bytes) = self.kept.remove(at);
+        self.bytes -= bytes;
+        Some(thing)
+    }
+
     /// Returns the largest idle objects first so small requests can keep
     /// reusing their fitted allocations. Callers drop these outside locks.
     fn trim_largest(&mut self, most: u64) -> Vec<(T, u64)> {
@@ -5135,6 +5149,11 @@ fn late_line(frames: f64) {
                 pool[4] as f64 / 1048576.0, pool[5] as f64 / (1000.0 * frames),
             );
             let layouts = send::LAYOUT_CACHE.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+            let fitted = send::FIT_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+            tracing::info!(
+                "submission upload size-class reuse per frame: {:.1} native allocations avoided using completed buffers, {:.2} MiB excess leased capacity (traffic, not resident usage)",
+                fitted[0] as f64 / frames, fitted[1] as f64 / (1048576.0 * frames),
+            );
             tracing::info!(reused = layouts[0], built = layouts[1], "submission upload layout cache");
             let parts = send::TAKE_PARTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / (1e6 * frames));
             tracing::info!(
@@ -14416,6 +14435,45 @@ mod spare {
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take_at_least(5), None);
         assert_eq!(spare.take_at_least(1), Some(1));
+    }
+
+    #[test]
+    fn fitted_spares_prefer_exact_lifo_then_smallest_completed_buffer() {
+        let mut spare = Spare::new();
+        for (thing, bytes) in [(1, 8), (2, 16), (3, 8), (4, 32)] {
+            assert_eq!(spare.give(thing, bytes, 64), None);
+        }
+        assert_eq!(spare.take_fitting(8, 16), Some(3));
+        assert_eq!(spare.take_fitting(8, 16), Some(1));
+        assert_eq!(spare.take_fitting(8, 16), Some(2));
+        assert_eq!(spare.bytes, 32);
+        assert_eq!(spare.take_fitting(8, 16), None, "do not consume a distant size class");
+        assert_eq!(spare.bytes, 32);
+        assert_eq!(spare.take_fitting(16, 16), None, "the part limit excludes larger buffers");
+        assert_eq!(spare.take(32), Some(4));
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn fitted_spares_avoid_alternating_class_churn_with_the_same_memory_budget() {
+        let misses = |fitted: bool| {
+            let mut spare = Spare::new();
+            assert_eq!(spare.give(16, 16, 16), None);
+            let mut missed = 0;
+            for requested in [8, 16].into_iter().cycle().take(100) {
+                let memory = if fitted { spare.take_fitting(requested, requested * 2) } else { spare.take(requested) };
+                let memory = memory.unwrap_or_else(|| { missed += 1; requested });
+                assert!(memory >= requested && memory <= requested * 2);
+                assert!(!spare.kept.iter().any(|&(thing, _)| thing == memory), "the borrowed buffer is not reusable in flight");
+                spare.bytes += memory;
+                spare.kept.push((memory, memory));
+                spare.trim_oldest(16);
+                assert!(spare.bytes <= 16);
+            }
+            missed
+        };
+        assert_eq!(misses(false), 100);
+        assert_eq!(misses(true), 0);
     }
 }
 

@@ -1,0 +1,168 @@
+# Ocean Drive native PC performance checklist
+
+## Objective
+
+Complete this checklist to reduce gameplay-time graphics adaptation, CPU submission
+cost, stutters, RAM use and VRAM use. Make PC-compatible resources authoritative
+where possible instead of keeping an Xbox representation and a PC representation
+of the same data. Eliminate avoidable duplicate backing, stale caches and staging
+retention. Do not interpret a second virtual mapping of the same physical pages
+as a second physical copy.
+
+This is an implementation and validation goal, not a claim that a complete binary
+conversion has already been demonstrated. The latest capture established no
+meaningful overall FPS improvement. Runtime-generated data still needs correct
+runtime handling; static conversion must not bake in changing values.
+
+## Completion rules
+
+- Check an item only after its implementation and acceptance conditions are met.
+- Preserve existing user changes, controls and graphics settings; make changes
+  non-destructively and retain a runnable comparison build.
+- Enforce freshness through write/remap producers and resource lifetimes. Do not
+  add redundant hot-path verification or delete required synchronization.
+- Validate gameplay gains using the same scene/route, settings, foreground state,
+  frame-generation state and cache state. Separate rendered and generated FPS.
+- Measure memory by category and lifetime. Count shared physical backing once;
+  distinguish resident usage, committed bytes, reserved heaps and reusable holes.
+- A cache hit, successful compilation or isolated microbenchmark is not proof of
+  a whole-game improvement. Keep experimental regressions disabled by default.
+- Keep raw traces and harness artifacts local and untracked. Record concise
+  results here or in progress notes, without committing evidence bundles.
+
+## Checklist
+
+- [ ] **1. Rewrite eligible graphics-command producers ahead of gameplay.**
+  - Inventory imported graphics entry points and binary routines that directly
+    construct Xbox command structures; identify arguments, callers and ownership.
+  - Implement and validate ahead-of-time patches/recompilation for identified
+    routines to issue compatible Windows operations.
+  - Acceptance: supported paths bypass their former runtime adaptation without
+    changing output or ordering; remaining paths and reasons are documented.
+  - Current: import interception exists; broader binary rewriting is proposed.
+
+- [ ] **2. Make resource representation Windows-compatible throughout.**
+  - Adapt handles, descriptors, GPU addresses, layouts and synchronization used
+    by rewritten producers and their consumers.
+  - Acceptance: affected paths directly consume PC resources, with no hidden
+    dependence on the retired Xbox representation.
+
+- [ ] **3. Convert eligible static assets offline.**
+  - Identify archive/index formats, compression, texture layouts, mesh layouts
+    and asset identifiers; build a reproducible converter and manifest.
+  - Validate converted bytes, mip chains, formats and geometry against source
+    semantics; preserve originals and write converted output separately.
+  - Acceptance: supported static assets are converted before play and do not
+    repeat their layout conversion while loading during gameplay.
+
+- [ ] **4. Load converted assets directly.**
+  - Redirect supported loading requests to the converted package while preserving
+    the game's identifiers, metadata, streaming behavior and range semantics.
+  - Acceptance: loading creates PC-ready resources without first constructing
+    a temporary Xbox-layout asset; fallback coverage is explicitly recorded.
+
+- [ ] **5. Eliminate avoidable Xbox/PC duplicate memory.**
+  - Inventory source backing, CPU mirrors, device-local copies, converted
+    textures, staging, snapshots, readbacks, caches and in-flight retention.
+  - Use one authoritative backing for each supported resource; extend sharing
+    where valid and release redundant source data after conversion/upload.
+  - Give every remaining copy an explicit purpose, owner and release condition.
+  - Acceptance: measured RAM/VRAM accounting shows eliminated duplication;
+    resources do not retain both representations merely because the port used
+    to need them. Preserve in-flight GPU work and required CPU access.
+  - Current: some buffers share title storage; textures and other buffers still
+    have separate representations. Upload snapshots remain for pending work.
+
+- [ ] **6. Adapt CPU reads and writes of converted resources.**
+  - Trace CPU consumers, mutations, aliases and remaps that assume Xbox layouts.
+  - Patch those accesses or provide an explicit compatible representation with
+    a bounded lifetime, instead of retaining unrestricted duplicate backing.
+  - Acceptance: source removal remains correct across CPU access, updates,
+    streaming, address reuse and resource release.
+
+- [ ] **7. Bound streaming/upload memory and prepare resources early.**
+  - Schedule conversion/upload as data becomes ready, with bounded staging and
+    residency budgets; release idle allocations after their actual last use.
+  - Reclaim sparse texture heaps and prevent cache/snapshot growth over long
+    driving sessions. Cache capacity must not be treated as released VRAM.
+  - Acceptance: same-route captures show read-to-first-usable-draw latency and
+    RAM/VRAM high-water marks; retained allocations have justified lifetimes
+    and repeated sessions do not accumulate unnecessary memory.
+  - Current: upload-ahead, memory reclamation and bounded texture draining exist;
+    fragmentation and streaming stalls remain.
+
+- [ ] **8. Fix materialization and mapping-access stalls.**
+  - Separate page preparation, mapping-lock acquisition, retries, alias draining
+    and copying in the current combined timer; identify the actual wait owner.
+  - Remove avoidable blocking/repeated work at its producer while preserving
+    mapping stability for active CPU/GPU operations.
+  - Acceptance: reproduce and reduce the measured waits without lost writes,
+    stale aliases or new correctness failures.
+  - Latest evidence: combined phase averaged 4.13 ms per rendered frame and one
+    operation reached 118 ms; its timer does not isolate lock waiting alone.
+
+- [ ] **9. Reduce descriptor synchronization work.**
+  - Record exact descriptor writes where producers expose them and process only
+    affected records. Retain dirty-subpage comparisons for unknown raw stores.
+  - Acceptance: fewer records inspected and lower synchronization time in the
+    same workload, including direct writes, descriptor copies and remaps.
+  - [x] Reuse per-worker scan scratch and hoist immutable frame policy.
+  - Current: broad raw-write comparisons remain; exact-record producer coverage
+    has not been established.
+
+- [ ] **10. Avoid unnecessary unchanged-buffer refresh jobs.**
+  - Reuse valid read/refresh proofs until a relevant CPU/GPU write or remap;
+    avoid creating or scheduling work that its producer already knows is moot.
+  - Acceptance: preserve mixed/overlapping writes, aliases and remaps while
+    reducing actual preparation time in representative workloads.
+  - Current: batched journals and compiled refresh plans exist. Aggressive
+    early filtering is optional because mixed-write microbenchmarks regressed.
+
+- [ ] **11. Prepare shaders and complete pipeline signatures before use.**
+  - Audit existing translation caches, recorded-pipeline warm-up, startup reuse
+    and discovery of new pipeline combinations; fix demonstrated gaps.
+  - Acceptance: discovered signatures persist and warm correctly across runs;
+    first-use misses and compilation stalls are measured and explained.
+  - Current: content-keyed shader caches, pipeline libraries, startup reuse and
+    background persistence already exist. New runtime states can still miss.
+
+- [ ] **12. Precompute/cache reusable calculations with bounded memory.**
+  - Audit immutable layouts, command-list dependencies, descriptor metadata,
+    upload/scatter geometry and repeated calculations throughout these paths.
+  - Cache metadata only where keys fully describe it; retain current payloads,
+    addresses, mappings, resource ownership and fence dependencies.
+  - Acceptance: demonstrate useful live hit rates and net preparation savings;
+    remove or adjust caches that cost more than they save or retain needless RAM.
+  - [x] Cache immutable console texture-layout metadata (64 entries per thread).
+  - [x] Cache upload layout geometry (four bounded entries per thread).
+  - [x] Document existing precomputation and remaining opportunities in
+    `docs/nvidia-performance.md`.
+  - Current: upload-layout reuse was only 4.8% in the latest run. Synthetic gains
+    have not produced a measurable whole-game FPS improvement.
+
+- [x] **13. Restore Streamline presentation bookkeeping.**
+  - DLSS without frame generation uses the existing presentation proxy by
+    default; the FG path retains its own presentation handling.
+  - Validation: the GPU smoke check completed 120 upscales/presents, and the
+    subsequent game run reported the proxy active with no missing-presentation
+    error. This does not establish that all driver/runtime memory is reclaimed.
+
+## Final acceptance
+
+- [ ] Complete every open item above and document any remaining necessary
+  runtime adaptation and copies, including why they cannot be removed.
+- [ ] Establish a controlled rendered-FPS/frame-time comparison, including tail
+  latency during driving and streaming, rather than attributing scene changes
+  or generated frames to an optimization.
+- [ ] Establish RAM/VRAM reductions with category accounting and long-session
+  stability; no avoidable dual Xbox/PC resource representation remains in
+  the converted paths.
+- [ ] Build a runnable local package with source, runtime dependencies and
+  preserved settings; leave commits ready for review without merging/publishing
+  unless separately authorized.
+
+## Starting priority
+
+Fix the measured materialization/mapping stalls and memory pressure, trace
+write producers, then develop offline conversion/direct loading for an asset
+class. Expand binary command rewriting together with its resource representation.

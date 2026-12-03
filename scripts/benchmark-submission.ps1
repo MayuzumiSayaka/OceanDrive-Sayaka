@@ -2,6 +2,7 @@ param(
     [string]$Baseline,
     [string]$OutputPath,
     [ValidateRange(0, 1000)][double]$MaxRegressionPercent = 15,
+    [ValidateRange(1, 128)][int]$Jobs = 8,
     [switch]$QueryExperiment
 )
 $ErrorActionPreference = 'Stop'
@@ -14,7 +15,7 @@ Push-Location $repo
 try {
     $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$($env:USERPROFILE)=~", "--remap-path-prefix=$repo=.", '-C', 'target-cpu=x86-64-v3') -join [char]31
     $env:VICTORY_LIGHT_REFRESH = '1'
-    $build = @(& cargo test --offline --locked --release -p victory-gpu --lib --no-run --message-format=json -j 8)
+    $build = @(& cargo test --offline --locked --release -p victory-gpu --lib --no-run --message-format=json --jobs $Jobs)
     if ($LASTEXITCODE -ne 0) { throw 'Benchmark compilation failed.' }
     $artifacts = @($build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'victory_gpu' -and $_.executable })
     $binary = $artifacts[-1].executable

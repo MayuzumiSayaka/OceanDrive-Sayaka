@@ -22,7 +22,7 @@ use crate::resource::PAGEABLE_IIDS;
 pub(crate) mod thin;
 
 #[cfg(windows)]
-pub use thin::{native_graphics_table_entry, native_indirect_entry, set_render_callsite_image};
+pub use thin::{native_compute_root_entries, native_direct_draw_entries, native_graphics_root_entries, native_graphics_table_entry, native_indirect_entry, set_render_callsite_image};
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -790,6 +790,32 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+#[cfg(windows)]
+impl Barrier {
+    fn prepared(mut self) -> Self {
+        if self.kind == 0 {
+            self.last = u64::from(crate::host::texture_state(self.last as u32));
+        }
+        self
+    }
+
+    fn words(self) -> [u64; 3] {
+        let barrier = self.prepared();
+        let payload = match barrier.kind {
+            0 => barrier.last,
+            1 => barrier.second,
+            _ => 0,
+        };
+        [u64::from(barrier.kind) | u64::from(barrier.flags) << 32, barrier.first as u64, payload]
+    }
+
+    fn from_words(words: &[u64]) -> Self {
+        let kind = words[0] as u32;
+        let (second, last) = if kind == 1 { (words[2], 0) } else { (0, words[2]) };
+        Self { kind, flags: (words[0] >> 32) as u32, first: words[1] as This, second, last }
+    }
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
@@ -805,14 +831,14 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
-            let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
+            let wanted = b.last as u32;
+            let (texture, before, after) = list.transition(b.first, wanted)?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(after),
             })
         }
         1 => Some(Barrier {
@@ -859,49 +885,58 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && !barriers.is_null()
-    {
-        if count > 0 {
-            with_state(this, |_, state| state.synced());
-        }
+    if count != 0 && !barriers.is_null() {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
-        if !host.is_empty() {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
-        }
+        prepared_barriers(this, barriers.iter().copied().map(Barrier::prepared));
     }
     0
+}
+
+#[cfg(windows)]
+fn prepared_barriers(this: This, barriers: impl ExactSizeIterator<Item = Barrier>) {
+    let count = barriers.len();
+    if count == 0 { return; }
+    let Some(list) = host_list(this) else { return };
+    with_state(this, |_, state| state.synced());
+    let mut host = crate::draw::Few::<Barrier, 13>::default();
+    let global_uav = |barrier: &Barrier| barrier.kind == 2 && barrier.flags == 0 && barrier.first.is_null();
+    let mut buffer_wait = false;
+    for barrier in barriers {
+        if let Some(mapped) = host_barrier(list, &barrier) {
+            if !global_uav(&mapped) || !host.last().is_some_and(global_uav) {
+                host.push(mapped);
+            }
+        } else if !buffer_wait && barrier.kind != 1 && !barrier.first.is_null() {
+            // Buffers use a global shader-write wait at the end of this call.
+            buffer_wait = crate::resource::buffer_bytes(barrier.first).is_some();
+        }
+    }
+    if buffer_wait {
+        if !host.last().is_some_and(global_uav) {
+            host.push(UAV_BARRIER);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+    }
+    if !host.is_empty() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+        // SAFETY: matching layout, borrowed pointers, open list and live resources.
+        let host = unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), host.len()) };
+        unsafe { list.list.ResourceBarrier(host) };
+    }
+}
+
+#[cfg(windows)]
+impl Default for Barrier {
+    fn default() -> Self { UAV_BARRIER }
 }
 
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
-    ensure_transition(list, list.transition(resource, state), state);
+    ensure_transition(list, list.transition(resource, state));
 }
 
 /// As [`ensure_state`], for a caller that already holds `copy`.
@@ -911,19 +946,17 @@ pub(crate) fn ensure_state_copy(
     copy: &std::sync::Arc<crate::resource::HostTexture>,
     state: u32,
 ) {
-    ensure_transition(list, list.transition_copy(copy, state), state);
+    ensure_transition(list, list.transition_copy(copy, state));
 }
 
 #[cfg(windows)]
 fn ensure_transition(
     list: &crate::host::HostList,
-    transition: Option<(&'static windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
-    state: u32,
+    transition: Option<(&'static windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32, u32)>,
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = transition {
-        let state = crate::host::legal_state(texture, state);
-        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+    if let Some((texture, before, after)) = transition {
+        let barrier = crate::host::transition(texture, State(before as i32), State(after as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
@@ -954,9 +987,9 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
-    let list = if list.shared_cpu_write(to as usize, len) {
-        cut_shared_write(this);
-        host_list(this).expect("host list after a shared-memory write boundary")
+    let list = if list.cpu_write_cuts_list(to as usize, len) {
+        cut_cpu_write(this);
+        host_list(this).expect("host list after a CPU memory write boundary")
     } else { list };
     if list.place_copy(to as usize, from as usize, len) {
         with_state(this, |_, state| state.copied());
@@ -965,11 +998,11 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     }
 }
 
-/// A CPU copy into shared storage must follow the preceding GPU readers.
+/// A CPU copy into shared or mapped storage follows preceding GPU readers.
 /// Close their recording before adding the write to a fresh submission part.
 #[cfg(windows)]
-fn cut_shared_write(this: This) {
-    let fresh = fresh_list().expect("host list for a shared-memory write boundary");
+fn cut_cpu_write(this: This) {
+    let fresh = fresh_list().expect("host list for a CPU memory write boundary");
     // SAFETY: the caller is recording this title list, on one thread.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let current = list.host.replace(fresh).expect("recording host list");
@@ -989,14 +1022,29 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
-        && let Some(from) = buffer_range(src, src_offset, len)
-    {
-        buffer_copy(this, list, to, from, len as usize);
+    if let Some(copy) = prepare_buffer_copy(dst, dst_offset, src, src_offset, len) {
+        prepared_buffer_copy(this, copy);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
+}
+
+/// Resolve the title buffer objects while the caller still owns them.
+/// These are virtual addresses; playback still orders writes and resolves
+/// current mappings and GPU backing at the copy's actual place.
+#[cfg(windows)]
+fn prepare_buffer_copy(dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) -> Option<[u64; 3]> {
+    if len == 0 { return None; }
+    let to = buffer_range(dst, dst_offset, len)?;
+    let from = buffer_range(src, src_offset, len)?;
+    Some([to as u64, from as u64, len])
+}
+
+#[cfg(windows)]
+fn prepared_buffer_copy(this: This, [to, from, len]: [u64; 3]) {
+    if let Some(list) = host_list(this) {
+        buffer_copy(this, list, to as *mut u8, from as *const u8, len as usize);
+    }
 }
 
 /// Whether one of two resources is a target in a stand-in format and the
@@ -1026,13 +1074,14 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             return;
         };
         crate::resource::copy_destination(dst);
-        if let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+        if let (Some(dst_copy), Some(src_copy)) = (
+            crate::resource::host_copy(dst),
+            crate::resource::host_copy(src),
         ) {
             if unlike(dst, src) {
                 return;
             }
+            let (to, from) = (&dst_copy.texture, &src_copy.texture);
             // Two title textures over the same memory have one host
             // texture between them: the copy would be of that texture onto
             // itself, which the host does not allow, and it would change
@@ -1046,15 +1095,15 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
-            if crate::texture::title_written(from) {
-                crate::texture::upload(list, src, from);
+            if crate::texture::title_written_flags(src_copy.flags()) {
+                crate::texture::upload_from_copy(list, src, 0, &src_copy);
             }
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
-            crate::texture::card_writes(list, dst, to, None);
+            crate::texture::card_writes(list, dst, &dst_copy, None);
             crate::texture::host_written(dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1068,8 +1117,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
-            ensure_state(list, dst, COPY_DEST);
-            ensure_state(list, src, COPY_SOURCE);
+            ensure_state_copy(list, &dst_copy, COPY_DEST);
+            ensure_state_copy(list, &src_copy, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
@@ -1099,9 +1148,63 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+#[cfg(windows)]
+const FOOTPRINT: u32 = 1;
+
+#[cfg(windows)]
+impl CopyLocation {
+    unsafe fn from_title(location: *const Self) -> Option<Self> {
+        if location.is_null() { return None; }
+        // SAFETY: the title passes an ABI location with the active union
+        // member initialized. Subresource locations contain just one DWORD.
+        unsafe {
+            let kind = (&raw const (*location).kind).read();
+            let footprint = &raw const (*location).footprint;
+            let footprint = match kind {
+                0 => crate::resource::PlacedFootprint::from_words([u64::from(footprint.cast::<u32>().read()), 0, 0, 0]),
+                FOOTPRINT => footprint.read(),
+                _ => return None,
+            };
+            Some(Self { resource: (&raw const (*location).resource).read(), kind, footprint })
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct PreparedReadback {
+    footprint: crate::resource::PlacedFootprint,
+    host_bytes: u64,
+    title_bytes: u64,
+    rows: [u64; 3],
+}
+
+#[cfg(windows)]
+struct PreparedTextureCopy {
+    dst: CopyLocation,
+    src: CopyLocation,
+    upload_bytes: Option<u64>,
+    readback: Option<PreparedReadback>,
+}
+
+#[cfg(windows)]
+impl PreparedTextureCopy {
+    unsafe fn from_title(dst: *const CopyLocation, src: *const CopyLocation) -> Option<Self> {
+        // SAFETY: caller supplies the two ABI locations.
+        let (dst, src) = unsafe { (CopyLocation::from_title(dst)?, CopyLocation::from_title(src)?) };
+        let upload_bytes = (src.kind == FOOTPRINT).then(|| src.footprint.bytes()).flatten();
+        let readback = if dst.kind == FOOTPRINT && src.kind != FOOTPRINT {
+            dst.footprint.host_rows().and_then(|(footprint, [host_bytes, row, rows, pitch])| {
+                let title_bytes = pitch.checked_mul(rows - 1)?.checked_add(row)?;
+                Some(PreparedReadback { footprint, host_bytes, title_bytes, rows: [row, rows, pitch] })
+            })
+        } else { None };
+        Some(Self { dst, src, upload_bytes, readback })
+    }
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
-/// buffer filled at submission. Texture to buffer (read back) is not done
-/// yet.
+/// buffer filled at submission. Texture readback lands after the list runs.
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -1113,19 +1216,26 @@ extern "system" fn copy_texture_region(
 ) {
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
-        use windows::core::Interface;
-        const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
-        let (Some(list), Some(&dst), Some(&src)) =
-            (host_list(this), unsafe { dst.as_ref() }, unsafe {
-                src.as_ref()
-            })
-        else {
-            return;
-        };
+        if let Some(copy) = unsafe { PreparedTextureCopy::from_title(dst, src) } {
+            copy_prepared_texture_region(this, [x, y, z], copy, source_box);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (this, dst, x, y, z, src, source_box);
+}
+
+#[cfg(windows)]
+fn copy_prepared_texture_region(this: This, [x, y, z]: [u32; 3], copy: PreparedTextureCopy, source_box: *const [u32; 6]) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BOX, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_COPY_LOCATION,
+    };
+    use windows::core::Interface;
+    let Some(list) = host_list(this) else { return };
+    let PreparedTextureCopy { dst, src, upload_bytes, readback } = copy;
+    {
         crate::resource::copy_destination(dst.resource);
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let Some(dst_copy) = crate::resource::host_copy(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1135,15 +1245,14 @@ extern "system" fn copy_texture_region(
             // before.
             static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let made = read_back(list, dst, x, y, z, src, source_box);
+            let made = read_back(list, dst, [x, y, z], src, readback, source_box);
             if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
                 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
                     return;
                 }
-                let source = crate::resource::host_resource(src.resource).map(|r| {
-                    // SAFETY: a live resource.
-                    let d = unsafe { r.GetDesc() };
+                let source = crate::resource::host_copy(src.resource).map(|copy| {
+                    let d = copy.upload_desc();
                     format!("{}x{} f{} mips {}", d.Width, d.Height, d.Format.0, d.MipLevels)
                 });
                 tracing::info!(
@@ -1153,68 +1262,67 @@ extern "system" fn copy_texture_region(
                     source_kind = src.kind,
                     destination_kind = dst.kind,
                     destination_offset = dst.footprint.offset,
-                    destination_bytes = ?dst.footprint.bytes(),
+                    destination_bytes = ?readback.map(|layout| layout.title_bytes),
                     "a texture to buffer copy (a read back)"
                 );
             }
             return;
         };
+        let to = &dst_copy.texture;
         if unlike(dst.resource, src.resource) {
             return;
         }
         let mut from = src;
-        // Both sides are the same subresource of one host texture (set below).
-        let mut same = false;
-        let _upload; // keeps the source alive while this call records it
+        let mut same_texture = false;
+        let mut same_subresource = false;
+        let mut upload = None; // keeps the source alive while this call records it
+        let mut placed_source = None;
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
-            let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
+            let (Some(host), Some(bytes)) = (crate::host::host(), upload_bytes) else {
                 return;
             };
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let buffer = match list.place_source(data as usize, bytes as usize) {
-                // What shaders wrote to it, at this place of the list.
-                Some(buffer) => buffer,
+            let (buffer, offset) = match list.place_source(data as usize, bytes as usize, true) {
+                Some((buffer, offset, direct)) => {
+                    placed_source = Some(direct);
+                    (buffer, offset)
+                }
                 None => {
-                    let Some((buffer, staging)) = list.upload(host, bytes) else {
+                    let Some(upload) = list.texture_copy_upload(host, data, bytes) else {
                         return;
                     };
-                    // The list owns this mapped D3D12 upload buffer. Wine can
-                    // report its address as MEM_FREE, so use the host-upload
-                    // path.
-                    list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
-                    buffer
+                    upload
                 }
             };
             from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = 0;
+            from.footprint.offset = offset;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
+                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + offset, bytes));
             }
-            _upload = buffer;
+            upload = Some(buffer);
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
+            let Some(src_copy) = crate::resource::host_copy(src.resource) else {
                 return;
             };
+            let texture = &src_copy.texture;
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
             // noted as before.
-            same = texture.as_raw() == to.as_raw()
-                && src.kind != FOOTPRINT
-                && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            same_texture = texture.as_raw() == to.as_raw() && dst.kind != FOOTPRINT;
+            same_subresource = same_texture && src.footprint.offset as u32 == dst.footprint.offset as u32;
             list.twin_use(src.resource, false, false);
-            if crate::texture::title_written(texture) {
-                crate::texture::upload(list, src.resource, texture);
+            if crate::texture::title_written_flags(src_copy.flags()) {
+                crate::texture::upload_from_copy(list, src.resource, 0, &src_copy);
             }
-            if !same {
-                ensure_state(list, src.resource, COPY_SOURCE);
+            if !same_texture {
+                ensure_state_copy(list, &src_copy, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
         }
@@ -1238,41 +1346,47 @@ extern "system" fn copy_texture_region(
             Ok("title") => 1,
             _ => 2,
         });
-        if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
+        if over != 0 && crate::texture::title_written_flags(dst_copy.flags()) && !crate::texture::host_wrote(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
             if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
                 if let Some(host) = crate::host::host() {
-                    ensure_state(list, dst.resource, COPY_DEST);
+                    ensure_state_copy(list, &dst_copy, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
                     crate::texture::zeros(list, host, to);
                 }
             } else {
-                crate::texture::upload(list, dst.resource, to);
+                crate::texture::upload_from_copy(list, dst.resource, 0, &dst_copy);
             }
             // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {
-                ensure_state(list, dst.resource, COPY_SOURCE);
+                ensure_state_copy(list, &dst_copy, COPY_SOURCE);
             }
         }
         // A destination made level by level gets the level's memory ahead
         // of this list (`crate::tiles`): the title's bake copies each level
         // of its result into a block-compressed texture of that kind, and
         // a copy into a level without memory is dropped.
-        crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
+        let dst_subresource = dst.footprint.offset as u32;
+        crate::texture::card_writes(list, dst.resource, &dst_copy, Some(dst_subresource));
         crate::texture::host_written(dst.resource);
-        if same {
+        if same_subresource {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        ensure_state(list, dst.resource, COPY_DEST);
+        if same_texture {
+            ensure_state_copy(list, &dst_copy, COPY_SOURCE);
+        } else {
+            ensure_state_copy(list, &dst_copy, COPY_DEST);
+        }
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
             let text = || {
-                // SAFETY: a live texture; the box is the title's or null.
-                let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
+                let d = dst_copy.upload_desc();
+                // SAFETY: the box is the title's or null.
+                let b = unsafe { host_box.map(|b| *b) };
                 format!(
                     "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
                     dst.resource,
@@ -1295,6 +1409,14 @@ extern "system" fn copy_texture_region(
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
+            // The list tracks a uniform texture state. Change only the
+            // destination subresource for this copy, then restore the uniform
+            // state before any other command can use the texture.
+            if same_texture {
+                list.list.ResourceBarrier(&[crate::host::transition_subresource(
+                    to, dst_subresource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
             list.list.CopyTextureRegion(
                 (&raw const to_location).cast(),
                 x,
@@ -1302,11 +1424,17 @@ extern "system" fn copy_texture_region(
                 z,
                 (&raw const from).cast(),
                 host_box,
-            )
+            );
+            if same_texture {
+                list.list.ResourceBarrier(&[crate::host::transition_subresource(
+                    to, dst_subresource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
         };
+        if let (Some(source), Some(direct)) = (upload, placed_source) {
+            list.finish_texture_source_read(&source, direct);
+        }
     }
-    #[cfg(not(windows))]
-    let _ = (this, dst, x, y, z, src, source_box);
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -1316,15 +1444,13 @@ extern "system" fn copy_texture_region(
 fn read_back(
     list: &crate::host::HostList,
     dst: CopyLocation,
-    x: u32,
-    y: u32,
-    z: u32,
+    [x, y, z]: [u32; 3],
     src: CopyLocation,
+    layout: Option<PreparedReadback>,
     source_box: *const [u32; 6],
 ) -> Result<(), &'static str> {
     use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
     use windows::core::Interface;
-    const FOOTPRINT: u32 = 1;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACK").is_none_or(|v| v != "0")) {
         return Err("switched off");
@@ -1336,19 +1462,18 @@ fn read_back(
         return Err("a destination corner other than the footprint's");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
-    // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
-    let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let PreparedReadback { footprint, host_bytes, title_bytes, rows: [row, rows, pitch] } = layout.ok_or("an unknown format")?;
+    let data = buffer_range(dst.resource, dst.footprint.offset, title_bytes).ok_or("a destination outside its buffer")?;
+    let source = crate::resource::host_copy(src.resource).ok_or("no host texture")?;
+    let texture = &source.texture;
+    let buffer = host.read_back_buffer(host_bytes).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
-    if crate::texture::title_written(texture) {
-        crate::texture::upload(list, src.resource, texture);
+    if crate::texture::title_written_flags(source.flags()) {
+        crate::texture::upload_from_copy(list, src.resource, 0, &source);
     }
-    ensure_state(list, src.resource, COPY_SOURCE);
+    ensure_state_copy(list, &source, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     let mut to = dst;
@@ -1397,9 +1522,9 @@ extern "system" fn resolve(
 ) {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
-        && let (Some(to), Some(from)) = (
-            { crate::resource::copy_destination(dst); crate::resource::host_resource(dst) },
-            crate::resource::host_resource(src),
+        && let (Some(dst_copy), Some(src_copy)) = (
+            { crate::resource::copy_destination(dst); crate::resource::host_copy(dst) },
+            crate::resource::host_copy(src),
         )
     {
         use windows::Win32::Foundation::RECT;
@@ -1413,19 +1538,20 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        let (to, from) = (&dst_copy.texture, &src_copy.texture);
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
-        crate::texture::card_writes(list, dst, to, Some(dst_sub));
-        ensure_state(list, dst, RESOLVE_DEST);
-        ensure_state(list, src, RESOLVE_SOURCE);
+        crate::texture::card_writes(list, dst, &dst_copy, Some(dst_sub));
+        ensure_state_copy(list, &dst_copy, RESOLVE_DEST);
+        ensure_state_copy(list, &src_copy, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
+            let (a, b) = (dst_copy.upload_desc(), src_copy.upload_desc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
@@ -1477,37 +1603,47 @@ extern "system" fn clear_rtv(
         else {
             return;
         };
-        let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
-            crate::host::host(),
-        ) else {
-            return;
-        };
         // SAFETY: the title passes four floats (null is tolerated).
-        let Some(color) = (unsafe { color.as_ref() }) else {
-            return;
-        };
-        let rects = (count > 0 && !rects.is_null()).then(|| {
-            // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-        });
-        const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(Some(texture), record.desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
-                    texture,
-                    State(before as i32),
-                    State(RENDER_TARGET as i32),
-                )]);
-            }
-            list.list.ClearRenderTargetView(rtv, color, rects);
-        }
+        let Some(color) = (unsafe { color.as_ref() }) else { return };
+        prepared_clear_rtv(list, record, color, clear_rects(rects, count));
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
+}
+
+#[cfg(windows)]
+fn clear_rects<'a>(rects: *const Rect, count: u32) -> Option<&'a [windows::Win32::Foundation::RECT]> {
+    (count > 0 && !rects.is_null()).then(|| {
+        // SAFETY: the caller supplies `count` rectangles in the host layout.
+        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+    })
+}
+
+#[cfg(windows)]
+fn prepared_clear_rtv(
+    list: &crate::host::HostList, record: crate::descriptor::RtvRecord, color: &[f32; 4],
+    rects: Option<&[windows::Win32::Foundation::RECT]>,
+) {
+    let (Some((texture, format)), Some(host)) = (
+        crate::resource::host_resource_and_format(record.resource),
+        crate::host::host(),
+    ) else {
+        return;
+    };
+    const RENDER_TARGET: u32 = 0x4;
+    let rtv = host.rtv_with_format(Some((texture, format)), record.desc(Some(format)).as_ref());
+    // SAFETY: an open list, a fresh view of a live texture.
+    unsafe {
+        if let Some((_, before, after)) = list.transition(record.resource, RENDER_TARGET) {
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+            list.list.ResourceBarrier(&[crate::host::transition(
+                texture,
+                State(before as i32),
+                State(after as i32),
+            )]);
+        }
+        list.list.ClearRenderTargetView(rtv, color, rects);
+    }
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -1528,33 +1664,45 @@ extern "system" fn clear_dsv(
         else {
             return;
         };
-        let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
-            crate::host::host(),
-        ) else {
-            return;
-        };
-        let rects = (count > 0 && !rects.is_null()).then(|| {
-            // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-        });
-        const DEPTH_WRITE: u32 = 0x10;
-        // A depth texture shaders also write: what they wrote, first (the
-        // clear may be of one slice or of some rectangles).
-        list.twin_use(record.resource, false, true);
-        ensure_state(list, record.resource, DEPTH_WRITE);
-        if crate::resource::depth_and_unordered(record.resource) {
-            crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
-        };
+        prepared_clear_dsv(list, record, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, clear_rects(rects, count));
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
+}
+
+#[cfg(windows)]
+fn prepared_clear_dsv(
+    list: &crate::host::HostList, record: crate::descriptor::RtvRecord,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS,
+    depth: f32, stencil: u8, rects: Option<&[windows::Win32::Foundation::RECT]>,
+) {
+    let (Some((texture, format)), Some(host)) = (
+        crate::resource::host_resource_and_format(record.resource),
+        crate::host::host(),
+    ) else {
+        return;
+    };
+    const DEPTH_WRITE: u32 = 0x10;
+    // A depth texture shaders also write: what they wrote, first (the
+    // clear may be of one slice or of some rectangles).
+    list.twin_use(record.resource, false, true);
+    ensure_state(list, record.resource, DEPTH_WRITE);
+    if crate::resource::depth_and_unordered(record.resource) {
+        crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let dsv = host.dsv(texture, record.depth_desc(format).as_ref());
+    // SAFETY: an open list, a fresh view of a live texture.
+    unsafe { list.list.ClearDepthStencilView(dsv, flags, depth, stencil, rects) };
+}
+
+#[cfg(windows)]
+fn target_record(handle: u64) -> Option<crate::descriptor::RtvRecord> {
+    let view = crate::descriptor::rtv_record(handle);
+    if view.is_none() {
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| tracing::warn!(handle = format_args!("{handle:#x}"), "render target without a recorded view"));
+    }
+    view
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
@@ -1566,9 +1714,9 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
-        let list = if list.shared_cpu_write(dst as usize, len) {
-            cut_shared_write(this);
-            host_list(this).expect("host list after a shared-memory write boundary")
+        let list = if list.cpu_write_cuts_list(dst as usize, len) {
+            cut_cpu_write(this);
+            host_list(this).expect("host list after a CPU memory write boundary")
         } else { list };
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
@@ -1678,8 +1826,8 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
-        with_state(this, |_, state| state.synced());
-        if let Some(list) = host_list(this) {
+        with_state(this, |list, state| {
+            state.synced();
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
             {
@@ -1703,7 +1851,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
             unsafe { list.list.ResourceBarrier(&[barrier]) };
-        }
+        });
     }
     let _ = (this, flags, control, address, size);
 }
@@ -1878,16 +2026,15 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+        // SAFETY: the title passes a handle or null.
+        let depth = crate::descriptor::dsv_record(unsafe { depth.as_ref() }.copied().unwrap_or(0));
+        if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            with_state(this, |list, s| s.set_targets(list, (0..u64::from(count)).map(|i| super::target_record(first + 128 * i)), depth));
         } else {
-            items(handles, count).to_vec()
-        };
-        // SAFETY: the title passes a handle or null.
-        let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+            with_state(this, |list, s| s.set_targets(list, items(handles, count).iter().copied().map(super::target_record), depth));
+        }
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2014,12 +2161,14 @@ extern "system" fn execute_indirect(
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
     #[cfg(windows)]
+    let prepared = crate::signature::cached_native(signature);
+    #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
-        let kind = crate::signature::execution_kind(*kind);
+        let kind = prepared.as_ref().map_or_else(|| crate::signature::execution_kind(*kind), |p| p.layout.kind);
         with_state_on(host_list_held(this), this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = s.execute_indirect(list, (kind, stride, max), address, counter, prepared);
         });
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -2251,28 +2400,95 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    if let Some((words, len)) = scoped_group_words(count, groups) {
+        emit_group_wait(this, &words[..len]);
+        return;
+    }
+    #[cfg(windows)]
+    if count != 0 { emit_group_wait(this, &[]); }
+    #[cfg(not(windows))]
+    let _ = (this, count, groups);
+}
+
+#[cfg(windows)]
+const SCOPED_GROUP_WORDS: usize = 32;
+
+#[cfg(windows)]
+fn scoped_group_words(count: u32, groups: *const u8) -> Option<([u64; SCOPED_GROUP_WORDS], usize)> {
+    #[repr(C)]
+    struct Group { kind: u32, count: u32, records: *const Record }
+    #[repr(C)]
+    struct Record { sync: [u32; 2], access: [u32; 2], resource: This, offset: u64, bytes: u64 }
+    const _: () = assert!(size_of::<Group>() == 16 && size_of::<Record>() == 40);
+    const UAV: u32 = 0x10;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if count == 0 || count > 8 || groups.is_null()
+        || !*ON.get_or_init(|| crate::switch::on("VICTORY_SCOPED_BUFFER_BARRIERS"))
+    {
+        return None;
+    }
+    // The title supplies this live group array for the duration of the call.
+    let mut words = [0; SCOPED_GROUP_WORDS];
+    let mut len = 0;
+    for i in 0..count as usize {
+        let group = unsafe { groups.cast::<Group>().add(i).read_unaligned() };
+        if group.kind != 2 || group.records.is_null() || group.count == 0
+            || group.count as usize > (SCOPED_GROUP_WORDS - len) / 4
+        {
+            return None;
+        }
+        for j in 0..group.count as usize {
+            let record = unsafe { group.records.add(j).read_unaligned() };
+            if record.access != [UAV, UAV] || record.offset != 0 || record.bytes != u64::MAX {
+                return None;
+            }
+            let (start, bytes) = crate::resource::private_barrier_buffer(record.resource)?;
+            let resource = record.resource as usize;
+            let shadow = crate::shadow::barrier_buffer(resource, start, bytes)?;
+            words[len..len + 4].copy_from_slice(&[resource as u64, start, bytes, shadow.id()]);
+            len += 4;
+        }
+    }
+    Some((words, len))
+}
+
+#[cfg(windows)]
+fn emit_group_wait(this: This, words: &[u64]) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if count > 0 {
+    #[cfg(feature = "diagnostics")]
+    {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
     }
-    #[cfg(windows)]
-    if count > 0
-        && let Some(list) = host_list(this)
-    {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    use windows::core::Interface;
+    let Some(list) = host_list(this) else { return };
+    with_state(this, |_, state| state.synced());
+    let mut host = [UAV_BARRIER; SCOPED_GROUP_WORDS / 4];
+    let mut len = 0;
+    for args in words.chunks_exact(4) {
+        let Some(shadow) = crate::shadow::barrier_buffer(args[0] as usize, args[1], args[2])
+            .filter(|shadow| shadow.id() == args[3]) else {
+            host[0] = UAV_BARRIER;
+            len = 0;
+            break;
+        };
+        list.keep(&shadow.buffer);
+        host[len] = Barrier { first: shadow.buffer.as_raw().cast_const().cast(), ..UAV_BARRIER };
+        len += 1;
     }
-    #[cfg(not(windows))]
-    let _ = (this, count);
+    if len != 0 {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!(buffers = len, "scoped buffer barrier first used"));
+    }
+    const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+    // SAFETY: matching layout, list ownership of every named buffer.
+    let host = unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), len.max(1)) };
+    unsafe { list.list.ResourceBarrier(host) };
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

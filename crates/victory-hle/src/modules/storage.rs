@@ -102,7 +102,7 @@ fn used_bytes(dir: &Path) -> u64 {
 }
 
 /// What the host disk under `dir` has free (unlimited if unknown).
-pub(crate) fn disk_free(dir: &Path) -> u64 {
+pub fn disk_free(dir: &Path) -> u64 {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;

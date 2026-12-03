@@ -1160,12 +1160,12 @@ mod tests {
         assert!(list.place_copy(start + D + 192, start + D + 128, 64));
         read_out(&list, &shadow, D + 192, 64, (&out, 192));
         // What a copy into a texture takes of S here.
-        let between = list.place_source(start + S, 64).expect("shaders write it");
+        let (between, _, _) = list.place_source(start + S, 64, false).expect("shaders write it");
         shadow.gpu_writes(&list, (start + S) as u64, 64);
         write(host, &list, &shadow, S, &[9; 64]);
         // SAFETY: an open list; live buffers.
         unsafe { list.list.CopyBufferRegion(&out, 256, &between, 0, 64) };
-        assert!(list.place_source(start + (1 << 20), 64).is_some(), "the buffer is written");
+        assert!(list.place_source(start + (1 << 20), 64, false).is_some(), "the buffer is written");
         // And zero for the next frame.
         assert!(list.place_copy(start + D + 128, start + 128, 64));
         list.close();

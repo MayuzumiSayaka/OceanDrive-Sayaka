@@ -22,6 +22,66 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
+pub(crate) fn configured() -> Option<&'static Cache> {
+    CACHE.get()
+}
+
+#[cfg(windows)]
+pub(crate) fn rectangle_stage(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, victory_shader::ShaderError> {
+    use std::io::Read;
+
+    const MAX_CODE: usize = 1 << 20;
+
+    struct Rectangle<'a> {
+        vs: &'a [u8],
+        ps: Option<&'a [u8]>,
+        generated: OnceLock<Result<Vec<u8>, victory_shader::ShaderError>>,
+    }
+
+    impl Converter for Rectangle<'_> {
+        fn id(&self) -> &'static str { "rectangle.gs.dxil" }
+        fn version(&self) -> u32 { 1 }
+
+        fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+            let code = self.generated.get_or_init(|| victory_shader::emit::rect_list_gs(self.vs, self.ps))
+                .as_ref().map_err(|error| anyhow::Error::msg(error.to_string()))?;
+            anyhow::ensure!(code.len() <= MAX_CODE, "rectangle stage exceeds cache entry size");
+            let mut entry = Vec::with_capacity(32 + code.len());
+            entry.extend_from_slice(blake3::hash(code).as_bytes());
+            entry.extend_from_slice(code);
+            Ok(entry)
+        }
+    }
+
+    if let Some(cache) = configured() {
+        let mut key = [0u8; 129];
+        key[..64].copy_from_slice(env!("VICTORY_TRANSLATOR").as_bytes());
+        key[64..96].copy_from_slice(blake3::hash(vs).as_bytes());
+        if let Some(ps) = ps {
+            key[96] = 1;
+            key[97..].copy_from_slice(blake3::hash(ps).as_bytes());
+        }
+        let generator = Rectangle { vs, ps, generated: OnceLock::new() };
+        let path = cache.get_or_convert(&generator, &key);
+        if let Some(result) = generator.generated.into_inner() {
+            return result;
+        }
+        let read = || {
+            let mut file = std::fs::File::open(path.ok()?).ok()?;
+            let mut digest = [0; 32];
+            file.read_exact(&mut digest).ok()?;
+            let mut code = Vec::new();
+            file.take((MAX_CODE + 1) as u64).read_to_end(&mut code).ok()?;
+            (code.len() <= MAX_CODE && blake3::hash(&code).as_bytes() == &digest).then_some(code)
+        };
+        if let Some(code) = read() {
+            return Ok(code);
+        }
+    }
+    victory_shader::emit::rect_list_gs(vs, ps)
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     #[cfg(windows)]

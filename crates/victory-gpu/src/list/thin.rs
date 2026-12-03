@@ -28,12 +28,12 @@
 //! not run any further.
 
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::descriptor::RtvRecord;
-use crate::draw::{IndexView, VertexView};
+use crate::draw::{IndexView, NativeIndirectSignature, NativeSignature, VERTEX_SLOTS, VertexView};
 use windows::Win32::Foundation::RECT;
 
 /// Mapped title image and executable section for VICTORY_RENDER_CALLSITES.
@@ -152,10 +152,18 @@ pub(super) struct Front {
     words: Vec<u64>,
     /// Header of the current packed binding batch, when it is the last command.
     native_table_start: Option<usize>,
+    /// Value word for each common table slot in that batch. Zero is absent.
+    native_table_values: [usize; 32],
+    /// Last scalar key in the current constants batch, if it ended in one.
+    native_constant_tail: Option<usize>,
+    overwritten_bindings: u64,
     closed: bool,
     submitted: bool,
     /// Calls are translated here, at the call ([`in_order`]).
     here: bool,
+    /// The bound title pipeline and whether its next draw can queue it early.
+    pipeline: usize,
+    pipeline_hint: bool,
 }
 
 impl Drop for Front {
@@ -175,6 +183,9 @@ impl Front {
         }
         self.words.clear();
         self.native_table_start = None;
+        self.overwritten_bindings = 0;
+        self.pipeline = 0;
+        self.pipeline_hint = false;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -193,7 +204,25 @@ impl Front {
         self.submitted = false;
         self.here = false;
         self.bound(bakes(pipeline));
+        self.hint_pipeline(pipeline);
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    fn hint_pipeline(&mut self, pipeline: This) {
+        static RECORD_AHEAD: OnceLock<bool> = OnceLock::new();
+        if cfg!(not(test)) && !self.closed && self.pipeline != pipeline as usize {
+            self.pipeline = pipeline as usize;
+            self.pipeline_hint = !pipeline.is_null()
+                && *RECORD_AHEAD.get_or_init(|| crate::switch::on("VICTORY_PIPELINE_RECORD_AHEAD"));
+        }
+    }
+
+    fn put_work(&mut self, op: u64, args: &[u64]) {
+        if self.pipeline_hint && !self.closed && !self.here && self.recording.is_some() {
+            self.pipeline_hint = false;
+            crate::pipeline::recorded_use(self.pipeline as This);
+        }
+        self.put(op, args);
     }
 
     /// A pipeline is bound: whether one of the bake's ([`in_order`]). From
@@ -230,7 +259,7 @@ impl Front {
             let op = w & 0xffff;
             op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64
                 || op == Plain::EXECUTE_INDIRECT as u64 || op == NATIVE_INDIRECT_DRAW || op == PREPARED_INDIRECT_DRAW
-                || op == PREPARED_SINGLE_INDIRECT
+                || op == PREPARED_SINGLE_INDIRECT || op == PREPARED_PADDED_INDIRECT || op == PREPARED_PADDED_DRAW
         });
         STATS[4].fetch_add(u64::from(draw), Relaxed);
         recording.translate_one(words);
@@ -244,6 +273,34 @@ impl Front {
         self.native_table_start = None;
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
+        if self.here {
+            self.run_here();
+        } else if self.words.len() >= CHUNK {
+            self.hand_over();
+        }
+    }
+
+    fn put_prepared_indirect(&mut self, signature: NativeSignature, address: u64, patched_draw: bool) {
+        match signature {
+            NativeSignature::Common(signature) => {
+                let op = if patched_draw { PREPARED_INDIRECT_DRAW } else { PREPARED_SINGLE_INDIRECT };
+                self.put_work(op, &[signature as *const _ as u64, address]);
+            }
+            NativeSignature::Padded(signature) => {
+                let Some(recording) = self.recording.as_ref().filter(|_| !self.closed) else { return };
+                let key = Arc::as_ptr(&signature) as usize;
+                held(&recording.inner).indirect_signatures.entry(key).or_insert(signature);
+                let op = if patched_draw { PREPARED_PADDED_DRAW } else { PREPARED_PADDED_INDIRECT };
+                self.put_work(op, &[key as u64, address]);
+            }
+        }
+    }
+
+    fn put_barriers(&mut self, barriers: &[Barrier]) {
+        if self.closed || self.recording.is_none() { return; }
+        self.native_table_start = None;
+        self.words.push(BARRIER | (barriers.len() as u64 * 3) << 16);
+        self.words.extend(barriers.iter().flat_map(|barrier| barrier.words()));
         if self.here {
             self.run_here();
         } else if self.words.len() >= CHUNK {
@@ -283,6 +340,9 @@ impl Front {
             return;
         }
         self.native_table_start = None;
+        if self.overwritten_bindings != 0 {
+            OVERWRITTEN_BINDINGS.fetch_add(std::mem::take(&mut self.overwritten_bindings), Relaxed);
+        }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
@@ -317,6 +377,43 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        let table = matches!(op, NATIVE_GRAPHICS_TABLES | NATIVE_COMPUTE_TABLES);
+        let start = match self.native_table_start.filter(|&i| self.words[i] & 0xffff == op) {
+            Some(start) => start,
+            None => {
+                let start = self.words.len();
+                self.words.push(op);
+                self.native_table_start = Some(start);
+                self.native_constant_tail = None;
+                if table { self.native_table_values.fill(0); }
+                start
+            }
+        };
+        if table && let Some(word) = self.native_table_values.get_mut(key as usize) {
+            if *word != 0 {
+                self.words[*word] = value;
+                self.overwritten_bindings += 1;
+                return;
+            }
+            *word = self.words.len() + 1;
+        } else if let Some(tail) = self.native_constant_tail.filter(|&tail| self.words[tail] == key) {
+            self.words[tail + 1] = value;
+            self.overwritten_bindings += 1;
+            return;
+        }
+        if !table { self.native_constant_tail = Some(self.words.len()); }
+        self.words.push(key);
+        self.words.push(value);
+        self.words[start] += (2 << 16) | if table { 0 } else { 1 << 48 };
+        if self.here {
+            self.run_here();
+        } else if self.words.len() >= CHUNK {
+            self.hand_over();
+        }
+    }
+
+    fn put_constant_array(&mut self, op: u64, slot: u32, offset: u32, values: &[u32]) {
+        if self.closed || self.recording.is_none() { return; }
         let start = match self.native_table_start.filter(|&i| self.words[i] & 0xffff == op) {
             Some(start) => start,
             None => {
@@ -326,9 +423,15 @@ impl Front {
                 start
             }
         };
-        self.words.push(key);
-        self.words.push(value);
-        self.words[start] += 2 << 16;
+        self.native_constant_tail = None;
+        self.words.push(u64::from(slot) | u64::from(offset) << 32);
+        self.words.push(crate::draw::CONSTANT_ARRAY | values.len() as u64);
+        let pairs = values.chunks(2);
+        let count = pairs.len();
+        self.words.extend(pairs.map(|pair| {
+            u64::from(pair[0]) | (u64::from(pair.get(1).copied().unwrap_or(0)) << 32)
+        }));
+        self.words[start] += (((count + 2) as u64) << 16) | (1 << 48);
         if self.here {
             self.run_here();
         } else if self.words.len() >= CHUNK {
@@ -354,6 +457,7 @@ static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static NATIVE_TABLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PACKED_CONSTANT_BINDINGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static OVERWRITTEN_BINDINGS: AtomicU64 = AtomicU64::new(0);
 static NATIVE_COMPUTE_BINDINGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static NATIVE_INDIRECT_DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PREPARED_INDIRECT_DRAWS: AtomicU64 = AtomicU64::new(0);
@@ -376,6 +480,8 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
+    /// Non-static signatures needed until the worker emits their last command.
+    indirect_signatures: HashMap<usize, Arc<NativeIndirectSignature>>,
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
@@ -401,6 +507,10 @@ impl Recording {
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
         }
+    }
+
+    fn padded_indirect(&self, key: usize) -> NativeSignature {
+        NativeSignature::Padded(held(&self.inner).indirect_signatures[&key].clone())
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -466,9 +576,10 @@ impl Recording {
 
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+        let _timing = crate::stall::begin(crate::stall::Phase::Translate);
         let began = std::time::Instant::now();
         #[cfg(not(test))]
-        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        let (calls, closed) = translate(back, stream, self, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         STATS[0].fetch_add(calls, Relaxed);
@@ -489,9 +600,11 @@ impl Recording {
         if closed {
             inner.closed = true;
             let kept = std::mem::take(&mut inner.kept);
+            let indirect_signatures = std::mem::take(&mut inner.indirect_signatures);
             self.done.store(true, Release);
             self.moved.notify_all();
             drop(inner);
+            drop(indirect_signatures);
             give_back(kept);
             STATS[2].fetch_add(1, Relaxed);
             // (Not in the tests, which have no line.)
@@ -593,6 +706,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    playback_line(frames);
+    let overwritten = OVERWRITTEN_BINDINGS.swap(0, Relaxed);
+    if overwritten != 0 {
+        tracing::info!(per_frame = overwritten as f64 / frames, "overwritten root bindings omitted during recording");
+    }
     let [values, batches] = PACKED_CONSTANT_BINDINGS.each_ref().map(|n| n.swap(0, Relaxed));
     if values > 0 {
         tracing::info!("packed root constants per frame: {:.1} values in {:.1} state-lock batches",
@@ -654,6 +772,392 @@ pub fn native_graphics_table_entry() -> usize {
     native_graphics_table as *const () as usize
 }
 
+/// Entry points for verified graphics root, fixed-function state, barrier and copy sites.
+pub fn native_graphics_root_entries() -> [usize; 24] {
+    [
+        native_graphics_srv as *const () as usize,
+        native_graphics_uav as *const () as usize,
+        native_graphics_constants as *const () as usize,
+        native_graphics_signature as *const () as usize,
+        native_topology as *const () as usize,
+        native_stencil_ref as *const () as usize,
+        native_scissors as *const () as usize,
+        native_blend_factor as *const () as usize,
+        native_viewports as *const () as usize,
+        native_index_buffer as *const () as usize,
+        native_vertex_buffers as *const () as usize,
+        native_targets as *const () as usize,
+        native_depth_bounds as *const () as usize,
+        native_shading_rate as *const () as usize,
+        native_depth_order as *const () as usize,
+        native_barrier_groups as *const () as usize,
+        native_buffer_copy as *const () as usize,
+        native_texture_copy as *const () as usize,
+        native_resource_copy as *const () as usize,
+        native_clear_rtv as *const () as usize,
+        native_clear_dsv as *const () as usize,
+        native_resolved_buffer_copy as *const () as usize,
+        native_volume_copy as *const () as usize,
+        native_driver_hint_two as *const () as usize,
+    ]
+}
+
+extern "system" fn native_driver_hint_two(this: This, value: u32) -> u64 {
+    // SAFETY: the render-pass producer calls the newer driver-hint slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(newer_slot(99)) };
+    if method == super::driver_hint as *const () {
+        return 0;
+    }
+    // SAFETY: foreign lists receive the original selector and value.
+    let original: extern "system" fn(This, u64, u64) -> u64 = unsafe { std::mem::transmute(method) };
+    original(this, 2, u64::from(value))
+}
+
+extern "system" fn native_clear_rtv(this: This, handle: u64, color: *const [f32; 4]) {
+    // SAFETY: the patched clear uses slot 52 on this interface.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(52) };
+    if method == clear_rtv as *const () {
+        clear_rtv(this, handle, color, 0, std::ptr::null());
+    } else if method == super::clear_rtv as *const () {
+        super::clear_rtv(this, handle, color, 0, std::ptr::null());
+    } else {
+        let original: extern "system" fn(This, u64, *const [f32; 4], u32, *const Rect) = unsafe { std::mem::transmute(method) };
+        original(this, handle, color, 0, std::ptr::null());
+    }
+}
+
+extern "system" fn native_clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8) {
+    // SAFETY: the patched clear uses slot 51 on this interface.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(51) };
+    if method == clear_dsv as *const () {
+        clear_dsv(this, handle, flags, depth, stencil, 0, std::ptr::null());
+    } else if method == super::clear_dsv as *const () {
+        super::clear_dsv(this, handle, flags, depth, stencil, 0, std::ptr::null());
+    } else {
+        let original: extern "system" fn(This, u64, u32, f32, u8, u32, *const Rect) = unsafe { std::mem::transmute(method) };
+        original(this, handle, flags, depth, stencil, 0, std::ptr::null());
+    }
+}
+
+/// The title's upload helpers pass one or two live resource records here.
+/// A record contributes a base only for the two original flag bits.
+extern "system" fn native_buffer_copy(
+    this: This, dst: This, dst_offset: u64, src: This, src_offset: u64, bytes: u64,
+    dst_record: *const u8, src_record: *const u8,
+) {
+    let record_base = |record: *const u8| {
+        // SAFETY: both patched paths load these fields from live records.
+        let flags = unsafe { record.add(0x10).cast::<u16>().read_unaligned() };
+        if flags & 0x2040 == 0 { return 0; }
+        u64::from(unsafe { record.add(0x14).cast::<u32>().read_unaligned() })
+    };
+    let dst_offset = dst_offset.wrapping_add(record_base(dst_record));
+    let src_offset = if src_record.is_null() { src_offset } else { record_base(src_record) };
+    native_resolved_buffer_copy(this, dst, dst_offset, src, src_offset, bytes);
+}
+
+extern "system" fn native_resolved_buffer_copy(
+    this: This, dst: This, dst_offset: u64, src: This, src_offset: u64, bytes: u64,
+) {
+    // SAFETY: the displaced call uses CopyBufferRegion on this interface.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(15) };
+    if method == copy_buffer_region as *const () {
+        copy_buffer_region(this, dst, dst_offset, src, src_offset, bytes);
+    } else if method == super::copy_buffer_region as *const () {
+        super::copy_buffer_region(this, dst, dst_offset, src, src_offset, bytes);
+    } else {
+        // SAFETY: a foreign list receives the original slot's ABI and operands.
+        let original: extern "system" fn(This, This, u64, This, u64, u64) = unsafe { std::mem::transmute(method) };
+        original(this, dst, dst_offset, src, src_offset, bytes);
+    }
+}
+
+extern "system" fn native_barrier_groups(this: This, producer: *const u8) {
+    // SAFETY: the patched flush passes the original live producer in RDX.
+    let count = unsafe { producer.add(0x1b1a0).cast::<u32>().read_unaligned() };
+    let groups = unsafe { producer.add(0xa0) };
+    // SAFETY: the displaced call uses the newer interface's barrier group slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(146) };
+    if method == barrier_groups as *const () {
+        barrier_groups(this, count, groups);
+    } else if method == super::barrier_groups as *const () {
+        super::barrier_groups(this, count, groups);
+    } else {
+        // SAFETY: the foreign slot receives the same arguments as the displaced call.
+        let original: extern "system" fn(This, u32, *const u8) = unsafe { std::mem::transmute(method) };
+        original(this, count, groups);
+    }
+}
+
+extern "system" fn native_texture_copy(
+    this: This, dst: *const CopyLocation, x: u32, y: u32, src: *const CopyLocation, source_box: *const [u32; 6],
+) {
+    native_texture_copy_at(this, dst, x, y, 0, src, source_box);
+}
+
+extern "system" fn native_volume_copy(this: This, dst: *const CopyLocation, x: u32, y: u32, z: u32, src: *const CopyLocation) {
+    native_texture_copy_at(this, dst, x, y, z, src, std::ptr::null());
+}
+
+fn native_texture_copy_at(
+    this: This, dst: *const CopyLocation, x: u32, y: u32, z: u32, src: *const CopyLocation, source_box: *const [u32; 6],
+) {
+    // SAFETY: the patched producer calls the newer CopyTextureRegionX slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(newer_slot(83)) };
+    if method == copy_texture_region_x as *const () {
+        copy_texture_region(this, dst, x, y, z, src, source_box);
+    } else if method == super::copy_texture_region_x as *const () {
+        super::copy_texture_region(this, dst, x, y, z, src, source_box);
+    } else {
+        // SAFETY: a foreign list receives all of the original slot operands.
+        let original: extern "system" fn(This, *const CopyLocation, u32, u32, u32, *const CopyLocation, *const [u32; 6], u32) =
+            unsafe { std::mem::transmute(method) };
+        original(this, dst, x, y, z, src, source_box, 0);
+    }
+}
+
+extern "system" fn native_resource_copy(this: This, dst: This, src: This) {
+    // SAFETY: the patched producer calls the newer CopyResourceX slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(newer_slot(84)) };
+    if method == copy_resource_x as *const () {
+        copy_resource(this, dst, src);
+    } else if method == super::copy_resource_x as *const () {
+        super::copy_resource(this, dst, src);
+    } else {
+        // SAFETY: a foreign list receives the original zero flags.
+        let original: extern "system" fn(This, This, This, u32) = unsafe { std::mem::transmute(method) };
+        original(this, dst, src, 0);
+    }
+}
+
+extern "system" fn native_shading_rate(this: This, rate: u32, combiners: *const u32) {
+    // SAFETY: the supported image uses the newer interface's shading-rate slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(newer_slot(124)) };
+    if method != super::ignored_state as *const () {
+        // SAFETY: a foreign list receives the original shading-rate operands.
+        let original: extern "system" fn(This, u32, *const u32) = unsafe { std::mem::transmute(method) };
+        original(this, rate, combiners);
+    }
+}
+
+extern "system" fn native_depth_order(this: This, order: u32) {
+    // SAFETY: the supported image uses the newer interface's depth-order slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(newer_slot(73)) };
+    if method != super::ignored_state as *const () {
+        // SAFETY: a foreign list receives the original unsigned hint.
+        let original: extern "system" fn(This, u32) = unsafe { std::mem::transmute(method) };
+        original(this, order);
+    }
+}
+
+extern "system" fn native_targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
+    // SAFETY: the displaced call uses the command list's target binding slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(50) };
+    if method == targets as *const () {
+        targets(this, count, handles, one_range, depth);
+    } else {
+        // SAFETY: the foreign slot uses the original target binding ABI.
+        let original: extern "system" fn(This, u32, *const u64, i32, *const u64) = unsafe { std::mem::transmute(method) };
+        original(this, count, handles, one_range, depth);
+    }
+}
+
+extern "system" fn native_depth_bounds(this: This, min: f32, max: f32) {
+    // SAFETY: the supported image uses the newer interface's depth-bounds slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(newer_slot(68)) };
+    if method == depth_bounds as *const () {
+        depth_bounds(this, min, max);
+    } else {
+        // SAFETY: the foreign slot takes the original floating-point operands.
+        let original: extern "system" fn(This, f32, f32) = unsafe { std::mem::transmute(method) };
+        original(this, min, max);
+    }
+}
+
+extern "system" fn native_index_buffer(this: This, view: *const IndexView) {
+    // SAFETY: the displaced call uses the command list's index binding slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(47) };
+    if method == index_buffer as *const () {
+        index_buffer(this, view);
+    } else {
+        // SAFETY: the foreign slot takes the original view or null.
+        let original: extern "system" fn(This, *const IndexView) = unsafe { std::mem::transmute(method) };
+        original(this, view);
+    }
+}
+
+extern "system" fn native_vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
+    // SAFETY: the displaced call uses the command list's vertex binding slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(48) };
+    if method == vertex_buffers as *const () {
+        vertex_buffers(this, start, count, views);
+    } else {
+        // SAFETY: the foreign slot takes the original array, start and count.
+        let original: extern "system" fn(This, u32, u32, *const VertexView) = unsafe { std::mem::transmute(method) };
+        original(this, start, count, views);
+    }
+}
+
+extern "system" fn native_blend_factor(this: This, factor: *const [f32; 4]) {
+    // SAFETY: the displaced call used this blend-factor slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(23) };
+    if method == blend_factor as *const () {
+        blend_factor(this, factor);
+    } else {
+        // SAFETY: slot 23 accepts the original blend-factor pointer.
+        let original: extern "system" fn(This, *const [f32; 4]) = unsafe { std::mem::transmute(method) };
+        original(this, factor);
+    }
+}
+
+extern "system" fn native_viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
+    native_graphics_array::<21, D3D12_VIEWPORT>(this, count, items, viewports);
+}
+
+extern "system" fn native_scissors(this: This, count: u32, items: *const RECT) {
+    native_graphics_array::<22, RECT>(this, count, items, scissors);
+}
+
+fn native_graphics_array<const SLOT: usize, T>(this: This, count: u32, items: *const T,
+    typed: extern "system" fn(This, u32, *const T)) {
+    // SAFETY: this list and slot are those of the displaced array state call.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(SLOT) };
+    if method == typed as *const () {
+        typed(this, count, items);
+    } else {
+        // SAFETY: the slot accepts the original count and array pointer ABI.
+        let original: extern "system" fn(This, u32, *const T) = unsafe { std::mem::transmute(method) };
+        original(this, count, items);
+    }
+}
+
+extern "system" fn native_topology(this: This, value: u32) {
+    native_graphics_scalar::<20>(this, value, topology);
+}
+
+extern "system" fn native_stencil_ref(this: This, value: u32) {
+    native_graphics_scalar::<24>(this, value, stencil_ref);
+}
+
+fn native_graphics_scalar<const SLOT: usize>(this: This, value: u32, typed: extern "system" fn(This, u32)) {
+    // SAFETY: the displaced call uses this scalar state slot on the list.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(SLOT) };
+    if method == typed as *const () {
+        typed(this, value);
+    } else {
+        // SAFETY: the slot accepts the same Windows ABI operands.
+        let original: extern "system" fn(This, u32) = unsafe { std::mem::transmute(method) };
+        original(this, value);
+    }
+}
+
+extern "system" fn native_graphics_srv(this: This, slot: u32, address: u64) {
+    native_root_address::<44, false>(this, slot, address);
+}
+
+extern "system" fn native_graphics_uav(this: This, slot: u32, address: u64) {
+    native_root_address::<46, false>(this, slot, address);
+}
+
+fn native_root_address<const SLOT: usize, const COMPUTE: bool>(this: This, slot: u32, address: u64) {
+    let typed: extern "system" fn(This, u32, u64) = if COMPUTE { compute_view } else { graphics_view };
+    // SAFETY: the patched site passes its command list in RCX.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(SLOT) };
+    if method == typed as *const () {
+        typed(this, slot, address);
+    } else {
+        // SAFETY: this is the matching SRV or UAV method displaced at the site.
+        let original: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(method) };
+        original(this, slot, address);
+    }
+}
+
+extern "system" fn native_graphics_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+    native_root_constants::<40, false>(this, slot, count, values, offset);
+}
+
+fn native_root_constants<const SLOT: usize, const COMPUTE: bool>(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+    let typed: extern "system" fn(This, u32, u32, *const u32, u32) =
+        if COMPUTE { compute_constants } else { graphics_constants };
+    // SAFETY: the patched site passes the original Windows-format arguments.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(SLOT) };
+    if method == typed as *const () {
+        typed(this, slot, count, values, offset);
+    } else {
+        // SAFETY: the chosen method has the root-constant array signature.
+        let original: extern "system" fn(This, u32, u32, *const u32, u32) = unsafe { std::mem::transmute(method) };
+        original(this, slot, count, values, offset);
+    }
+}
+
+pub fn native_compute_root_entries() -> [usize; 6] {
+    [
+        native_compute_table as *const () as usize,
+        native_compute_srv as *const () as usize,
+        native_compute_uav as *const () as usize,
+        native_compute_constants as *const () as usize,
+        native_compute_pipeline as *const () as usize,
+        native_compute_signature as *const () as usize,
+    ]
+}
+
+extern "system" fn native_compute_pipeline(this: This, pipeline: This) {
+    // SAFETY: the displaced pipeline bind uses vtable slot 25.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(25) };
+    if method == set_pipeline as *const () {
+        set_pipeline(this, pipeline);
+    } else {
+        // SAFETY: slot 25 takes the original PSO argument.
+        let original: extern "system" fn(This, This) = unsafe { std::mem::transmute(method) };
+        original(this, pipeline);
+    }
+}
+
+fn native_root_signature<const SLOT: usize>(this: This, signature: This) {
+    // SAFETY: the displaced call used this root-signature slot on this list.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(SLOT) };
+    if method != super::ignored_state as *const () {
+        // SAFETY: a foreign slot takes the original root-signature argument.
+        let original: extern "system" fn(This, This) = unsafe { std::mem::transmute(method) };
+        original(this, signature);
+    }
+}
+
+extern "system" fn native_graphics_signature(this: This, signature: This) {
+    native_root_signature::<34>(this, signature);
+}
+
+extern "system" fn native_compute_signature(this: This, signature: This, owner: *const u8) -> This {
+    native_root_signature::<33>(this, signature);
+    // SAFETY: these sites already load this field from the live state
+    // object before and after the displaced call. RAX feeds the same store.
+    unsafe { owner.add(0x118).cast::<This>().read_unaligned() }
+}
+
+extern "system" fn native_compute_table(this: This, slot: u32, handle: u64) {
+    // SAFETY: the displaced compute-table call names vtable slot 35.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(35) };
+    if method == compute_table as *const () {
+        front(this).put_native_table(NATIVE_COMPUTE_TABLES, slot, handle);
+    } else {
+        // SAFETY: the slot takes the original compute-table arguments.
+        let original: extern "system" fn(This, u32, u64) = unsafe { std::mem::transmute(method) };
+        original(this, slot, handle);
+    }
+}
+
+extern "system" fn native_compute_srv(this: This, slot: u32, address: u64) {
+    native_root_address::<43, true>(this, slot, address);
+}
+
+extern "system" fn native_compute_uav(this: This, slot: u32, address: u64) {
+    native_root_address::<45, true>(this, slot, address);
+}
+
+extern "system" fn native_compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+    native_root_constants::<39, true>(this, slot, count, values, offset);
+}
+
 extern "system" fn native_graphics_table(this: This, slot: u32, handle: u64) {
     // SAFETY: the title passed a command-list interface and the verified
     // original call reads the graphics-table method from this vtable slot.
@@ -689,6 +1193,61 @@ pub fn native_indirect_entry() -> usize {
     native_indirect as *const () as usize
 }
 
+pub fn native_direct_draw_entries() -> [usize; 4] {
+    [
+        native_draw as *const () as usize, native_draw_indexed as *const () as usize,
+        native_dispatch as *const () as usize, native_dispatch_mesh as *const () as usize,
+    ]
+}
+
+extern "system" fn native_dispatch(this: This, x: u32, y: u32, z: u32) {
+    // SAFETY: both displaced tails use the command list's Dispatch slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(14) };
+    if method == dispatch as *const () {
+        dispatch(this, x, y, z);
+    } else {
+        // SAFETY: other list implementations use the same dispatch ABI.
+        let original: extern "system" fn(This, u32, u32, u32) = unsafe { std::mem::transmute(method) };
+        original(this, x, y, z);
+    }
+}
+
+extern "system" fn native_dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    // SAFETY: the displaced tail uses the newer command list's DispatchMesh slot.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(newer_slot(127)) };
+    if method == dispatch_mesh as *const () {
+        dispatch_mesh(this, x, y, z);
+    } else {
+        // SAFETY: the original slot takes all three unsigned dimensions.
+        let original: extern "system" fn(This, u32, u32, u32) = unsafe { std::mem::transmute(method) };
+        original(this, x, y, z);
+    }
+}
+
+extern "system" fn native_draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    // SAFETY: the displaced call uses DrawInstanced on this command list.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(12) };
+    if method == draw as *const () {
+        draw(this, vertices, instances, first, first_instance);
+    } else {
+        // SAFETY: slot 12 uses the displaced DrawInstanced signature.
+        let original: extern "system" fn(This, u32, u32, u32, u32) = unsafe { std::mem::transmute(method) };
+        original(this, vertices, instances, first, first_instance);
+    }
+}
+
+extern "system" fn native_draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+    // SAFETY: the displaced call uses DrawIndexedInstanced on this list.
+    let method = unsafe { *(*this.cast::<*const *const ()>()).add(13) };
+    if method == draw_indexed as *const () {
+        draw_indexed(this, indices, instances, first, base, first_instance);
+    } else {
+        // SAFETY: slot 13 uses the displaced DrawIndexedInstanced signature.
+        let original: extern "system" fn(This, u32, u32, u32, i32, u32) = unsafe { std::mem::transmute(method) };
+        original(this, indices, instances, first, base, first_instance);
+    }
+}
+
 fn indirect_record_address(arguments: This, offset: u64, stride: u32) -> Option<u64> {
     let (start, width) = crate::resource::buffer_bytes(arguments)?;
     if offset.checked_add(u64::from(stride))? > width {
@@ -701,16 +1260,13 @@ extern "system" fn native_indirect(this: This, signature: This, arguments: This,
     // SAFETY: as for the original COM call; slot 61 is ExecuteIndirect.
     let method = unsafe { *(*this.cast::<*const *const ()>()).add(newer_slot(59)) };
     let deferred = method == execute_indirect as *const ();
-    let immediate = method == super::execute_indirect as *const () && native_single_graphics();
-    let prepared = ((deferred || immediate) && prepared_graphics_signatures()
-        && (immediate || native_single_graphics()))
+    let immediate = method == super::execute_indirect as *const ();
+    let native_graphics = (deferred || immediate) && native_single_graphics();
+    let prepared = (native_graphics && prepared_graphics_signatures())
         .then(|| crate::signature::graphics(signature)).flatten();
-    let graphics = || match crate::signature::layout(signature) {
-        Some((stride, [[kind @ (0 | 1 | 10), ..]])) => Some((*kind, stride)),
-        _ => None,
-    };
-    if (deferred || immediate)
-        && let Some((kind, stride)) = prepared.map(|p| (p.kind, p.stride)).or_else(graphics)
+    if (deferred || immediate && native_graphics)
+        && let Some((kind, stride)) = prepared.as_ref().map(|p| (p.layout.kind, p.layout.stride))
+            .or_else(|| crate::signature::native_graphics_layout(signature))
         && let Some(address) = indirect_record_address(arguments, offset, stride)
     {
         // Resource placement and the signature are immutable while the
@@ -718,25 +1274,43 @@ extern "system" fn native_indirect(this: This, signature: This, arguments: This,
         // the bytes in order before Windows consumes the arguments.
         if deferred {
             if let Some(prepared) = prepared {
-                front(this).put(PREPARED_INDIRECT_DRAW, &[prepared as *const _ as u64, address]);
+                front(this).put_prepared_indirect(prepared, address, true);
             } else {
                 let layout = u64::from(kind) | (u64::from(stride) << 32);
-                front(this).put(NATIVE_INDIRECT_DRAW, &[layout, address]);
+                front(this).put_work(NATIVE_INDIRECT_DRAW, &[layout, address]);
             }
         } else {
             super::count_draw();
+            let had_prepared = prepared.is_some();
             let mut ran = false;
             super::with_state_on(super::host_list_held(this), this, |host, state| {
                 ran = state.execute_single_graphics_record(host, kind, stride, address, prepared);
             });
             note_native_indirect(ran);
-            if ran && prepared.is_some() {
+            if ran && had_prepared {
                 PREPARED_INDIRECT_DRAWS.fetch_add(1, Relaxed);
             }
         }
+    } else if (deferred || immediate)
+        && let Some(signature) = crate::signature::cached_native(signature).filter(|sig| sig.layout.kind == 2)
+        && let Some(address) = indirect_record_address(arguments, offset, signature.layout.stride)
+    {
+        if deferred {
+            front(this).put_prepared_indirect(signature, address, false);
+        } else {
+            super::count_draw();
+            let mut ran = false;
+            super::with_state_on(super::host_list_held(this), this, |host, state| {
+                ran = state.execute_prepared_record(host, address, signature);
+            });
+            if !ran {
+                super::INDIRECT.fetch_add(1, Relaxed);
+            }
+            PREPARED_SINGLE[if ran { 1 } else { 2 }].fetch_add(1, Relaxed);
+        }
     } else {
-        // SAFETY: this is the displaced method. The two title sites were
-        // verified to always pass one record and no counter.
+        // SAFETY: this is the displaced method. The prepared title sites
+        // always pass one record and no counter.
         let original: extern "system" fn(This, This, u32, This, u64, This, u64) =
             unsafe { std::mem::transmute(method) };
         original(this, signature, 1, arguments, offset, std::ptr::null(), 0);
@@ -756,12 +1330,11 @@ extern "system" fn execute_indirect(
     if max == 1 && count.is_null()
         && enabled.unwrap_or_else(|| *ON.get_or_init(|| crate::switch::on("VICTORY_PREPARE_SINGLE_INDIRECT")))
         && let Some(prepared) = crate::signature::single_record(signature)
-        && let Some(address) = indirect_record_address(arguments, offset, prepared.stride)
+        && let Some(address) = indirect_record_address(arguments, offset, prepared.layout.stride)
     {
-        // The prepared signature lives for the process and the title
-        // resource's placement is fixed for the life of the recording.
+        // The title resource's placement is fixed for the life of the recording.
         // The arguments themselves stay in the shadow/clamp path on playback.
-        front(this).put(PREPARED_SINGLE_INDIRECT, &[prepared as *const _ as u64, address]);
+        front(this).put_prepared_indirect(prepared, address, false);
     } else {
         put_execute_indirect(this, signature, max, arguments, offset, count, count_offset);
     }
@@ -803,9 +1376,71 @@ macro_rules! record_plain {
         let words = $words;
         ($front).put_native_binding(PACKED_GRAPHICS_CONSTANTS, words[0] | words[2] << 32, words[1]);
     }};
-    ($op:ident, $front:expr, $words:expr) => {
-        ($front).put(Plain::$op as u64, $words)
+    (DRAW, $front:expr, $words:expr) => {{
+        let words = $words;
+        ($front).put_work(Plain::DRAW as u64, &[words[0] | words[1] << 32, words[2] | words[3] << 32]);
+    }};
+    (DRAW_INDEXED, $front:expr, $words:expr) => {{
+        let words = $words;
+        ($front).put_work(Plain::DRAW_INDEXED as u64, &[words[0] | words[1] << 32, words[2] | words[3] << 32, words[4]]);
+    }};
+    (DISPATCH, $front:expr, $words:expr) => {{
+        let words = $words;
+        ($front).put_work(Plain::DISPATCH as u64, &[words[0] | words[1] << 32, words[2]]);
+    }};
+    (DISPATCH_X, $front:expr, $words:expr) => {{
+        let words = $words;
+        ($front).put_work(Plain::DISPATCH_X as u64, &[words[0] | words[1] << 32, words[2] | words[3] << 32]);
+    }};
+    (DISPATCH_MESH, $front:expr, $words:expr) => {{
+        let words = $words;
+        ($front).put_work(Plain::DISPATCH_MESH as u64, &[words[0] | words[1] << 32, words[2]]);
+    }};
+    (COPY_RESOURCE, $front:expr, $words:expr) => {{
+        let words = $words;
+        let front = $front;
+        if let Some((to, a)) = crate::resource::buffer_bytes(words[0] as This)
+            && let Some((from, b)) = crate::resource::buffer_bytes(words[1] as This)
+        {
+            front.put(COPY_BUFFER, &[to as u64, from as u64, a.min(b)]);
+        } else {
+            front.put(Plain::COPY_RESOURCE as u64, &words[..2]);
+        }
+    }};
+    (COPY_RESOURCE_X, $front:expr, $words:expr) => {
+        record_plain!(COPY_RESOURCE, $front, $words)
     };
+    ($op:ident, $front:expr, $words:expr) => {
+        if matches!(Plain::$op, Plain::DISPATCH_MESH_X | Plain::EXECUTE_INDIRECT) {
+            ($front).put_work(Plain::$op as u64, $words);
+        } else {
+            ($front).put(Plain::$op as u64, $words);
+        }
+    };
+}
+
+macro_rules! run_recorded_plain {
+    (DRAW, $call:path, $list:expr, $w:expr, $args:tt) => {
+        $call($list, $w[0] as u32, ($w[0] >> 32) as u32, $w[1] as u32, ($w[1] >> 32) as u32)
+    };
+    (DRAW_INDEXED, $call:path, $list:expr, $w:expr, $args:tt) => {
+        $call($list, $w[0] as u32, ($w[0] >> 32) as u32, $w[1] as u32, ($w[1] >> 32) as i32, $w[2] as u32)
+    };
+    (DISPATCH, $call:path, $list:expr, $w:expr, $args:tt) => {
+        $call($list, $w[0] as u32, ($w[0] >> 32) as u32, $w[1] as u32)
+    };
+    (DISPATCH_X, $call:path, $list:expr, $w:expr, $args:tt) => {
+        $call($list, $w[0] as u32, ($w[0] >> 32) as u32, $w[1] as u32, ($w[1] >> 32) as u32)
+    };
+    (DISPATCH_MESH, $call:path, $list:expr, $w:expr, $args:tt) => {
+        run_recorded_plain!(DISPATCH, $call, $list, $w, $args)
+    };
+    ($op:ident, $call:path, $list:expr, $w:expr, ($($a:ident: $t:ty),*)) => {{
+        let mut words = $w.iter();
+        $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
+        let _ = words;
+        $call($list $(, $a)*)
+    }};
 }
 
 macro_rules! plain {
@@ -825,16 +1460,19 @@ macro_rules! plain {
         /// Whether `op` was one of them; done on `list`.
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
+            $(const $op: u64 = Plain::$op as u64;)*
             match op {
-                $(n if n == Plain::$op as u64 => {
-                    let mut words = w.iter();
-                    $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
-                    let _ = words;
-                    $was(list $(, $a)*);
-                })*
+                $($op => { run_recorded_plain!($op, $was, list, w, ($($a: $t),*)); })*
                 _ => return false,
             }
             true
+        }
+        fn plain_name(op: u64) -> Option<&'static str> {
+            $(const $op: u64 = Plain::$op as u64;)*
+            match op {
+                $($op => Some(stringify!($op)),)*
+                _ => None,
+            }
         }
     };
 }
@@ -856,7 +1494,6 @@ plain! {
     DISPATCH_X dispatch_x = super::dispatch_x, (x: u32, y: u32, z: u32, flags: u32);
     DISPATCH_MESH dispatch_mesh = state::dispatch_mesh, (x: u32, y: u32, z: u32);
     DISPATCH_MESH_X dispatch_mesh_x = state::dispatch_mesh_x, (x: u32, flags: u64, indirect: u64, payload: u64);
-    COPY_BUFFER copy_buffer_region = super::copy_buffer_region, (dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64);
     COPY_RESOURCE copy_resource = super::copy_resource, (dst: This, src: This);
     COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
@@ -882,8 +1519,6 @@ const VIEWPORTS: u64 = after(5);
 const SCISSORS: u64 = after(6);
 const BLEND_FACTOR: u64 = after(7);
 const HEAPS: u64 = after(8);
-const COMPUTE_CONSTANTS: u64 = after(9);
-const GRAPHICS_CONSTANTS: u64 = after(10);
 const INDEX_BUFFER: u64 = after(11);
 const VERTEX_BUFFERS: u64 = after(12);
 const TARGETS: u64 = after(13);
@@ -899,6 +1534,67 @@ const NATIVE_COMPUTE_TABLES: u64 = after(21);
 const PREPARED_SINGLE_INDIRECT: u64 = after(22);
 const PACKED_COMPUTE_CONSTANTS: u64 = after(23);
 const PACKED_GRAPHICS_CONSTANTS: u64 = after(24);
+const PREPARED_PADDED_INDIRECT: u64 = after(25);
+const PREPARED_PADDED_DRAW: u64 = after(26);
+const COPY_BUFFER: u64 = after(27);
+
+// Opt-in command timing accumulates locally per chunk: no shared counter
+// traffic or thread-time system calls on individual commands.
+const PLAYBACK_OPS: usize = COPY_BUFFER as usize + 1;
+static PLAYBACK_TIMES: [[AtomicU64; 3]; PLAYBACK_OPS] = [const { [const { AtomicU64::new(0) }; 3] }; PLAYBACK_OPS];
+
+struct PlaybackTiming([[u64; 3]; PLAYBACK_OPS]);
+struct PlaybackOp<'a> { totals: &'a mut [u64; 3], began: std::time::Instant }
+
+impl Drop for PlaybackOp<'_> {
+    fn drop(&mut self) {
+        let ns = self.began.elapsed().as_nanos() as u64;
+        self.totals[0] += 1;
+        self.totals[1] += ns;
+        self.totals[2] = self.totals[2].max(ns);
+    }
+}
+
+impl Drop for PlaybackTiming {
+    fn drop(&mut self) {
+        for (local, total) in self.0.iter().zip(&PLAYBACK_TIMES) {
+            if local[0] != 0 {
+                total[0].fetch_add(local[0], Relaxed);
+                total[1].fetch_add(local[1], Relaxed);
+                total[2].fetch_max(local[2], Relaxed);
+            }
+        }
+    }
+}
+
+fn playback_name(op: u64) -> &'static str {
+    if let Some(name) = plain_name(op) { return name; }
+    match op {
+        RESET => "RESET", CLOSE => "CLOSE", UPLOAD => "UPLOAD",
+        BARRIER => "BARRIER", BARRIER_GROUPS => "BARRIER_GROUPS",
+        VIEWPORTS => "VIEWPORTS", SCISSORS => "SCISSORS", BLEND_FACTOR => "BLEND_FACTOR",
+        HEAPS => "HEAPS", INDEX_BUFFER => "INDEX_BUFFER", VERTEX_BUFFERS => "VERTEX_BUFFERS",
+        TARGETS => "TARGETS", CLEAR_RTV => "CLEAR_RTV", CLEAR_DSV => "CLEAR_DSV",
+        COPY_TEXTURE => "COPY_TEXTURE", EXTERNAL => "EXTERNAL",
+        NATIVE_GRAPHICS_TABLES => "NATIVE_GRAPHICS_TABLES", NATIVE_INDIRECT_DRAW => "NATIVE_INDIRECT_DRAW",
+        PREPARED_INDIRECT_DRAW => "PREPARED_INDIRECT_DRAW", NATIVE_COMPUTE_TABLES => "NATIVE_COMPUTE_TABLES",
+        PREPARED_SINGLE_INDIRECT => "PREPARED_SINGLE_INDIRECT",
+        PACKED_COMPUTE_CONSTANTS => "PACKED_COMPUTE_CONSTANTS", PACKED_GRAPHICS_CONSTANTS => "PACKED_GRAPHICS_CONSTANTS",
+        PREPARED_PADDED_INDIRECT => "PREPARED_PADDED_INDIRECT", PREPARED_PADDED_DRAW => "PREPARED_PADDED_DRAW",
+        COPY_BUFFER => "COPY_BUFFER", _ => "UNUSED",
+    }
+}
+
+fn playback_line(frames: f64) {
+    for (op, counters) in PLAYBACK_TIMES.iter().enumerate() {
+        let [calls, ns, longest] = counters.each_ref().map(|c| c.swap(0, Relaxed));
+        if calls != 0 {
+            tracing::info!(operation = playback_name(op as u64), calls_per_frame = calls as f64 / frames,
+                worker_wall_ms = ns as f64 / 1_000_000.0 / frames,
+                longest_ms = longest as f64 / 1_000_000.0, "command playback timing");
+        }
+    }
+}
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -934,14 +1630,13 @@ fn at_or<T>(w: &[u64], from: usize) -> *const T {
     unsafe { w.as_ptr().add(from.min(w.len())).cast() }
 }
 
-/// A view's record as it is now (zeros for no view), so that its slot may be
-/// written again: the copy stands for the handle.
-fn record(handle: u64) -> [u64; RECORD] {
+/// Encode an owned view snapshot for the worker stream.
+fn record(view: Option<RtvRecord>) -> [u64; RECORD] {
     let mut words = [0u64; RECORD];
-    if handle != 0 {
-        // SAFETY: a descriptor slot the title passes (they are larger).
+    if let Some(view) = view {
+        // SAFETY: the copied record fits; its C field layout has no padding.
         unsafe {
-            std::ptr::copy_nonoverlapping(handle as *const u8, words.as_mut_ptr().cast(), size_of::<RtvRecord>())
+            std::ptr::copy_nonoverlapping(std::ptr::from_ref(&view).cast::<u8>(), words.as_mut_ptr().cast(), size_of::<RtvRecord>())
         };
     }
     words
@@ -951,7 +1646,9 @@ const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     // Before it is written down: the bind is the first call translated at
     // the call, or the first written down again ([`in_order`]).
-    front(this).bound(bakes(pipeline));
+    let front = front(this);
+    front.bound(bakes(pipeline));
+    front.hint_pipeline(pipeline);
     put_pipeline(this, pipeline);
 }
 extern "system" fn list_close(this: This) -> HRESULT {
@@ -993,12 +1690,18 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 }
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     if !barriers.is_null() {
-        front(this).put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+        // SAFETY: the title passes the requested number of barrier records.
+        front(this).put_barriers(unsafe { std::slice::from_raw_parts(barriers, count as usize) });
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 { return; }
+    if let Some((words, len)) = super::scoped_group_words(count, groups) {
+        front(this).put(BARRIER_GROUPS, &words[..len]);
+    } else {
+        front(this).put(BARRIER_GROUPS, &[]);
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -1013,53 +1716,65 @@ extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
-    let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    let heaps = if items.is_null() || count == 0 {
+        &[]
+    } else {
+        // SAFETY: the title passes `count` heap interfaces.
+        unsafe { std::slice::from_raw_parts(items, count as usize) }
+    };
+    front(this).put(HEAPS, &crate::draw::heap_bindings(heaps).map(|heap| heap as u64));
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
-    let count = if values.is_null() { 0 } else { count };
-    front(this).put_with(
-        op,
-        &[u64::from(slot) | u64::from(offset) << 32, u64::from(count)],
-        &[bytes_of(values, count as usize)],
-    );
+    let values = if values.is_null() || count == 0 {
+        &[]
+    } else {
+        // SAFETY: the title passes `count` readable root constants.
+        unsafe { std::slice::from_raw_parts(values, count as usize) }
+    };
+    front(this).put_constant_array(op, slot, offset, values);
 }
 extern "system" fn compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
-    constants(this, COMPUTE_CONSTANTS, slot, count, values, offset);
+    constants(this, PACKED_COMPUTE_CONSTANTS, slot, count, values, offset);
 }
 extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
-    constants(this, GRAPHICS_CONSTANTS, slot, count, values, offset);
+    constants(this, PACKED_GRAPHICS_CONSTANTS, slot, count, values, offset);
 }
 extern "system" fn index_buffer(this: This, view: *const IndexView) {
-    let given = !view.is_null();
-    front(this).put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
+    front(this).put_with(INDEX_BUFFER, &[], &[bytes_of(view, 1)]);
 }
 extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
-    let given = !views.is_null();
+    let count = count.min((VERTEX_SLOTS as u32).saturating_sub(start));
+    if count == 0 { return; }
     front(this).put_with(
         VERTEX_BUFFERS,
-        &[u64::from(start) | u64::from(count) << 32, u64::from(given)],
+        &[u64::from(start) | u64::from(count) << 32],
         &[bytes_of(views, count as usize)],
     );
+}
+extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) {
+    if let Some(copy) = super::prepare_buffer_copy(dst, dst_offset, src, src_offset, len) {
+        front(this).put(COPY_BUFFER, &copy);
+    }
 }
 extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
     let count = if handles.is_null() { 0 } else { (count as usize).min(8) };
     // SAFETY: the title passes a handle or null.
-    let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+    let depth = crate::descriptor::dsv_record(unsafe { depth.as_ref() }.copied().unwrap_or(0));
     let mut records = [0u64; RECORD * 9];
     let mut present = 0u64;
     for i in 0..count {
         // SAFETY: the title passes `count` handles, or the first of a range
         // of views of 128 bytes.
         let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
-        present |= u64::from(handle != 0) << i;
-        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
+        let view = super::target_record(handle);
+        present |= u64::from(view.is_some()) << i;
+        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(view));
     }
     records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
     let records = &records[..(count + 1) * RECORD];
     front(this).put_with(
         TARGETS,
-        &[count as u64, present, u64::from(depth != 0)],
+        &[count as u64, present, u64::from(depth.is_some())],
         &[bytes_of(records.as_ptr(), records.len())],
     );
 }
@@ -1068,7 +1783,8 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
-    let view = record(handle);
+    let Some(view) = crate::descriptor::rtv_record(handle) else { return };
+    let view = record(Some(view));
     front(this).put_with(
         CLEAR_RTV,
         &[u64::from(count)],
@@ -1088,10 +1804,11 @@ extern "system" fn clear_dsv(
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
-    let view = record(handle);
+    let Some(view) = crate::descriptor::dsv_record(handle) else { return };
+    let view = record(Some(view));
     front(this).put_with(
         CLEAR_DSV,
-        &[u64::from(count), u64::from(flags) | u64::from(stencil) << 32, Word::word(depth)],
+        &[u64::from(count), u64::from(flags & 3) | u64::from(stencil) << 32, Word::word(depth)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
     );
 }
@@ -1104,15 +1821,77 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    if dst.is_null() || src.is_null() {
-        return;
+    // SAFETY: the title passes ABI locations and a six-word box or null.
+    let Some(copy) = (unsafe { PreparedTextureCopy::from_title(dst, src) }) else { return };
+    let region = unsafe { source_box.as_ref() };
+    let mut words = [0; 27];
+    words[0] = u64::from(x) | u64::from(y) << 32;
+    words[1] = u64::from(z) | u64::from(region.is_some()) << 32
+        | u64::from(copy.upload_bytes.is_some()) << 33 | u64::from(copy.readback.is_some()) << 34;
+    let mut next = 2;
+    for location in [copy.dst, copy.src] {
+        words[next] = location.resource as u64;
+        words[next + 1] = u64::from(location.kind);
+        next += 2;
+        if location.kind == FOOTPRINT {
+            words[next..next + 4].copy_from_slice(&location.footprint.words());
+            next += 4;
+        } else {
+            words[next - 1] |= u64::from(location.footprint.offset as u32) << 32;
+        }
     }
-    let boxed = !source_box.is_null();
-    front(this).put_with(
-        COPY_TEXTURE,
-        &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
-        &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
-    );
+    if let Some(bytes) = copy.upload_bytes {
+        words[next] = bytes;
+        next += 1;
+    }
+    if let Some(layout) = copy.readback {
+        words[next..next + 4].copy_from_slice(&layout.footprint.words());
+        words[next + 4] = layout.host_bytes;
+        words[next + 5] = layout.title_bytes;
+        words[next + 6..next + 9].copy_from_slice(&layout.rows);
+        next += 9;
+    }
+    if let Some(region) = region {
+        for pair in region.chunks_exact(2) {
+            words[next] = u64::from(pair[0]) | u64::from(pair[1]) << 32;
+            next += 1;
+        }
+    }
+    front(this).put(COPY_TEXTURE, &words[..next]);
+}
+
+fn texture_copy_from_words(words: &[u64]) -> (PreparedTextureCopy, usize) {
+    use crate::resource::PlacedFootprint;
+    let mut next = 2;
+    let mut location = || {
+        let resource = words[next] as This;
+        let bits = words[next + 1];
+        let kind = bits as u32;
+        next += 2;
+        let footprint = if kind == FOOTPRINT {
+            let footprint = PlacedFootprint::from_words(words[next..next + 4].try_into().unwrap());
+            next += 4;
+            footprint
+        } else { PlacedFootprint::from_words([bits >> 32, 0, 0, 0]) };
+        CopyLocation { resource, kind, footprint }
+    };
+    let dst = location();
+    let src = location();
+    let upload_bytes = (words[1] & (1 << 33) != 0).then(|| {
+        let bytes = words[next];
+        next += 1;
+        bytes
+    });
+    let readback = (words[1] & (1 << 34) != 0).then(|| {
+        let layout = PreparedReadback {
+            footprint: PlacedFootprint::from_words(words[next..next + 4].try_into().unwrap()),
+            host_bytes: words[next + 4], title_bytes: words[next + 5],
+            rows: words[next + 6..next + 9].try_into().unwrap(),
+        };
+        next += 9;
+        layout
+    });
+    (PreparedTextureCopy { dst, src, upload_bytes, readback }, next)
 }
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 extern "system" fn copy_texture_region_x(
@@ -1162,7 +1941,10 @@ fn prepared_graphics_signatures() -> bool {
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 #[cfg_attr(test, allow(dead_code))] // (the tests translate with `tests::translate`)
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+fn translate(list: This, stream: &[u64], recording: &Recording, left: impl Fn() -> bool) -> (u64, bool) {
+    static TIMING: OnceLock<bool> = OnceLock::new();
+    let mut timing = (*TIMING.get_or_init(|| crate::switch::on("VICTORY_TRANSLATE_TIMING")))
+        .then(|| PlaybackTiming([[0; 3]; PLAYBACK_OPS]));
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut prepared_draws = 0;
     let mut compute_tables = [0, 0];
@@ -1171,10 +1953,16 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     let mut skip = left();
     let single_graphics = native_single_graphics();
     while i < stream.len() {
-        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let header = stream[i];
+        let (op, len) = (header & 0xffff, (header >> 16) as u32 as usize);
+        let _operation = timing.as_mut().map(|timing| PlaybackOp {
+            totals: &mut timing.0[op as usize], began: std::time::Instant::now(),
+        });
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
-        let count = if matches!(op, NATIVE_GRAPHICS_TABLES | NATIVE_COMPUTE_TABLES | PACKED_COMPUTE_CONSTANTS | PACKED_GRAPHICS_CONSTANTS) {
+        let count = if matches!(op, PACKED_COMPUTE_CONSTANTS | PACKED_GRAPHICS_CONSTANTS) {
+            header >> 48
+        } else if matches!(op, NATIVE_GRAPHICS_TABLES | NATIVE_COMPUTE_TABLES) {
             (len / 2) as u64
         } else {
             1
@@ -1208,36 +1996,45 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
-            NATIVE_INDIRECT_DRAW | PREPARED_INDIRECT_DRAW => {
+            NATIVE_INDIRECT_DRAW | PREPARED_INDIRECT_DRAW | PREPARED_PADDED_DRAW => {
                 super::count_draw();
                 let (layout, address) = (w[0], w[1]);
-                let prepared = (op == PREPARED_INDIRECT_DRAW).then(|| {
-                    // SAFETY: this opcode stores a reference to a process-wide
-                    // cached Windows signature, independent of the title object.
-                    unsafe { &*(layout as *const crate::draw::NativeIndirectSignature) }
-                });
-                let (kind, stride) = prepared.map_or((layout as u32, (layout >> 32) as u32), |p| (p.kind, p.stride));
+                let prepared = match op {
+                    PREPARED_INDIRECT_DRAW => {
+                        // SAFETY: this opcode stores a process-wide Windows signature.
+                        Some(NativeSignature::Common(unsafe { &*(layout as *const NativeIndirectSignature) }))
+                    }
+                    PREPARED_PADDED_DRAW => Some(recording.padded_indirect(layout as usize)),
+                    _ => None,
+                };
+                let (kind, stride) = prepared.as_ref().map_or((layout as u32, (layout >> 32) as u32), |p| (p.layout.kind, p.layout.stride));
+                let had_prepared = prepared.is_some();
                 let mut ran = false;
                 super::with_state_on(super::host_list_held(list), list, |host, state| {
-                    ran = if single_graphics || prepared.is_some() {
+                    ran = if single_graphics || had_prepared {
                         state.execute_single_graphics_record(host, kind, stride, address, prepared)
                     } else {
-                        state.execute_indirect(host, (kind, stride, 1), address, None)
+                        state.execute_indirect(host, (kind, stride, 1), address, None, None)
                     };
                 });
                 note_native_indirect(ran);
-                prepared_draws += u64::from(ran && prepared.is_some());
+                prepared_draws += u64::from(ran && had_prepared);
             }
-            PREPARED_SINGLE_INDIRECT => {
+            PREPARED_SINGLE_INDIRECT | PREPARED_PADDED_INDIRECT => {
                 super::count_draw();
-                // SAFETY: the recorder stores a process-wide Windows signature.
-                let prepared = unsafe { &*(w[0] as *const crate::draw::NativeIndirectSignature) };
+                let prepared = if op == PREPARED_SINGLE_INDIRECT {
+                    // SAFETY: this opcode stores a process-wide Windows signature.
+                    NativeSignature::Common(unsafe { &*(w[0] as *const NativeIndirectSignature) })
+                } else {
+                    recording.padded_indirect(w[0] as usize)
+                };
+                let compute = prepared.layout.kind == 2;
                 let mut ran = false;
                 super::with_state_on(super::host_list_held(list), list, |host, state| {
                     ran = state.execute_prepared_record(host, w[1], prepared);
                 });
                 if ran {
-                    prepared_single[usize::from(prepared.kind == 2)] += 1;
+                    prepared_single[usize::from(compute)] += 1;
                 } else {
                     super::INDIRECT.fetch_add(1, Relaxed);
                     prepared_single[2] += 1;
@@ -1268,67 +2065,71 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 closed = true;
             }
             BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
+                super::prepared_barriers(list, w.chunks_exact(3).map(Barrier::from_words));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                super::emit_group_wait(list, w);
+                if w.is_empty() {
+                    // Consecutive global barriers have no intervening work.
+                    let before = i;
+                    while stream.get(i) == Some(&BARRIER_GROUPS) { i += 1; }
+                    let repeats = (i - before) as u64;
+                    if calls / 64 != (calls + repeats) / 64 { skip = left(); }
+                    calls += repeats;
+                }
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+            HEAPS => super::with_binding(list, |state| state.set_heap_bindings([w[0] as usize, w[1] as usize])),
+            INDEX_BUFFER => {
+                // SAFETY: the recorder emits an initialized view or no words.
+                let view = unsafe { at::<IndexView>(w, 0, w.len()).as_ref() };
+                super::with_binding(list, |state| state.set_index_buffer(view));
             }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
+                let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
+                super::with_binding(list, |state| {
+                    if w.len() == 1 {
+                        state.clear_vertex_buffers(start, count);
+                    } else {
+                        // SAFETY: the recorder copied count aligned views.
+                        let views = unsafe { std::slice::from_raw_parts(at_or::<VertexView>(w, 1), count as usize) };
+                        state.set_vertex_buffers(start, views);
                     }
-                }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                });
+            }
+            COPY_BUFFER => super::prepared_buffer_copy(list, [w[0], w[1], w[2]]),
+            TARGETS => {
+                // SAFETY: only the recorder's initialized RtvRecord slots
+                // are marked present. Each record is aligned in the stream.
+                let view = |k| unsafe { at_or::<RtvRecord>(w, 3 + k * RECORD).read() };
+                let records = (0..n).map(|k| (w[1] >> k & 1 != 0).then(|| view(k)));
+                let depth = (w[2] != 0).then(|| view(n));
+                super::with_state(list, |list, state| state.set_targets(list, records, depth));
             }
             CLEAR_RTV => {
-                super::clear_rtv(
-                    list,
-                    w[1..].as_ptr() as u64,
-                    at_or(w, 1 + RECORD),
-                    n as u32,
-                    at(w, 1 + RECORD + 2, n),
-                );
+                if let Some(list) = super::host_list(list) {
+                    // SAFETY: the recorder provided one view and four floats.
+                    let view = unsafe { at_or::<RtvRecord>(w, 1).read() };
+                    let color = unsafe { &*at_or::<[f32; 4]>(w, 1 + RECORD) };
+                    super::prepared_clear_rtv(list, view, color, super::clear_rects(at(w, 1 + RECORD + 2, n), n as u32));
+                }
             }
             CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
+                if let Some(list) = super::host_list(list) {
+                    use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+                    // SAFETY: the recorder provided a depth view.
+                    let view = unsafe { at_or::<RtvRecord>(w, 3).read() };
+                    super::prepared_clear_dsv(list, view, D3D12_CLEAR_FLAGS(w[1] as i32), Word::unword(w[2]),
+                        (w[1] >> 32) as u8, super::clear_rects(at(w, 3 + RECORD, n), n as u32));
+                }
             }
             COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
+                let (copy, region) = texture_copy_from_words(w);
+                let boxed = (w[1] >> 32 & 1) as usize;
+                super::copy_prepared_texture_region(list, [w[0] as u32, (w[0] >> 32) as u32, w[1] as u32],
+                    copy, at(w, region, boxed));
             }
             _ => {}
         }
@@ -1440,7 +2241,7 @@ mod tests {
     pub(super) fn translate(_list: This, stream: &[u64]) -> (u64, bool) {
         let (mut i, mut calls, mut closed) = (0, 0, false);
         while i < stream.len() {
-            let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+            let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as u32 as usize);
             let w = &stream[i + 1..i + 1 + len];
             i += 1 + len;
             calls += 1;
@@ -1537,19 +2338,19 @@ mod tests {
     fn a_stream_gives_back_what_was_written() {
         let mut f = Front::default();
         f.recording = Some(Arc::new(Recording::new(0)));
-        f.put(Plain::DRAW_INDEXED as u64, &[3, 1, 0, Word::word(-7i32), 5]);
+        record_plain!(DRAW_INDEXED, f, &[3, 1, 0, Word::word(-7i32), 5]);
         let viewport = [1.0f32, 2.0, 3.0, 4.0, 0.0, 1.0];
         f.put_with(VIEWPORTS, &[1], &[bytes_of(viewport.as_ptr(), 6)]);
-        f.put_with(COMPUTE_CONSTANTS, &[4 | 2 << 32, 3], &[bytes_of([7u32, 8, 9].as_ptr(), 3)]);
+        f.put_constant_array(PACKED_COMPUTE_CONSTANTS, 4, 2, &[7, 8, 9]);
         let s = std::mem::take(&mut f.words);
-        assert_eq!((s[0] & 0xffff, s[0] >> 16), (Plain::DRAW_INDEXED as u64, 5));
-        assert_eq!(<i32 as Word>::unword(s[4]), -7);
-        let w = &s[6..];
+        assert_eq!((s[0] & 0xffff, s[0] >> 16), (Plain::DRAW_INDEXED as u64, 3));
+        assert_eq!(&s[1..4], &[3 | 1 << 32, u64::from(-7i32 as u32) << 32, 5]);
+        let w = &s[4..];
         assert_eq!((w[0] & 0xffff, w[0] >> 16, w[1]), (VIEWPORTS, 4, 1));
         // SAFETY: what was written just now.
         assert_eq!(unsafe { *at::<[f32; 6]>(&w[1..], 1, 1) }, viewport);
         let w = &w[5..];
-        assert_eq!((w[0] & 0xffff, w[0] >> 16), (COMPUTE_CONSTANTS, 4));
+        assert_eq!((w[0] & 0xffff, (w[0] >> 16) as u32, w[0] >> 48), (PACKED_COMPUTE_CONSTANTS, 4, 1));
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
@@ -1564,15 +2365,15 @@ mod tests {
         record_plain!(GRAPHICS_CONSTANT, f, &[2u64, 9, 1]);
         f.put_native_table(NATIVE_GRAPHICS_TABLES, 3, 40);
         record_plain!(GRAPHICS_CONSTANT, f, &[2u64, 10, 1]);
-        f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        record_plain!(DRAW, f, &[3u64, 1, 0, 0]);
         record_plain!(GRAPHICS_CONSTANT, f, &[2u64, 11, 1]);
         assert_eq!(f.words, [
-            PACKED_COMPUTE_CONSTANTS | 4 << 16, 1, 7, 1 | 3 << 32, u32::MAX as u64,
-            PACKED_GRAPHICS_CONSTANTS | 2 << 16, 2 | 1 << 32, 9,
+            PACKED_COMPUTE_CONSTANTS | 4 << 16 | 2 << 48, 1, 7, 1 | 3 << 32, u32::MAX as u64,
+            PACKED_GRAPHICS_CONSTANTS | 2 << 16 | 1 << 48, 2 | 1 << 32, 9,
             NATIVE_GRAPHICS_TABLES | 2 << 16, 3, 40,
-            PACKED_GRAPHICS_CONSTANTS | 2 << 16, 2 | 1 << 32, 10,
-            Plain::DRAW as u64 | 4 << 16, 3, 1, 0, 0,
-            PACKED_GRAPHICS_CONSTANTS | 2 << 16, 2 | 1 << 32, 11,
+            PACKED_GRAPHICS_CONSTANTS | 2 << 16 | 1 << 48, 2 | 1 << 32, 10,
+            Plain::DRAW as u64 | 2 << 16, 3 | 1 << 32, 0,
+            PACKED_GRAPHICS_CONSTANTS | 2 << 16 | 1 << 48, 2 | 1 << 32, 11,
         ]);
         assert_ne!(PACKED_COMPUTE_CONSTANTS, PREPARED_SINGLE_INDIRECT);
         assert_ne!(PACKED_GRAPHICS_CONSTANTS, PREPARED_SINGLE_INDIRECT);
@@ -1584,17 +2385,19 @@ mod tests {
         f.recording = Some(Arc::new(Recording::new(0)));
         f.put_native_table(NATIVE_COMPUTE_TABLES, 1, 10);
         f.put_native_table(NATIVE_COMPUTE_TABLES, 2, 20);
+        f.put_native_table(NATIVE_COMPUTE_TABLES, 1, 11);
         f.put_native_table(NATIVE_GRAPHICS_TABLES, 1, 30);
         f.put_native_table(NATIVE_COMPUTE_TABLES, 1, 40);
-        f.put(Plain::DISPATCH as u64, &[3, 2, 1]);
+        record_plain!(DISPATCH, f, &[3u64, 2, 1]);
         f.put_native_table(NATIVE_COMPUTE_TABLES, 1, 50);
         assert_eq!(f.words, [
-            NATIVE_COMPUTE_TABLES | 4 << 16, 1, 10, 2, 20,
+            NATIVE_COMPUTE_TABLES | 4 << 16, 1, 11, 2, 20,
             NATIVE_GRAPHICS_TABLES | 2 << 16, 1, 30,
             NATIVE_COMPUTE_TABLES | 2 << 16, 1, 40,
-            Plain::DISPATCH as u64 | 3 << 16, 3, 2, 1,
+            Plain::DISPATCH as u64 | 2 << 16, 3 | 2 << 32, 1,
             NATIVE_COMPUTE_TABLES | 2 << 16, 1, 50,
         ]);
+        assert_eq!(f.overwritten_bindings, 1);
     }
 
     /// Work of ours written down in a stream is taken out of it once: run
@@ -1626,13 +2429,13 @@ mod tests {
         f.put(Plain::TOPOLOGY as u64, &[4]);
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        let (calls, closed) = super::translate(std::ptr::null(), &s, || true);
+        let (calls, closed) = super::translate(std::ptr::null(), &s, f.recording.as_deref().unwrap(), || true);
         assert_eq!((calls, closed), (3, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
         // Not let go of, but without a host list behind it: dropped unrun.
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        assert_eq!(super::translate(std::ptr::null(), &s, || false), (1, false));
+        assert_eq!(super::translate(std::ptr::null(), &s, f.recording.as_deref().unwrap(), || false), (1, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
         f.recording = None;
     }
@@ -1641,11 +2444,11 @@ mod tests {
     /// again right after.
     #[test]
     fn a_target_is_the_one_at_the_call() {
-        let mut slot = [0x5256_5476u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let kept = record(slot.as_ptr() as u64);
+        let mut slot = [u64::from(u32::from_le_bytes(*b"vRTV")), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let kept = record(crate::descriptor::rtv_record(slot.as_ptr() as u64));
         slot[1] = 99;
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
-        assert_eq!(record(0), [0; RECORD]);
+        assert_eq!(record(None), [0; RECORD]);
     }
 }

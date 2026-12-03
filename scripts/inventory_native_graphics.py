@@ -15,7 +15,7 @@ from pathlib import Path
 import struct
 
 import capstone
-from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
+from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RCX, X86_REG_RIP
 
 
 class Pe:
@@ -125,32 +125,128 @@ class Pe:
         return sorted(functions)
 
 
-def import_target(pe, instruction, imports, decoder):
-    operand = instruction.operands[0]
-    if operand.type == X86_OP_MEM and operand.mem.base == X86_REG_RIP and operand.mem.index == 0:
+def rip_import(pe, instruction, operand, imports):
+    if (operand.type == X86_OP_MEM and operand.mem.base == X86_REG_RIP
+            and not operand.mem.index and not operand.mem.segment):
         target = instruction.address + instruction.size + operand.mem.disp - pe.base
         return imports.get(target)
+    return None
+
+
+def adjacent_import_load(pe, load, branch, imports):
+    if load.mnemonic != "mov" or load.address + load.size != branch.address:
+        return None
+    if len(load.operands) != 2 or len(branch.operands) != 1:
+        return None
+    register, source = load.operands
+    target = branch.operands[0]
+    if register.type != X86_OP_REG or target.type != X86_OP_REG or register.size != 8:
+        return None
+    if target.reg != register.reg or source.size != 8:
+        return None
+    return rip_import(pe, load, source, imports)
+
+
+def import_target(pe, instruction, imports, decoder):
+    operand = instruction.operands[0]
+    if operand.type == X86_OP_MEM:
+        return rip_import(pe, instruction, operand, imports)
     if operand.type != X86_OP_IMM:
         return None
     # A direct call can enter an ordinary RIP-relative import jump thunk.
     target = operand.imm - pe.base
-    try:
-        at = pe.offset(target, 6)
-        thunk = next(decoder.disasm(pe.bytes(at, 6), pe.base + target, count=1), None)
-    except ValueError:
+    section = next(((start, at, raw) for start, _, at, raw, flags in pe.sections
+                    if start <= target < start + raw and flags & 0x20000000), None)
+    if section is None:
         return None
-    if thunk and thunk.mnemonic == "jmp" and thunk.operands[0].type == X86_OP_MEM:
-        memory = thunk.operands[0].mem
-        if memory.base == X86_REG_RIP and memory.index == 0:
-            return imports.get(thunk.address + thunk.size + memory.disp - pe.base)
+    start, at, raw = section
+    offset = target - start
+    instructions = decoder.disasm(pe.bytes(at + offset, min(10, raw - offset)),
+                                  pe.base + target, count=2)
+    thunk = next(instructions, None)
+    if thunk is None:
+        return None
+    if thunk.mnemonic == "jmp":
+        return rip_import(pe, thunk, thunk.operands[0], imports)
+    # Some import thunks load the slot into a register then jump. The direct
+    # caller starts at the load, so this shape does not assume a fall-through.
+    if thunk.mnemonic == "mov":
+        jump = next(instructions, None)
+        if jump is not None and jump.mnemonic == "jmp":
+            return adjacent_import_load(pe, thunk, jump, imports)
     return None
+
+
+def is_graphics_import(imported):
+    dll = imported["dll"].lower()
+    return any(token in dll for token in ("d3d", "dxgi")) or dll in ("xg.dll", "xg_x.dll")
+
+
+def receiver_slot(pe, body, function, history, call, decoder):
+    """Find a local receiver and vtable load without inferring the interface."""
+    target = call.operands[0]
+    if target.type != X86_OP_MEM or target.size != 8:
+        return None
+    slot = target.mem
+    if (not slot.base or slot.base == X86_REG_RIP or slot.index or slot.segment
+            or slot.disp < 0 or slot.disp % 8):
+        return None
+    receiver = X86_REG_RCX
+    receiver_setup = None
+    expected = call.address
+    for address, size, mnemonic, _ in reversed(history):
+        if address + size != expected:
+            break
+        expected = address
+        offset = address - pe.base - function
+        instruction = next(decoder.disasm(body[offset:offset + size], address, count=1))
+        if any(instruction.group(group) for group in (capstone.CS_GRP_JUMP, capstone.CS_GRP_CALL, capstone.CS_GRP_RET)):
+            break
+        _, writes = instruction.regs_access()
+        written = {instruction.reg_name(reg) for reg in writes}
+        # Use Capstone's canonical register aliases, including partial writes.
+        changes_receiver = register_written(instruction.reg_name(receiver), written)
+        changes_table = register_written(instruction.reg_name(slot.base), written)
+        if not (changes_receiver or changes_table):
+            continue
+        if mnemonic != "mov" or len(instruction.operands) != 2:
+            break
+        dest, source = instruction.operands
+        if dest.type != X86_OP_REG or dest.size != 8:
+            break
+        if changes_table:
+            if (source.type == X86_OP_MEM and source.size == 8 and source.mem.base == receiver
+                    and not (source.mem.index or source.mem.segment or source.mem.disp)):
+                return {"slot": slot.disp // 8, "receiver_register": instruction.reg_name(receiver),
+                        "table_load_rva": address - pe.base, "receiver_setup_rva": receiver_setup,
+                        "graphics_type_proven": False}
+            break
+        if source.type != X86_OP_REG or source.size != 8:
+            break
+        receiver = source.reg
+        if receiver_setup is None:
+            receiver_setup = address - pe.base
+    return None
+
+
+REGISTER_ALIASES = {
+    "rax": ("rax", "eax", "ax", "al", "ah"), "rbx": ("rbx", "ebx", "bx", "bl", "bh"),
+    "rcx": ("rcx", "ecx", "cx", "cl", "ch"), "rdx": ("rdx", "edx", "dx", "dl", "dh"),
+    "rsi": ("rsi", "esi", "si", "sil"), "rdi": ("rdi", "edi", "di", "dil"),
+    "rbp": ("rbp", "ebp", "bp", "bpl"), "rsp": ("rsp", "esp", "sp", "spl"),
+}
+REGISTER_ALIASES.update({f"r{n}": (f"r{n}", f"r{n}d", f"r{n}w", f"r{n}b") for n in range(8, 16)})
+
+
+def register_written(register, written):
+    return any(alias in written for alias in REGISTER_ALIASES.get(register, (register,)))
 
 
 def cursor_guard(pe, body, function, history, branch, decoder):
     """Structural candidate only: the same offsets can belong to non-GPU objects."""
-    if len(history) != 2 or branch[2] not in ("ja", "jae", "jb", "jbe", "je", "jne", "jl", "jle", "jg", "jge"):
+    if len(history) < 2 or branch[2] not in ("ja", "jae", "jb", "jbe", "je", "jne", "jl", "jle", "jg", "jge"):
         return None
-    load, compare = history
+    compare, load = history[-1], history[-2]
     if load[2] != "mov" or compare[2] != "cmp" or "0x18" not in load[3] or "0x30" not in compare[3]:
         return None
     def decode(site):
@@ -193,15 +289,24 @@ def inventory(pe, seeds=(), caller_depth=1):
         body = pe.bytes(pe.offset(start, end - start), end - start)
         decoded = 0
         records = []
-        history = deque(maxlen=2)
+        history = deque(maxlen=8)
         for address, size, mnemonic, operands in lite.disasm_lite(body, pe.base + start):
             decoded += size
             site = (address, size, mnemonic, operands)
             guard = cursor_guard(pe, body, start, history, site, detail)
             if guard:
                 inline_guards.append(guard)
-            history.append(site)
+            previous = history[-1] if history else None
+            if mnemonic == "jmp" and not operands.startswith("0x"):
+                relative = address - pe.base - start
+                instruction = next(detail.disasm(body[relative:relative + size], address, count=1))
+                candidate = receiver_slot(pe, body, start, history, instruction, detail)
+                if candidate:
+                    records.append({"rva": address - pe.base, "size": size,
+                                    "kind": "indirect_tail", "receiver_candidate": candidate})
+                    counts["receiver_slot_tail_candidates"] += 1
             if mnemonic != "call":
+                history.append(site)
                 continue
             relative = address - pe.base - start
             instruction = next(detail.disasm(body[relative:relative + size], address, count=1))
@@ -210,7 +315,7 @@ def inventory(pe, seeds=(), caller_depth=1):
             record = {"rva": address - pe.base, "size": size}
             if imported:
                 record.update(kind="import", **imported)
-                if any(token in imported["dll"].lower() for token in ("d3d", "dxgi")) or imported["dll"].lower() in ("xg.dll", "xg_x.dll"):
+                if is_graphics_import(imported):
                     graphics_functions.add(start)
             elif operand.type == X86_OP_IMM:
                 target = operand.imm - pe.base
@@ -221,10 +326,25 @@ def inventory(pe, seeds=(), caller_depth=1):
             elif operand.type == X86_OP_MEM:
                 record.update(kind="indirect_memory", base=instruction.reg_name(operand.mem.base),
                               index=instruction.reg_name(operand.mem.index), displacement=operand.mem.disp)
+                candidate = receiver_slot(pe, body, start, history, instruction, detail)
+                if candidate:
+                    record["receiver_candidate"] = candidate
+                    counts["receiver_slot_call_candidates"] += 1
             else:
                 record.update(kind="indirect_register", register=instruction.reg_name(operand.reg))
+                if previous and previous[2] == "mov" and "[rip" in previous[3]:
+                    load_address, load_size, _, _ = previous
+                    load_at = load_address - pe.base - start
+                    load = next(detail.disasm(body[load_at:load_at + load_size], load_address, count=1))
+                    candidate = adjacent_import_load(pe, load, instruction, imports)
+                    if candidate:
+                        record.update(import_candidate=candidate, load_rva=load_address - pe.base)
+                        counts["adjacent_iat_register_candidates"] += 1
+                        if is_graphics_import(candidate):
+                            graphics_functions.add(start)
             counts[record["kind"] + "_calls"] += 1
             records.append(record)
+            history.append(site)
         counts["function_bytes"] += len(body)
         counts["undecoded_function_bytes"] += len(body) - decoded
         calls[start] = records
@@ -245,7 +365,8 @@ def inventory(pe, seeds=(), caller_depth=1):
         "limitations": ["Only file-backed PE unwind-function ranges are decoded; leaf/generated code is not covered.",
                         "Linear decoding can include inline data or unreachable bytes; control flow and ABI still require validation.",
                         "Decoded calls are static sites, not execution counts or measured costs.",
-                        "Indirect memory/register calls have unresolved object types; offsets do not prove graphics interfaces.",
+                        "Adjacent IAT loads at register calls are candidates only; other paths may enter the call with a different value.",
+                        "Receiver candidates match local register and table loads only; alternate entries and object types are unresolved.",
                         "Cursor/end guard patterns are structural candidates; non-graphics objects can use the same layout.",
                         "Graphics imports and explicit seeds identify investigation candidates, not approved binary patches."],
         "candidates": [{"rva": start, "end_rva": end, "seed": start in graphics_functions,

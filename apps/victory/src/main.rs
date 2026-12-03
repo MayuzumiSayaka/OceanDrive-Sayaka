@@ -6,6 +6,7 @@
 #[cfg(windows)]
 mod agility;
 mod assets;
+mod geometry_convert;
 mod texture_convert;
 mod census;
 mod inspect;
@@ -35,13 +36,41 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Convert a standalone texture store to native-format DDS files outside the source tree.
+    /// Verify and prepare texture and geometry packages in one external directory.
+    PrepareNativeAssets {
+        /// A texture store, a directory of stores, or a verified native texture package.
+        texture_input: PathBuf,
+        /// A geometry capture, a directory of captures, or a verified native geometry package.
+        geometry_capture: PathBuf,
+        game_dir: PathBuf,
+        output: PathBuf,
+    },
+    /// Convert captured vertex and index data outside the source tree.
+    ConvertGeometry {
+        /// One geometry capture or a directory of captures.
+        capture: PathBuf,
+        game_dir: PathBuf,
+        output: PathBuf,
+        /// Read back all exported payloads and indexes before sealing the package.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Convert a .ttpf store or directory of stores to one native texture package.
     ConvertTextureStore {
         input: PathBuf,
         output: PathBuf,
-        /// Stop after this many metadata entries (zero converts the complete store).
+        /// Maximum metadata entries per store (zero converts the complete store).
         #[arg(long, default_value_t = 0)]
         limit: usize,
+        /// Compare exported texels and reconstructed CPU bytes with the source.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Combine verified native texture packages on the same volume without copying payloads.
+    MergeTexturePackages {
+        output: PathBuf,
+        #[arg(required = true, num_args = 2..=16)]
+        inputs: Vec<PathBuf>,
     },
     /// Inspect standalone texture-store metadata with bounded memory; no game execution.
     TextureStores {
@@ -156,6 +185,9 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// Prepare and save the selected Windows image without mapping or running the title.
+        #[arg(long, conflicts_with = "execute")]
+        prepare_image: bool,
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
@@ -219,8 +251,13 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.command {
+        Command::PrepareNativeAssets { texture_input, geometry_capture, game_dir, output } => {
+            prepare_native_assets(texture_input, geometry_capture, game_dir, output)
+        }
+        Command::ConvertGeometry { capture, game_dir, output, verify } => geometry_convert::run(capture, game_dir, output, verify),
         Command::TextureStores { paths } => assets::run(paths),
-        Command::ConvertTextureStore { input, output, limit } => texture_convert::run(input, output, limit),
+        Command::ConvertTextureStore { input, output, limit, verify } => texture_convert::run(input, output, limit, verify),
+        Command::MergeTexturePackages { output, inputs } => texture_convert::merge::run(&output, &inputs),
         Command::Inspect {
             file,
             imports,
@@ -266,12 +303,15 @@ fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
+            prepare_image,
             console,
             title_args,
         } => {
-            victory_hle::runtime::set_title_args(title_args);
-            load_mods();
-            run::run(&exe, unimplemented, strict, execute, console)
+            if !prepare_image {
+                victory_hle::runtime::set_title_args(title_args);
+                load_mods();
+            }
+            run::run(&exe, unimplemented, strict, execute, prepare_image, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(*options),
@@ -290,6 +330,38 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn prepare_native_assets(texture_input: PathBuf, geometry_capture: PathBuf, game_dir: PathBuf, output: PathBuf) -> Result<()> {
+    use std::io::Write;
+
+    victory_core::ensure_outside_repo(&output)?;
+    std::fs::create_dir(&output)?;
+    let textures = output.join("textures");
+    if texture_input.join("source-index.bin").is_file() {
+        texture_convert::merge::run(&textures, &[texture_input])?;
+    } else {
+        texture_convert::run(texture_input, textures, 0, true)?;
+    }
+    let geometry = output.join("geometry");
+    if geometry_capture.join(victory_formats::pc_geometry::COMPLETE).is_file() {
+        geometry_convert::reuse_verified(&geometry_capture, &geometry)?;
+    } else {
+        geometry_convert::run(geometry_capture, game_dir, geometry, true)?;
+    }
+
+    // The launcher admits the pair only after both verified conversions
+    // return. A partial run leaves its reports but no completion marker.
+    let pending = output.join("native-assets.pending");
+    let completed = output.join("native-assets.complete");
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&pending)?;
+        file.write_all(b"Ocean Drive native assets 1\n")?;
+        file.sync_all()?;
+    }
+    std::fs::rename(pending, completed)?;
+    println!("Verified native assets prepared at {}", output.display());
+    Ok(())
 }
 
 fn show_config() -> Result<()> {

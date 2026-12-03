@@ -103,23 +103,66 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
+fn benchmark_asset_index(variable: &str, files: &[&str]) -> String {
+    use std::io::{ErrorKind, Read};
+    let Some(root) = std::env::var_os(variable).filter(|root| !root.is_empty()) else {
+        return "off".to_owned();
+    };
+    let hash = (|| -> std::io::Result<Option<blake3::Hash>> {
+        let root = Path::new(&root);
+        let mut hash = blake3::Hasher::new();
+        let mut buffer = [0; 64 << 10];
+        let mut found = false;
+        for name in files {
+            hash.update(name.as_bytes());
+            match std::fs::File::open(root.join(name)) {
+                Ok(mut file) => {
+                    found = true;
+                    let mut index = blake3::Hasher::new();
+                    loop {
+                        let bytes = file.read(&mut buffer)?;
+                        if bytes == 0 { break; }
+                        index.update(&buffer[..bytes]);
+                    }
+                    hash.update(b"\x01").update(index.finalize().as_bytes());
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => { hash.update(b"\x00"); }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(found.then(|| hash.finalize()))
+    })();
+    hash.ok().flatten().map_or_else(|| "unavailable".to_owned(), |hash| hash.to_hex().to_string())
+}
+
+#[cfg(windows)]
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
+    prepare_image_only: bool,
     console: Console,
 ) -> Result<()> {
     use std::sync::Arc;
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    if execute {
+    let (texture_package, packed_texture_package, geometry_package) = if execute {
         check_cpu_features()?;
-        victory_hle::prepare_converted_textures();
-    }
+        if std::env::var_os("VICTORY_GEOMETRY_CAPTURE").is_some_and(|value| value == "1") {
+            let path = std::env::var_os("VICTORY_DSTORAGE_LOG").context("geometry capture needs a new VICTORY_DSTORAGE_LOG path")?;
+            let path = Path::new(&path);
+            victory_core::ensure_outside_repo(path)?;
+            anyhow::ensure!(!path.exists(), "geometry capture log already exists at {}", path.display());
+            anyhow::ensure!(victory_hle::modules::dstorage::prepare_geometry_capture(),
+                "could not create geometry capture log at {}", path.display());
+        }
+        let (texture, packed) = victory_hle::prepare_converted_textures();
+        (texture, packed, victory_hle::prepare_converted_geometry())
+    } else { (false, false, false) };
     // A title that relaunched itself: the old process must be gone first.
-    victory_hle::modules::lifecycle::wait_for_previous();
+    if !prepare_image_only { victory_hle::modules::lifecycle::wait_for_previous(); }
     let cfg = victory_core::Config::load()?;
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
@@ -132,6 +175,7 @@ pub fn run(
     // comparison, and on Series X what that path alone looks like.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
+    let stall_bench = std::env::var_os("VICTORY_STALL_BENCH").is_some_and(|v| v == "1");
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
     }
@@ -148,7 +192,7 @@ pub fn run(
     let found = title_executable(exe)?;
     let exe = found.as_path();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let mut prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare_owned(original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -159,6 +203,8 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let mut prepared_upscaler = None;
+    let mut scene = [0, 0];
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
         if upscaler.is_some() && render_1080p {
@@ -166,6 +212,7 @@ pub fn run(
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
             .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
+        scene = [w, h];
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
@@ -175,6 +222,8 @@ pub fn run(
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
                 let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                prepared_upscaler = Some(mode);
+                scene = [rw, rh];
                 println!(
                     "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     native_1440p::WIDTH,
@@ -194,6 +243,7 @@ pub fn run(
     } else if let Some(mode) = upscaler {
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
+                prepared_upscaler = Some(mode);
                 println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
             }
@@ -205,14 +255,19 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let image = victory_loader::load(&prepared, &images)?;
-    // The program is mapped from the copy `load` wrote: the file's bytes
-    // and their patched copy are not read again, and were held for the
-    // whole run (two blocks of 114.7 MB each for the title, in
-    // physical memory: run 65's memory map).
+    if stall_bench {
+        let upscaling = prepared_upscaler.is_some();
+        tracing::info!(framegen = available.framegen || available.fsr_framegen,
+            dlss = available.dlss && upscaling, fsr = fsr_path && upscaling,
+            scale = prepared_upscaler.map_or(1.0, |mode| mode.scale()), "benchmark presentation configuration");
+        let (output_width, output_height) = if native_1440p { (native_1440p::WIDTH, native_1440p::HEIGHT) } else { (0, 0) };
+        let console_profile = match console { Console::SeriesX => "SeriesX", Console::SeriesS => "SeriesS" };
+        tracing::info!(title_build = %hash, console_profile, output_width, output_height,
+            scene_width = scene[0], scene_height = scene[1],
+            mode = prepared_upscaler.map_or("off", |mode| mode.name()), "benchmark title configuration");
+    }
     #[cfg(windows)]
-    let supported_series_build = execute && prepared.original_hash.to_hex().as_str() == native_1440p::RETAIL_BUILD;
+    let supported_series_build = hash.as_str() == native_1440p::RETAIL_BUILD;
     #[cfg(windows)]
     let action_keys = if execute {
         std::env::var_os("VICTORY_ACTION_KEYS_FILE")
@@ -231,11 +286,15 @@ pub fn run(
     #[cfg(windows)]
     let direct_rendering = execute && std::env::var_os("VICTORY_DIRECT_RENDERING").is_some_and(|v| v == "1");
     #[cfg(windows)]
-    let native_root_tables = execute && std::env::var_os("VICTORY_NATIVE_ROOT_TABLES").is_some_and(|v| v == "1");
+    let select_native = execute || prepare_image_only;
     #[cfg(windows)]
-    let native_indirect_draws = execute && std::env::var_os("VICTORY_NATIVE_INDIRECT_DRAWS").is_some_and(|v| v == "1");
+    let native_root_tables = select_native && std::env::var_os("VICTORY_NATIVE_ROOT_TABLES").is_some_and(|v| v == "1");
     #[cfg(windows)]
-    if native_root_tables || native_indirect_draws {
+    let native_indirect_draws = select_native && std::env::var_os("VICTORY_NATIVE_INDIRECT_DRAWS").is_some_and(|v| v == "1");
+    #[cfg(windows)]
+    let native_direct_draws = select_native && std::env::var_os("VICTORY_NATIVE_DIRECT_DRAWS").is_some_and(|v| v == "1");
+    #[cfg(windows)]
+    if native_root_tables || native_indirect_draws || native_direct_draws {
         anyhow::ensure!(
             supported_series_build,
             "native rendering calls require the supported Series build {}",
@@ -247,8 +306,62 @@ pub fn run(
         println!("render recording  immediate Windows command lists; command replay disabled");
     }
     let image_name = prepared.file_name();
+    let native_render = victory_loader::native_render::prepare_image(
+        &mut prepared, native_root_tables, native_indirect_draws, native_direct_draws,
+    ).context("preparing native graphics calls")?;
+    if prepare_image_only {
+        let path = victory_loader::publish_image(&prepared, &images)?;
+        println!("prepared image {} ({} native bridge addresses)", path.display(), native_render.bridge_count());
+        return Ok(());
+    }
+    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if stall_bench {
+        let enabled = |name| std::env::var_os(name).is_some_and(|value| value == "1");
+        tracing::info!(native_root_tables, native_indirect_draws, native_direct_draws, direct_rendering,
+            native_entry_points = native_render.bridge_count(),
+            texture_package, packed_texture_package, geometry_package,
+            compiled_refresh = enabled("VICTORY_COMPILED_REFRESH"),
+            disjoint_refresh_front = enabled("VICTORY_DISJOINT_REFRESH_FRONT"),
+            compiled_detile = enabled("VICTORY_COMPILED_DETILE"),
+            array_mip_staging = enabled("VICTORY_ARRAY_MIP_STAGING"),
+            direct_texture_uploads = enabled("VICTORY_DIRECT_TEXTURE_UPLOADS"),
+            fragmented_texture_reads = enabled("VICTORY_FRAGMENTED_TEXTURE_READS"),
+            packed_upload_fills = enabled("VICTORY_PACKED_UPLOAD_FILLS"),
+            defer_texture_backing = enabled("VICTORY_DEFER_TEXTURE_BACKING"),
+            defer_geometry_backing = enabled("VICTORY_DEFER_GEOMETRY_BACKING"),
+            geometry_gpu_upload_requested = enabled("VICTORY_GEOMETRY_GPU_UPLOAD"),
+            geometry_async_upload_requested = enabled("VICTORY_GEOMETRY_ASYNC_UPLOAD"),
+            stream_uploads = enabled("VICTORY_STREAM_UPLOADS"),
+            stream_prepare_native_textures = enabled("VICTORY_STREAM_PREPARE_NATIVE_TEXTURES"),
+            native_texture_lazy_staging = enabled("VICTORY_NATIVE_TEXTURE_LAZY_STAGING"),
+            scoped_buffer_barriers_requested = enabled("VICTORY_SCOPED_BUFFER_BARRIERS"),
+            "benchmark native configuration");
+        let textures = benchmark_asset_index("VICTORY_PC_TEXTURES", &["source-index.bin", "packed-index.bin"]);
+        let geometry = benchmark_asset_index("VICTORY_PC_GEOMETRY", &["geometry-index.bin", "geometry-locations.bin"]);
+        let geometry_payloads = benchmark_asset_index("VICTORY_PC_GEOMETRY", &["geometry-payload-index.bin"]);
+        let geometry_mixed = benchmark_asset_index("VICTORY_PC_GEOMETRY", &["geometry-mixed-index.bin"]);
+        tracing::info!(textures = %textures, geometry = %geometry, geometry_payloads = %geometry_payloads,
+            geometry_mixed = %geometry_mixed, "benchmark asset index configuration");
+    }
+    let image = victory_loader::load(&prepared, &images)?;
+    // SAFETY: load mapped this prepared image without running title code.
+    unsafe {
+        native_render.bind(
+            image.base(), victory_hle::native_graphics_table_entry(), victory_hle::native_indirect_entry(),
+            victory_hle::native_graphics_root_entries(), victory_hle::native_compute_root_entries(),
+            victory_hle::native_direct_draw_entries(),
+        )
+    }.context("binding prepared native graphics calls")?;
+    if native_root_tables {
+        println!("native render  prepared graphics root, compute state, barrier flush, resource-copy and clear call sites");
+    }
+    if native_indirect_draws {
+        println!("native render  prepared 10 single-record indirect call sites");
+    }
+    if native_direct_draws {
+        println!("native render  prepared direct draw, compute dispatch and mesh dispatch call sites");
+    }
     drop(prepared);
-    drop(original);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
     #[cfg(windows)]
@@ -353,26 +466,6 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
-    #[cfg(windows)]
-    if native_root_tables {
-        // SAFETY: the original build was verified, and nothing has run in this image.
-        unsafe {
-            victory_loader::native_render::install_graphics_tables(
-                image.base(), image.info().size_of_image as usize, victory_hle::native_graphics_table_entry(),
-            )
-        }.context("installing native graphics-table calls")?;
-        println!("native render  installed graphics-table calls at title RVAs 0x321ec and 0x3222a");
-    }
-    #[cfg(windows)]
-    if native_indirect_draws {
-        // SAFETY: the original build was verified, and nothing has run in this image.
-        unsafe {
-            victory_loader::native_render::install_indirect_draws(
-                image.base(), image.info().size_of_image as usize, victory_hle::native_indirect_entry(),
-            )
-        }.context("installing native indirect draws")?;
-        println!("native render  installed indirect draws at title RVAs 0x4e33f74 and 0x555e95b");
-    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
@@ -410,6 +503,7 @@ pub fn run(
     #[cfg(windows)]
     {
         let pipelines = cfg.cache_subdir("pipelines")?;
+        victory_hle::known_pipelines::prepare_indirect();
         victory_hle::known_pipelines::preload_used(&pipelines, 4, None, |done, total, ready| {
             println!("startup-pipelines {done} {total} {ready}");
         });
@@ -886,6 +980,6 @@ mod cpu_check_tests {
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
+pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
 }

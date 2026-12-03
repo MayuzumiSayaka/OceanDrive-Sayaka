@@ -308,10 +308,35 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+struct ClampCode;
+
+impl victory_pipeline::Converter for ClampCode {
+    fn id(&self) -> &'static str { "indirect-clamp.dxbc" }
+
+    fn version(&self) -> u32 { 1 }
+
+    fn convert(&self, source: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok(compile_clamp(source)?)
+    }
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = source.as_bytes();
+    if let Some(cache) = crate::shader_cache::configured()
+        && let Ok(path) = cache.get_or_convert(&ClampCode, source)
+        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(clamp) = clamp_from_code(device, &bytes)
+    {
+        return Ok(clamp);
+    }
+    let code = compile_clamp(source)?;
+    clamp_from_code(device, &code)
+}
+
+fn compile_clamp(source: &[u8]) -> windows::core::Result<Vec<u8>> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -344,10 +369,16 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    // SAFETY: these bytes are owned by the live compiler blob.
     unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        Ok(std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()).to_vec())
+    }
+}
+
+fn clamp_from_code(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<Clamp> {
+    // SAFETY: the input bytecode stays live. D3D12 validates the bytecode and
+    // its embedded root signature before creating the device objects.
+    unsafe {
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
@@ -363,6 +394,22 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     }
 }
 
+pub(crate) fn prepare_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PREPARE_INDIRECT"))
+}
+
+pub(crate) fn prepare() {
+    let started = std::time::Instant::now();
+    let general = clamp().is_some();
+    let batched = crate::draw::batches() != 0 && batch_clamp().is_some();
+    let signatures = [0, 1, 2].into_iter().filter(|&kind| {
+        min_stride(kind).and_then(|stride| crate::draw::native_signature(kind, stride)).is_some()
+    }).count();
+    tracing::info!(general, batched, signatures, ms = started.elapsed().as_millis() as u64,
+        "indirect execution prepared before title startup");
+}
+
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
 pub(crate) fn min_stride(kind: u32) -> Option<u32> {
     match kind {
@@ -373,21 +420,34 @@ pub(crate) fn min_stride(kind: u32) -> Option<u32> {
     }
 }
 
-/// Validates record alignment and returns the scratch byte size `stride * records`.
+/// Immutable layout lowered alongside the native Windows command signature.
+#[derive(Clone, Copy)]
+pub(crate) struct ClampLayout {
+    pub(crate) kind: u32,
+    pub(crate) stride: u32,
+}
+
+impl ClampLayout {
+    pub(crate) fn new(kind: u32, stride: u32) -> Option<Self> {
+        (stride >= min_stride(kind)? && stride.is_multiple_of(4)).then_some(Self { kind, stride })
+    }
+
+    fn bytes(self, records: u32, src_offset: u64, count_offset: Option<u64>) -> Option<u64> {
+        if !src_offset.is_multiple_of(4) || count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
+            return None;
+        }
+        let bytes = u64::from(self.stride) * u64::from(records);
+        (bytes <= u64::from(u32::MAX)).then_some(bytes)
+    }
+}
+
+#[cfg(test)]
 fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
     count_offset: Option<u64>,
 ) -> Option<u64> {
-    let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
-        return None;
-    }
-    if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
-        return None;
-    }
-    let bytes = u64::from(stride).checked_mul(u64::from(records))?;
-    (bytes <= u64::from(u32::MAX)).then_some(bytes)
+    ClampLayout::new(kind, stride)?.bytes(records, src_offset, count_offset)
 }
 
 /// Records, in `list`, the non-destructive clamp of up to `records` records of
@@ -397,85 +457,66 @@ fn validate_layout(
 /// until the next clamp into it: executions read it with no barrier of
 /// their own. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). `None` if the clamp or alignment is not
-/// available.
+/// available. `ahead` selects a graphics window. Speculative records outside
+/// the allowed counts are left empty to avoid spending the list's draw budget.
 pub(crate) fn bound(
     list: &HostList,
-    src: (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
-    spec: (u32, u32, u32),
-) -> Option<ID3D12Resource> {
-    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
-}
-
-/// [`bound`] for a window of records clamped ahead of the draws that will
-/// read them (`crate::draw`'s windows; no count buffer). The records past
-/// the ones the title filled are whatever the buffer holds, and each
-/// record clamped charges the list's budget when it is clamped: a slot of
-/// all ones, clamped to the most a mesh dispatch runs (65,535 groups),
-/// charged a sixteenth of the budget, so sixteen of them emptied every
-/// draw of the list after them (run 93: "the largest group count asked for
-/// 4294967295", 43 to 153 such records a frame). Here a record that asks
-/// for more than can run is left empty and charges nothing; a record
-/// clamped alone is clamped and charged as before.
-pub(crate) fn bound_ahead(
-    list: &HostList,
-    src: (&ID3D12Resource, u64),
-    spec: (u32, u32, u32),
-) -> Option<ID3D12Resource> {
-    let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
-}
-
-/// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
-/// the list left it in; afterwards the list knows it is readable as
-/// indirect arguments.
-#[allow(clippy::too_many_arguments)]
-fn clamp_into(
-    list: &HostList,
-    c: &Clamp,
-    dst: &ID3D12Resource,
-    budget: u64,
-    src: (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
-    spec: (u32, u32, u32),
+    src: (u64, u64),
+    count: Option<(u64, u64)>,
+    layout: ClampLayout,
+    records: u32,
     ahead: bool,
-) -> bool {
-    let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
-    if recorded {
-        list.indirect_readable(dst);
-    }
-    recorded
+) -> Option<ID3D12Resource> {
+    let bytes = layout.bytes(records, src.1, count.map(|(_, off)| off))?;
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let before = list.indirect_state(&dst);
+    record_validated_clamp(c, &list.list, (&dst, before), budget, src, count,
+        (layout.kind, layout.stride, records), ahead, bytes).then(|| {
+        list.indirect_readable(&dst);
+        dst
+    })
 }
 
 /// Records the clamp into `dst`, which is in state `before` (common, or
 /// indirect arguments after an earlier clamp into it), and leaves `dst` in
 /// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
-/// their draws ([`bound_ahead`]). False, with nothing recorded, if the
+/// their draws. False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
-    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
-    (src, src_offset): (&ID3D12Resource, u64),
+    src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
-    (kind, stride, records): (u32, u32, u32),
+    spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
-    let Some(bytes) = validate_layout(
-        (kind, stride, records),
-        src_offset,
-        count.map(|(_, off)| off),
-    ) else {
+    let Some(bytes) = validate_layout(spec, src.1, count.map(|(_, off)| off)) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
+    // SAFETY: live buffers supplied by the harness.
+    let src = (unsafe { src.0.GetGPUVirtualAddress() }, src.1);
+    let count = count.map(|(buf, off)| (unsafe { buf.GetGPUVirtualAddress() }, off));
+    record_validated_clamp(c, l, dst, budget, src, count, spec, ahead, bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_validated_clamp(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    (src_base, src_offset): (u64, u64),
+    count: Option<(u64, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    ahead: bool,
+    bytes: u64,
+) -> bool {
+    // SAFETY: the caller owns a live scratch resource.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() };
     if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
@@ -492,9 +533,7 @@ fn record_clamp_as(
         }
     };
     let (count_gpu, has_count, count_offset) = match count {
-        Some((buf, off)) => {
-            // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
+        Some((base, off)) => {
             if !base.is_multiple_of(4) {
                 return false;
             }
@@ -574,31 +613,30 @@ fn batch_clamp() -> Option<&'static Clamp> {
 }
 
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
-/// the executions recorded after it, of `source` (a host copy's number and
-/// buffer) and of the `recent` ones after it. The table to add them to,
+/// the executions recorded after it, of `source` (copy ID and GPU address)
+/// and the `recent` host copies. The table to add them to,
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
 /// clamp is not available.
 pub(crate) fn open_batch<'a>(
     list: &HostList,
-    source: (u64, &ID3D12Resource),
-    recent: impl Iterator<Item = (u64, &'a ID3D12Resource)>,
+    (first_id, gpu): (u64, u64),
+    recent: impl Iterator<Item = (u64, u64, &'a ID3D12Resource)>,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
     let (jobs, at) = list.scratch(batch::TABLE)?;
     let (dst, base, before) = list.batch_place()?;
-    let gpu = |b: &ID3D12Resource| {
-        // SAFETY: a live buffer.
-        Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
-    };
+    if !gpu.is_multiple_of(4) {
+        return None;
+    }
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
-    let mut sources = [gpu(source.1)?; batch::SOURCES];
-    ids[0] = source.0;
-    let others = recent.filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
-    for (i, (id, buffer)) in others.enumerate() {
-        if let Some(at) = gpu(buffer) {
+    let mut sources = [gpu; batch::SOURCES];
+    ids[0] = first_id;
+    let others = recent.filter(|(id, _, _)| *id != first_id).take(batch::SOURCES - 1);
+    for (i, (id, at, buffer)) in others.enumerate() {
+        if at.is_multiple_of(4) {
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
             list.keep_indirect_source(buffer);
@@ -641,6 +679,19 @@ pub(crate) mod tests {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
+
+    fn bound(
+        list: &HostList,
+        src: (&ID3D12Resource, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        (kind, stride, records): (u32, u32, u32),
+    ) -> Option<ID3D12Resource> {
+        let address = |(buffer, offset): (&ID3D12Resource, u64)| {
+            // SAFETY: the test retains this buffer through submission.
+            (unsafe { buffer.GetGPUVirtualAddress() }, offset)
+        };
+        super::bound(list, address(src), count.map(address), ClampLayout::new(kind, stride)?, records, false)
+    }
 
     const WORKER_CS: &str = r#"
 #define RS "UAV(u0)"
@@ -2978,7 +3029,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     }
 
     /// The windows of `warp_window_executions_read_their_records_with_no_barrier_between`
-    /// through a host list (`bound_ahead`, the list's tracked scratch state,
+    /// through a host list (`bound`, the list's tracked scratch state,
     /// `Host::execute`), twice: on the first recording the scratch buffer
     /// starts common, on the second (after the reset) it starts common
     /// again. With the debug layer on (`VICTORY_D3D12_DEBUG=1` in a
@@ -3045,8 +3096,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             // SAFETY: the mapping holds 256 bytes; nothing runs.
             unsafe { std::ptr::write_bytes(hits_ptr, 0, 256) };
             for (groups, src) in windows.iter().zip(&sources) {
-                let spec = (KIND_DISPATCH, STEP, groups.len() as u32);
-                let scratch = bound_ahead(&list, (src, 0), spec).unwrap();
+                // SAFETY: the fixture retains this resource through submission.
+                let gpu = unsafe { src.GetGPUVirtualAddress() };
+                let layout = ClampLayout::new(KIND_DISPATCH, STEP).unwrap();
+                let scratch = super::bound(&list, (gpu, 0), None, layout, groups.len() as u32, true).unwrap();
                 assert_eq!(list.indirect_state(&scratch), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
@@ -3373,10 +3426,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             // SAFETY: the mapping holds 256 bytes; nothing runs.
             unsafe { std::ptr::write_bytes(hits_ptr, 0, 256) };
             let mut expected = 0;
+            // SAFETY: the test owns both live sources.
+            let [first, second] = [0, 1].map(|i| unsafe { sources[i].GetGPUVirtualAddress() });
             // More batches than one scratch buffer holds.
             for k in 0..12u32 {
-                let (mut table, scratch) =
-                    open_batch(&list, (1, &sources[0]), [(1, &sources[0]), (2, &sources[1])].into_iter()).unwrap();
+                let recent = [(1, first, &sources[0]), (2, second, &sources[1])];
+                let (mut table, scratch) = open_batch(&list, (1, first), recent.into_iter()).unwrap();
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
@@ -3416,8 +3471,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             return;
         };
         let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
-        let one = one_argument(&host.device, 2, 12);
-        let joined = one_argument(&host.device, 2, batch::SLOT);
+        let one = crate::draw::native_signature(2, 12).unwrap();
+        let joined = crate::draw::native_signature(2, batch::SLOT).unwrap();
         let Some((source, ptr)) = host.shared_buffer(1024) else {
             return;
         };
@@ -3436,7 +3491,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             std::ptr::write_bytes(hits_ptr, 0, 256);
             hits_buf.GetGPUVirtualAddress()
         };
-        let (mut table, scratch) = open_batch(&list, (1, &source), std::iter::once((1, &source))).unwrap();
+        // SAFETY: the test owns this live source.
+        let address = unsafe { source.GetGPUVirtualAddress() };
+        let recent = std::iter::once((1, address, &source));
+        let (mut table, scratch) = open_batch(&list, (1, address), recent).unwrap();
         // SAFETY: an open list; the worker's root signature and pipeline;
         // buffers the test holds until the list has run.
         unsafe {
@@ -3466,7 +3524,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 if r == records.start {
                     *run = Some((
                         merge::Run::of(&call(calls, at), 0),
-                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone() }),
+                        Some(merge::Held { signature: crate::draw::NativeSignature::Common(one), buffer: scratch.clone() }),
                     ));
                     drop(run);
                     list.hold_indirect();
@@ -3477,7 +3535,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 };
                 assert_eq!(merge::verdict(Some(held_run), &call(calls, at)), merge::Verdict::Joins);
                 held_run.join(&call(calls, at), 0);
-                held.signature = joined.clone();
+                held.signature = crate::draw::NativeSignature::Common(joined);
             }
             if records.start == 0 {
                 list.title_call();

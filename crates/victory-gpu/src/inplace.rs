@@ -37,6 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
@@ -287,9 +288,15 @@ struct Views {
     sections: Vec<(usize, u64, bool)>,
     /// Handles are reused; recorded shared buffers name this incarnation.
     generations: BTreeMap<usize, u64>,
-    /// Our own view of a whole section, by its handle (0: the host gave
-    /// none), made when first asked for ([`beside`]) and kept.
-    whole: Vec<(usize, usize)>,
+    windows: BTreeMap<usize, SectionWindowProvider>,
+    /// Unguarded whole-section windows used for CPU writes beside title views.
+    whole: Vec<WholeWindow>,
+}
+
+struct WholeWindow {
+    section: usize,
+    base: usize,
+    retained: Option<crate::shared::SectionWindow>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -300,6 +307,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages_twice: 0,
     sections: Vec::new(),
     generations: BTreeMap::new(),
+    windows: BTreeMap::new(),
     whole: Vec::new(),
 });
 
@@ -314,29 +322,55 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    register_section(section, bytes, committed, None);
+}
+
+pub type SectionWindowProvider = Arc<dyn Fn(u64, usize) -> crate::shared::SectionWindowLookup + Send + Sync>;
+
+pub fn title_memory_section_with_window(section: usize, bytes: u64, committed: bool, provider: SectionWindowProvider) {
+    register_section(section, bytes, committed, Some(provider));
+}
+
+fn register_section(section: usize, bytes: u64, committed: bool, provider: Option<SectionWindowProvider>) {
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
-    v.whole.retain(|w| w.0 != section);
+    v.whole.retain(|w| w.section != section);
     v.sections.push((section, bytes, committed));
     v.generations.insert(section, next_section());
+    let replaced = match provider {
+        Some(provider) => v.windows.insert(section, provider),
+        None => v.windows.remove(&section),
+    };
     drop(v);
+    drop(replaced);
     crate::root_pages::retire_section(section);
 }
 
-/// The runtime lets go of a section, and of its handle: no view the title
-/// sees is of it any more, and [`beside`]'s view goes.
+pub(crate) fn section_window(section: usize, generation: u64, offset: u64, bytes: usize) -> crate::shared::SectionWindowLookup {
+    use crate::shared::SectionWindowLookup;
+    let provider = {
+        let v = views();
+        if v.generations.get(&section).copied() != Some(generation) { return SectionWindowLookup::Unavailable; }
+        v.windows.get(&section).cloned()
+    };
+    provider.map_or(SectionWindowLookup::Unavailable, |provider| provider(offset, bytes))
+}
+
+/// The title has released ownership of this section. Retained GPU work
+/// may still own a window, but no new binding can find it through the title.
 pub fn title_memory_section_gone(section: usize) {
-    let whole = {
+    let (whole, provider) = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
         v.generations.remove(&section);
-        let at = v.whole.iter().position(|w| w.0 == section);
-        at.map(|i| v.whole.swap_remove(i).1)
+        let at = v.whole.iter().position(|w| w.section == section);
+        (at.map(|i| v.whole.swap_remove(i)), v.windows.remove(&section))
     };
+    drop(provider);
     crate::root_pages::retire_section(section);
-    if let Some(base) = whole.filter(|&base| base != 0) {
+    if let Some(WholeWindow { base, retained: None, .. }) = whole.filter(|w| w.base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
         // (`crate::watch::title_memory_reading`), which came before this.
@@ -438,7 +472,7 @@ pub(crate) fn each_write_alias(start: usize, end: usize, mut visit: impl FnMut(u
 pub(crate) fn beside_write_ranges(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
     let end = at.checked_add(len)?;
     let v = views();
-    let (section, offset) = v.whole.iter().find_map(|&(section, base)| {
+    let (section, offset) = v.whole.iter().find_map(|&WholeWindow { section, base, .. }| {
         let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
         (base != 0 && at >= base && (end - base) as u64 <= bytes).then(|| (section, (at - base) as u64))
     })?;
@@ -528,28 +562,31 @@ pub(crate) fn shared_section_views(section: usize, generation: u64, offset: u64,
 }
 
 fn section_views(v: &Views, section: usize, offset: u64, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 { return Vec::new(); }
     let end = offset.saturating_add(len as u64);
-    let mut pages: Vec<usize> = Vec::new();
-    let mut at = offset - offset % K64 as u64;
-    while at < end {
-        if let Some(shown) = v.pages.get(&(section, at)) {
-            pages.extend(shown.iter().copied());
-        }
-        match at.checked_add(K64 as u64) {
-            Some(next) => at = next,
-            None => break,
-        }
+    let first = offset - offset % K64 as u64;
+    let mut pieces = Vec::new();
+    for (&(_, at), shown) in v.pages.range((section, first)..(section, end)) {
+        let lo = offset.saturating_sub(at) as usize;
+        let hi = (end - at).min(K64 as u64) as usize;
+        pieces.extend(shown.iter().map(|&base| (base + lo, hi - lo)));
     }
-    pages.sort_unstable();
-    pages.dedup();
-    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
-    for page in pages {
-        match runs.last_mut() {
-            Some((first, bytes)) if *first + *bytes == page => *bytes += K64,
-            _ => runs.push((page, K64)),
+    pieces.sort_unstable();
+    let mut kept = 0;
+    for i in 0..pieces.len() {
+        let (at, len) = pieces[i];
+        if kept != 0 {
+            let (first, bytes) = &mut pieces[kept - 1];
+            if at <= *first + *bytes {
+                *bytes = (*first + *bytes).max(at + len) - *first;
+                continue;
+            }
         }
+        pieces[kept] = (at, len);
+        kept += 1;
     }
-    runs
+    pieces.truncate(kept);
+    pieces
 }
 
 /// How many bytes of `[at, at + len)` views of physical pages show; `None`
@@ -658,6 +695,26 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
 
+/// End of the consecutive whole physical pages at `at`, bounded by
+/// `limit`. Both addresses supplied by the root planner are page-aligned.
+pub(crate) fn physical_run_end(at: usize, limit: usize) -> Option<usize> {
+    let views = views();
+    let (&base, &(bytes, section, offset)) = views.views.range(..=at).next_back()?;
+    let mut stop = base + bytes;
+    if stop <= at { return None; }
+    if stop < limit {
+        for (&next, &(len, next_section, next_offset)) in views.views.range(stop..limit) {
+            if next != stop || next_section != section || next_offset != offset + (next - base) as u64 {
+                break;
+            }
+            stop += len;
+            if stop >= limit { break; }
+        }
+    }
+    let end = stop.min(limit) & !(K64 - 1);
+    (end > at).then_some(end)
+}
+
 /// The whole stretch of views around `[at, at + len)` that follow one
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and
@@ -696,36 +753,53 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
 /// the title's pages, all of it one run of a section: in a view of ours of
 /// the whole section, which is never guarded (`crate::watch`) nor changed.
 ///
-/// The section's pages are reserved and the runtime commits each before it
-/// shows it, which holds for every view of the section. The caller holds
+/// The runtime ensures the requested pages are committed in every view
+/// of the section before returning their alias. The caller holds
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
-    let known = {
+    if !crate::watch::prepare_soft_access(at, len) { return None; }
+    beside_committed(at, len)
+}
+
+fn beside_committed(at: usize, len: usize) -> Option<usize> {
+    let (section, offset, generation) = {
         let v = views();
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
             return None;
         };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
+        if let Some(whole) = v.whole.iter().find(|w| w.section == section) {
+            return (whole.base != 0).then(|| whole.base + offset as usize);
+        }
+        (section, offset, v.generations.get(&section).copied()?)
     };
-    if let Some((base, offset)) = known {
-        return (base != 0).then(|| base + offset as usize);
-    }
+    let retained = match section_window(section, generation, offset, len) {
+        crate::shared::SectionWindowLookup::Available(window) => Some(window),
+        crate::shared::SectionWindowLookup::Unavailable => None,
+        crate::shared::SectionWindowLookup::PackageBacked => return None,
+    };
     let mut v = views_mut();
-    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
+    if cover_in(&v.views, at, len) != Cover::Run(section, offset)
+        || v.generations.get(&section).copied() != Some(generation)
+    {
         return None;
-    };
-    let base = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1,
+    }
+    let base = match v.whole.iter().find(|w| w.section == section) {
+        Some(w) => w.base,
         None => {
-            let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
-            // SAFETY: the whole of a section the runtime made; a view the
-            // title sees is of it, so its handle is open.
-            let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
-            if base == 0 {
-                tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
-            }
-            v.whole.push((section, base));
+            let base = if let Some(window) = &retained {
+                // Provider windows start at section offset zero.
+                window.address().checked_sub(offset as usize)?
+            } else {
+                let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+                // SAFETY: the title still shows this live section.
+                let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+                if base == 0 {
+                    tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+                }
+                base
+            };
+            v.whole.push(WholeWindow { section, base, retained });
             base
         }
     };
@@ -737,6 +811,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
 /// in no view of a section, or in very many. While the caller holds
 /// `crate::watch::title_memory_reading`.
 pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
+    if !crate::watch::prepare_soft_access(page, K64) { return None; }
     for asked in [false, true] {
         {
             let v = views();
@@ -746,14 +821,14 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
                 return None;
             }
             let offset = offset + within as u64;
-            if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
+            if let Some(whole) = v.whole.iter().find(|w| w.section == section) {
                 let mut shown = [0; 8];
                 let all = v.pages.get(&(section, offset))?;
                 shown.get_mut(..all.len())?.copy_from_slice(all);
-                return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown));
+                return (whole.base != 0).then(|| (whole.base + offset as usize, shown));
             }
         }
-        if asked || beside(page, K64).is_none() {
+        if asked || beside_committed(page, K64).is_none() {
             return None;
         }
     }
@@ -1466,6 +1541,7 @@ pub(crate) mod tests {
             pages_twice: 1,
             sections: Vec::new(),
             generations: BTreeMap::new(),
+            windows: BTreeMap::new(),
             whole: Vec::new(),
         };
         assert!(super::shared_pages(&views, 0x18000, 0x20000).next().is_none());

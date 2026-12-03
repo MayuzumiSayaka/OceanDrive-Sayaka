@@ -25,7 +25,7 @@ pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
 #[cfg(windows)]
-pub use victory_gpu::list::{native_graphics_table_entry, native_indirect_entry, set_render_callsite_image};
+pub use victory_gpu::list::{native_compute_root_entries, native_direct_draw_entries, native_graphics_root_entries, native_graphics_table_entry, native_indirect_entry, set_render_callsite_image};
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;
@@ -35,7 +35,7 @@ pub use victory_gpu::replay;
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
-pub use victory_gpu::prepare_converted_textures;
+pub use victory_gpu::{prepare_converted_geometry, prepare_converted_textures, verify_geometry_package_indexes, verify_texture_package_indexes};
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

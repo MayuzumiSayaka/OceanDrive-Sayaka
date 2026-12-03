@@ -11,6 +11,14 @@ fn word(bytes: &[u8], at: usize) -> u32 { u32::from_le_bytes(bytes[at..at + 4].t
 /// Exact-size zlib decoding for codec 0x20. A short, oversized, truncated or
 /// trailing stream is an error; no partially decoded texture is accepted.
 pub fn decode_zlib(packed: &[u8], output: &mut [u8]) -> io::Result<()> {
+    let (read, written) = decode_zlib_member(packed, output)?;
+    if written != output.len() || read != packed.len() { return Err(invalid("zlib chunk size mismatch")); }
+    Ok(())
+}
+
+/// Decode one zlib member into a bounded buffer, returning input consumed and
+/// output written. DirectStorage permits unused capacity and trailing bytes.
+pub fn decode_zlib_member(packed: &[u8], output: &mut [u8]) -> io::Result<(usize, usize)> {
     let mut state = zlib_rs::Inflate::new(true, 15);
     let (mut input_at, mut output_at) = (0usize, 0usize);
     loop {
@@ -22,8 +30,7 @@ pub fn decode_zlib(packed: &[u8], output: &mut [u8]) -> io::Result<()> {
         let next_output = state.total_out() as usize;
         if next_output > output.len() { return Err(invalid("zlib output exceeds chunk")); }
         if status == zlib_rs::Status::StreamEnd {
-            return if next_output == output.len() && next_input == packed.len() { Ok(()) }
-                else { Err(invalid("zlib chunk size mismatch")) };
+            return Ok((next_input, next_output));
         }
         if status != zlib_rs::Status::Ok || (next_input == input_at && next_output == output_at) {
             return Err(invalid("truncated zlib chunk"));
@@ -55,7 +62,11 @@ impl Texture {
     pub fn height(self) -> u32 { ((self.words[0] >> 14) & 0x3fff) + 1 }
     pub fn format(self) -> u32 { (self.words[1] >> 3) & 0x7f }
     pub fn kind(self) -> u32 { (self.words[1] >> 20) & 15 }
-    pub fn declared_mips(self) -> u32 { (self.words[0] >> 28) + 1 }
+    pub fn depth(self) -> u32 { ((self.words[1] >> 10) & 0x7ff) + 1 }
+    pub fn dimension(self) -> u32 { (self.words[1] >> 21) & 3 }
+    pub fn mode(self) -> u32 { self.words[1] >> 23 }
+    pub fn non_tail(self) -> u32 { self.words[1] & 7 }
+    pub fn declared_mips(self) -> u32 { (self.words[0] >> 28) + self.non_tail() }
     pub fn location(self) -> u64 { u64::from(self.words[2]) | u64::from(self.words[3]) << 32 }
     pub fn virtual_start(self) -> u64 { (self.location() & 0x1f_ffff) * 4096 + 4096 }
 }
@@ -95,6 +106,10 @@ impl<R: Read + Seek> ChunkReader<R> {
         Self { store, budget, cached: None }
     }
 
+    pub fn chunk_at(&mut self, at: u64) -> io::Result<Chunk> {
+        self.store.chunk_at(at)
+    }
+
     /// Reads exactly the requested virtual bytes. Unsupported codecs and corrupt
     /// streams must be errors from `decode`, never substituted pixels. On error
     /// the destination may contain an already completed prefix.
@@ -107,8 +122,17 @@ impl<R: Read + Seek> ChunkReader<R> {
     /// the converter. `observe` receives the complete decoded chunk, its byte
     /// offset/length and the destination offset. Borrowed bytes never escape
     /// this call; observing does not allocate another decoded chunk.
-    pub fn read_observed(&mut self, mut at: u64, mut destination: &mut [u8],
+    pub fn read_observed(&mut self, at: u64, destination: &mut [u8],
+        decode: impl FnMut(u8, &[u8], &mut [u8]) -> io::Result<()>,
+        observe: impl FnMut(&Chunk, &[u8], usize, usize, u64) -> io::Result<()>) -> io::Result<()> {
+        self.read_observed_with_packed(at, destination, decode, |_, _| {}, observe)
+    }
+
+    /// Also reports successfully decoded compressed input on cache misses.
+    /// The observer borrows the existing input buffer before it is released.
+    pub fn read_observed_with_packed(&mut self, mut at: u64, mut destination: &mut [u8],
         mut decode: impl FnMut(u8, &[u8], &mut [u8]) -> io::Result<()>,
+        mut packed_chunk: impl FnMut(&Chunk, &[u8]),
         mut observe: impl FnMut(&Chunk, &[u8], usize, usize, u64) -> io::Result<()>) -> io::Result<()> {
         let requested = at;
         let end = at.checked_add(destination.len() as u64).ok_or_else(|| invalid("virtual range overflow"))?;
@@ -128,7 +152,9 @@ impl<R: Read + Seek> ChunkReader<R> {
                 let scratch = if chunk.codec == 0 { decoded_len } else {
                     packed_len.checked_add(decoded_len).ok_or_else(|| invalid("chunk size overflow"))?
                 };
-                if scratch > self.budget { return Err(invalid("chunk exceeds scratch budget")); }
+                if scratch > self.budget {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "chunk exceeds scratch budget"));
+                }
                 if chunk.codec == 0 && packed_len != decoded_len {
                     return Err(invalid("stored chunk size mismatch"));
                 }
@@ -140,6 +166,7 @@ impl<R: Read + Seek> ChunkReader<R> {
                     let mut packed = vec![0u8; packed_len].into_boxed_slice();
                     self.store.reader.read_exact(&mut packed)?;
                     decode(chunk.codec, &packed, &mut decoded)?;
+                    packed_chunk(&chunk, &packed);
                 }
                 self.cached = Some((chunk, decoded));
             }

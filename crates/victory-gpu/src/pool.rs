@@ -65,6 +65,8 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// Keep recently freed upload blocks hot for short streaming bursts.
+const STAGING_IDLE_MS: u64 = 5_000;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -78,10 +80,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+    let retired_textures = TEXTURES.try_lock().ok()
+        .map(|mut pool| pool.take_reclaimed(tick, limit, true)).unwrap_or_default();
+    let retired_texture_bytes = retired_textures.len() as u64 * texture_block();
+    drop(retired_textures);
+    if retired_texture_bytes != 0 {
+        tracing::info!(retired_texture_bytes, "empty local texture heaps released by the sweep");
     }
-    if let Ok(mut pool) = STAGING.try_lock() {
+    let (retired_uploads, expired_uploads) = if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure || crate::residency::video_pressured() {
@@ -89,9 +95,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else {
             limit
         };
-        pool.reclaim(tick, staging_limit, true);
+        (pool.take_reclaimed(tick, staging_limit, true), pool.take_idle(tick, STAGING_IDLE_MS))
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    if !retired_uploads.is_empty() || !expired_uploads.is_empty() {
+        let budget_mib = (retired_uploads.len() as u64 * BLOCK) >> 20;
+        let idle_mib = (expired_uploads.len() as u64 * BLOCK) >> 20;
+        // Release driver storage after unlocking so the next staging user
+        // can allocate or retire a piece while these buffers are destroyed.
+        drop((retired_uploads, expired_uploads));
+        tracing::info!(budget_mib, idle_mib, "empty texture upload blocks released");
     }
-    if let Ok(mut pool) = PC_TEXTURES.try_lock() {
+    let retired_pc = PC_TEXTURES.try_lock().ok().map(|mut pool| {
         let pc_limit = if crate::residency::critical_commit() {
             0
         } else if pressure || crate::residency::video_pressured() {
@@ -99,8 +115,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else {
             limit
         };
-        pool.reclaim(tick, pc_limit, true);
-    }
+        pool.take_reclaimed(tick, pc_limit, true)
+    });
+    drop(retired_pc);
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -266,6 +283,8 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// When the entire block last became available for reuse.
+    empty_since: u64,
 }
 
 struct Pool<B> {
@@ -314,6 +333,18 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
+        make: Option<impl FnMut() -> Option<B>>,
+    ) -> Option<(Piece, B, bool)> {
+        self.rested(now);
+        self.take_available(len, align, now, ripe, make)
+    }
+
+    fn take_available(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
         mut make: Option<impl FnMut() -> Option<B>>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -322,7 +353,6 @@ impl<B: Clone> Pool<B> {
         if len == 0 || len > if ripe.ahead > 0 { block_size } else { block_size / 2 } {
             return None;
         }
-        self.rested(now);
         let mut found = None;
         if pack() {
             // The ripe block with the fewest free bytes that has a place.
@@ -398,8 +428,9 @@ impl<B: Clone> Pool<B> {
             }
         };
         self.next_revision += 1;
+        let since = crate::host::now_ms();
         self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), draining: false,
-            generation: self.next_revision, revision: self.next_revision, used_to: 0, made, since: crate::host::now_ms() });
+            generation: self.next_revision, revision: self.next_revision, used_to: 0, made, since, empty_since: since });
         i
     }
 
@@ -409,8 +440,12 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give_finished(&mut self, piece: Piece) {
+        let block_size = self.size();
         let block = self.blocks[piece.block].as_mut().expect("live upload piece's block");
         block.free.give(piece.start, piece.len);
+        if block.free.whole(block_size) {
+            block.empty_since = now();
+        }
         self.next_revision += 1;
         block.revision = self.next_revision;
     }
@@ -422,6 +457,10 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        drop(self.take_reclaimed(now, limit, sweep));
+    }
+
+    fn free_rested_pieces(&mut self, now: u64) -> bool {
         let block_size = self.size();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
@@ -433,12 +472,22 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
                 self.next_revision += 1;
                 block.revision = self.next_revision;
-                any |= block.free.whole(block_size);
+                if block.free.whole(block_size) {
+                    block.empty_since = ready;
+                    any = true;
+                }
             }
         }
+        any
+    }
+
+    fn take_reclaimed(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
+        let any = self.free_rested_pieces(now);
+        let block_size = self.size();
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
+        let mut retired = Vec::new();
         if sweep || any || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
@@ -446,15 +495,29 @@ impl<B: Clone> Pool<B> {
                     let draining = block.as_ref().unwrap().draining;
                     spare += usize::from(!draining);
                     if draining || spare > most {
-                        *block = None;
+                        retired.push(block.take().unwrap().memory);
                     }
                 }
             }
         }
+        retired
     }
 
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
+    }
+
+    fn take_idle(&mut self, now: u64, age: u64) -> Vec<B> {
+        let size = self.size();
+        let mut retired = Vec::new();
+        for block in &mut self.blocks {
+            if block.as_ref().is_some_and(|block|
+                block.free.whole(size) && now.saturating_sub(block.empty_since) >= age)
+            {
+                retired.push(block.take().unwrap().memory);
+            }
+        }
+        retired
     }
 
     fn drain_candidate(&self, block: usize) -> Option<DrainCandidate> {
@@ -489,6 +552,8 @@ unsafe impl Send for Upload {}
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, 0));
 static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT, PC_BLOCK));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, BLOCK));
+/// Serializes driver growth without blocking reuse or fence retirement.
+static STAGING_GROWTH: Mutex<()> = Mutex::new(());
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -501,37 +566,38 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// in: the card's memory in use by us that new textures take first. Resting
 /// pieces are not counted: they are free only once each has rested ([`REST`]),
 /// and crediting them as room let the queue fill the card past its budget
-/// while the holes they left could not be taken yet.
+/// while the holes they left could not be taken yet. Draining heaps also
+/// refuse allocations, even though their free ranges still occupy VRAM.
 pub(crate) fn texture_room() -> u64 {
     let pool = lock(&TEXTURES);
-    (pool.blocks() as u64 * texture_block())
-        .saturating_sub(HELD.load(Ordering::Relaxed))
-        .saturating_sub(pool.resting_bytes)
+    pool.blocks.iter().flatten().filter(|block| !block.draining).map(|block| block.free.1).sum()
 }
 
 /// For the frame-rate line: the texture blocks in the card's memory and what
 /// lies free in them ([`texture_block`], [`pack`]).
 pub(crate) fn log() {
-    let (blocks, empty, resting, free, longest, thin) = {
+    let (blocks, empty, resting, free, draining_free, longest, thin) = {
         let pool = lock(&TEXTURES);
         let size = pool.size();
         let live: Vec<&Block<ID3D12Heap>> = pool.blocks.iter().flatten().collect();
         let empty = live.iter().filter(|b| b.free.whole(size)).count();
         let free: u64 = live.iter().map(|b| b.free.1).sum();
+        let draining_free: u64 = live.iter().filter(|b| b.draining).map(|b| b.free.1).sum();
         let longest = live.iter().map(|b| b.free.longest()).sum::<u64>() / live.len().max(1) as u64;
         // Blocks under a quarter used and not empty: what keeps a block from
         // going back.
         let thin = live.iter().filter(|b| !b.free.whole(size) && b.free.1 > size / 4 * 3).count();
-        (live.len(), empty, pool.resting.iter().map(|(_, p)| p.len).sum::<u64>(), free, longest, thin)
+        (live.len(), empty, pool.resting_bytes, free, draining_free, longest, thin)
     };
     tracing::info!(
-        "texture blocks: {blocks} of {} MB ({}), {} MB held by textures, {} MB free in them and {} MB resting before reuse; {empty} blocks \
+        "texture blocks: {blocks} of {} MB ({}), {} MB held by textures, {} MB free in them ({} MB unavailable while draining) and {} MB resting before reuse; {empty} blocks \
          empty, {thin} under a quarter used; longest free range {} KB a block on average; since the start {} textures put in free \
          space of card blocks for want of room, {} found none (VICTORY_PC_HOLES={})",
         texture_block() >> 20,
         if pack() { "pieces from the fullest block" } else { "pieces from the first block with room" },
         HELD.load(Ordering::Relaxed) >> 20,
         free >> 20,
+        draining_free >> 20,
         resting >> 20,
         longest >> 10,
         HOLES_USED[0].load(Ordering::Relaxed),
@@ -551,9 +617,42 @@ pub(crate) fn memory() -> [u64; 4] {
     [textures, staging.blocks() as u64 * (BLOCK >> 20), free >> 20, resting >> 20]
 }
 
+pub(crate) fn benchmark_memory() -> [u64; 6] {
+    let (texture_bytes, free, draining, quarantined) = {
+        let pool = lock(&TEXTURES);
+        let mut free = 0;
+        let mut draining = 0;
+        for block in pool.blocks.iter().flatten() {
+            free += block.free.1;
+            if block.draining { draining += block.free.1; }
+        }
+        (pool.blocks() as u64 * pool.size(), free, draining, pool.resting_bytes)
+    };
+    let pool = lock(&STAGING);
+    let upload_free = pool.blocks.iter().flatten().map(|block| block.free.1).sum();
+    [texture_bytes, free, draining, quarantined, pool.blocks() as u64 * pool.size(), upload_free]
+}
+
 /// Part of a block of mapped upload memory. Staging owns this through its
 /// last CPU user and through every recorded GPU copy's list retirement.
 pub(crate) struct StagingPiece(Piece);
+
+#[derive(Clone, Copy)]
+pub(crate) enum StagingInit {
+    Clear,
+    PrefillExisting,
+}
+
+static FULL_STAGING_WRITES: AtomicU64 = AtomicU64::new(0);
+static PREFILL_STAGING_NO_SLICE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn staging_clear_avoided() -> u64 {
+    FULL_STAGING_WRITES.swap(0, Ordering::Relaxed)
+}
+
+pub(crate) fn prefill_staging_no_slice() -> u64 {
+    PREFILL_STAGING_NO_SLICE.swap(0, Ordering::Relaxed)
+}
 
 fn reuse_staging_after_fence() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -574,34 +673,84 @@ impl Drop for StagingPiece {
     }
 }
 
-/// `bytes` of upload memory, all zeros: the buffer it lies in, where in
-/// that buffer, and its mapping. `None`: not pooled.
-pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
-    if !on() {
+fn take_staging(host: &crate::host::Host, bytes: u64, init: StagingInit) -> Option<(Piece, Upload, bool)> {
+    if bytes == 0 || bytes > BLOCK / 2 {
         return None;
     }
-    // Copies from a buffer begin at multiples of 512.
-    let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        // Only gate speculative bindless prefetch on staging-pool growth
-        // headroom; table-bound textures and decoration bakes are sampled
-        // immediately and would otherwise read uninitialized/reused VRAM.
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
+    let take_existing = |pool: &mut Pool<Upload>| {
+        let tick = now();
+        pool.free_rested_pieces(tick);
+        pool.take_available(bytes, 512, tick, Ripe::ALL, None::<fn() -> Option<Upload>>)
+    };
+    if let Some(piece) = take_existing(&mut lock(&STAGING)) {
+        return Some(piece);
+    }
+    if matches!(init, StagingInit::PrefillExisting) {
+        return None;
+    }
+
+    let _growth = lock(&STAGING_GROWTH);
+    {
+        let mut pool = lock(&STAGING);
+        if let Some(piece) = take_existing(&mut pool) {
+            return Some(piece);
+        }
+        if now() < pool.retry_growth_at {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+    }
+    // Table-bound textures and bakes need their allocation to proceed.
+    // Speculative bindless uploads can wait for memory pressure to clear.
+    let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+    if speculative && !crate::residency::allow_staging_growth(false) {
+        lock(&STAGING).retry_growth_at = now().saturating_add(500);
+        return None;
+    }
+
+    let mut allocated = host.upload_buffer(BLOCK).map(|(buffer, data)| {
         crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    })?;
+        Upload(buffer, data)
+    });
+    let piece = {
+        let mut pool = lock(&STAGING);
+        // A fence can free a suitable piece during the driver call. If it
+        // did, reuse the free piece and release the extra buffer outside the lock.
+        let tick = now();
+        pool.free_rested_pieces(tick);
+        pool.take_available(bytes, 512, tick, Ripe::ALL, Some(|| allocated.take()))
+    };
+    drop(allocated);
+    piece
+}
+
+/// Upload memory and its mapping. Ordinary staging is cleared on reuse.
+/// A prefill uses only an existing slice and fills every copyable row
+/// before publication.
+pub(crate) fn staging(
+    host: &crate::host::Host, bytes: u64, init: StagingInit,
+) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    // Copies from a buffer begin at multiples of 512.
+    let bytes = bytes.next_multiple_of(512);
+    let Some((piece, memory, again)) = on().then(|| take_staging(host, bytes, init)).flatten() else {
+        if matches!(init, StagingInit::PrefillExisting) {
+            PREFILL_STAGING_NO_SLICE.fetch_add(1, Ordering::Relaxed);
+        }
+        return None;
+    };
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
     if again {
-        // What is not detiled into it (an unmapped texture) uploads zeros,
-        // as from a buffer of its own.
-        // SAFETY: the piece is ours alone.
-        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        match init {
+            StagingInit::Clear => {
+                // Ordinary uploads can leave missing rows, which are zero.
+                // SAFETY: the piece is ours alone.
+                unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+            }
+            StagingInit::PrefillExisting => {
+                FULL_STAGING_WRITES.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
     }
     Some((owned, memory.0, piece.start, data))
 }
@@ -1135,6 +1284,25 @@ mod tests {
     }
 
     #[test]
+    fn idle_upload_expiry_starts_after_the_last_piece_can_be_reused() {
+        let mut pool = Pool::<u64>::new(2, 1024);
+        let (first, _, _) = pool.take(128, 1, 0, || Some(1)).unwrap();
+        let (last, _, _) = pool.take(128, 1, 0, || Some(2)).unwrap();
+        assert_eq!(first.block, last.block);
+
+        pool.give(first, 0);
+        pool.reclaim(REST, 2, true);
+        assert!(pool.take_idle(REST + STAGING_IDLE_MS, STAGING_IDLE_MS).is_empty());
+
+        pool.give(last, REST);
+        pool.reclaim(2 * REST - 1, 2, true);
+        assert!(pool.take_idle(2 * REST + STAGING_IDLE_MS, STAGING_IDLE_MS).is_empty());
+        pool.reclaim(2 * REST, 2, true);
+        assert!(pool.take_idle(2 * REST + STAGING_IDLE_MS - 1, STAGING_IDLE_MS).is_empty());
+        assert_eq!(pool.take_idle(2 * REST + STAGING_IDLE_MS, STAGING_IDLE_MS), [1]);
+    }
+
+    #[test]
     fn cancelling_an_old_drain_does_not_change_a_reused_heap_slot() {
         let mut pool = Pool::<u64>::new(2, 1024);
         let (piece, _, _) = pool.take(128, 1, 0, || Some(1)).unwrap();
@@ -1422,12 +1590,12 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
-            let (piece, _, at, data) = staging(host, 4096).unwrap();
+            let (piece, _, at, data) = staging(host, 4096, StagingInit::Clear).unwrap();
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
             lock(&STAGING).rested(u64::MAX);
-            let (_piece, _, _, data) = staging(host, 4096).unwrap();
+            let (_piece, _, _, data) = staging(host, 4096, StagingInit::Clear).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());

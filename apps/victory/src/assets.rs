@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use victory_game::ttpf::Store;
 
-pub fn run(paths: Vec<PathBuf>) -> Result<()> {
+pub(crate) fn texture_store_paths(paths: impl IntoIterator<Item = PathBuf>) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for root in paths {
         if root.is_file() { files.push(root); continue; }
@@ -23,9 +23,15 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
     files.sort();
     files.dedup();
     anyhow::ensure!(!files.is_empty(), "no standalone texture stores found");
+    Ok(files)
+}
+
+pub fn run(paths: Vec<PathBuf>) -> Result<()> {
+    let files = texture_store_paths(paths)?;
     let mut formats = BTreeMap::<(u32, u32), u64>::new();
     let mut codecs = BTreeMap::<u8, (u64, u64, u64)>::new();
     let (mut textures, mut chunks, mut file_bytes) = (0u64, 0u64, 0u64);
+    let mut max_chunk_scratch = 0;
     for path in &files {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         // Buffer only metadata reads; Store never allocates using file counts.
@@ -35,9 +41,12 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
         let mut found = 0u64;
         store.visit_chunks(|chunk| {
             let counts = codecs.entry(chunk.codec).or_default();
+            let encoded = chunk.stored.end - chunk.stored.start;
+            let decoded = chunk.virtual_range.end - chunk.virtual_range.start;
             counts.0 += 1;
-            counts.1 += chunk.stored.end - chunk.stored.start;
-            counts.2 += chunk.virtual_range.end - chunk.virtual_range.start;
+            counts.1 += encoded;
+            counts.2 += decoded;
+            max_chunk_scratch = max_chunk_scratch.max(if chunk.codec == 0 { decoded } else { encoded + decoded });
             found += 1;
             Ok(())
         }).with_context(|| format!("chunk table {}", path.display()))?;
@@ -51,6 +60,7 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
             path.display(), store.header.textures, store.header.index_version);
     }
     println!("stores {} textures {textures} chunks {chunks} file_bytes {file_bytes}", files.len());
+    println!("largest chunk input and decoded payload {max_chunk_scratch} bytes");
     for ((format, kind), count) in formats { println!("format {format} kind {kind}: {count}"); }
     for (codec, (count, stored, virtual_bytes)) in codecs {
         println!("codec {codec:#04x}: {count} chunks, {stored} stored bytes, {virtual_bytes} virtual bytes");

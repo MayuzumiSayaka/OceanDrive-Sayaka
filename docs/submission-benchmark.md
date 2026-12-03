@@ -56,7 +56,17 @@ metrics and are not currently included in the baseline regression gate.
 saved settings and the opt-in `--stall-benchmark` mode, then captures five minutes
 after the actual `run` process starts. Shader preparation processes are not
 sampled. Keep the game foreground and reproduce the slow scene. The game stays
-open after capture; no input, settings or scheduling priorities are changed.
+open after capture. Benchmark launches disable frame generation for that run
+and record the effective upscaling state and scale in the runtime log.
+Saved settings, input and scheduling priorities are unchanged. The report
+computes rendered FPS from summed present intervals when the runtime confirms
+frame generation is off. Tail fields describe individual windows, including
+the worst window p95 and p99, plus counts above 50 and 100 ms. Recovery uses
+the original capture bounds even if the game kept logging afterward.
+Reports include process working-set and private-memory peaks, game-side DXGI
+local/nonlocal samples, and physical-section and storage-staging counters.
+Shared allocations can appear in more than one category, so compare them
+individually. These additions await the final validation batch.
 
 The optimized runtime retains all four recent memory changes. Ordinary play
 leaves internal stall accounting disabled. Benchmark mode records elapsed and
@@ -113,6 +123,52 @@ The capture uses .NET SHA-256 rather than depending on the `Get-FileHash`
 command. Re-running the launcher capture attaches to a matching game that is
 already running instead of starting another copy.
 
+### Matched gameplay comparison
+
+Start each build in stall benchmark mode and enter the same scene before
+attaching. Use the same route, actual game settings, planned duration and
+cache state. Tag a capture with the workload name and cache state:
+
+For the native performance candidate, launch `OceanDrive.exe --play
+--stall-benchmark --native-performance --texture-package <folder>
+--geometry-package <folder>`. Use completed, local conversion directories.
+These flags apply to that launch and leave saved graphics settings alone.
+The executable must match the supported Series build. The launcher disables
+DLSS and FSR frame generation for benchmark runs. Leave external frame
+generation off for both captures.
+
+```powershell
+& .\scripts\benchmark-game-stalls.ps1 -TargetProcessId $gameProcessId -CapturedLog $gameLog -Seconds 120 -Workload 'driving-route-1' -CacheState warm -SettingsPath "$env:LOCALAPPDATA\OceanDrive\launcher.ini"
+```
+
+The report retains the runtime SHA-256, settings hash, OS/processor/graphics
+driver identity, and effective presentation mode. The workload and cache
+state are operator labels. Frame intervals bracketed by foreground samples
+produce route-wide median, p95 and p99, rendered FPS and hitch counts per
+minute. Older runtime logs without raw intervals still produce window
+summaries. With frame generation enabled, the report leaves route FPS unset.
+
+```powershell
+& .\scripts\benchmark-game-stalls.ps1 -Baseline $baselineReport -Candidate $candidateReport
+```
+
+Comparison requires matching workload, cache state, settings hash, capture
+duration, machine identity and effective upscaling. Each capture must finish
+with at least 90% timing coverage on one foreground presentation stream.
+The comparison reports each RAM and DXGI memory category and foreground CPU
+phase separately. It lists measurements missing from either capture and rejects
+comparing the same capture against itself. Texture
+and mesh readiness means carry their matched-event counts. These are
+streaming milestones, and do not establish when the related pixels first
+appeared on screen. The implementation awaits the final validation batch.
+Benchmark launches also log first requests and compiler timings. Reports
+separate work before the route from work during foreground gameplay. A cold
+request means the pipeline was pending at first use. It can still finish in
+time for that draw.
+The mesh timing probe records its first matched draw for a host buffer. A
+draw before the relevant storage write or while the readiness lock is busy
+can retry on the next frame.
+
 ### Materialization and mapping attribution
 
 The opt-in live capture keeps `mapping_wait` as the combined legacy phase and
@@ -128,3 +184,14 @@ per-copy memory query, establishes their fixed backing. Native title allocations
 and section/soft mappings still acquire the mapping lease. The offline regression
 holds a mapping writer on another thread and requires the owned copy to finish
 with all bytes correct before that writer is released.
+
+### Command playback attribution
+
+The launcher option `--translate-timing` enables per-opcode counts, aggregate
+worker wall time and the longest command in each frame-log interval. It is
+off by default. Timers accumulate in worker-local chunk storage before merging;
+they do not write one log line or shared counter for every command. The
+`translate` phase in `--stall-benchmark` separately records chunk wall and CPU
+time. These worker totals overlap across threads and with submission phases;
+they are not serial frame durations. Per-command timing adds overhead, so use
+it to locate work, then compare FPS with it disabled.

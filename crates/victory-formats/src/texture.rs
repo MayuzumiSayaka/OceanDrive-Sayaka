@@ -182,6 +182,15 @@ pub struct Layout {
     render_xor: Option<RenderPipeConfig>,
 }
 
+/// A contiguous part of one native row and its equivalent tiled byte span.
+#[derive(Clone, Copy, Debug)]
+pub struct RowSpan {
+    pub row: u32,
+    pub tiled: u64,
+    pub linear: usize,
+    pub bytes: usize,
+}
+
 /// GFX10.3 pipe and packer rows used by the two Series consoles: Series S
 /// has 8 pipes and 4 packers, Series X 32 and 8. XCL (`gpu/texture.rs`)
 /// found every texel of every mode matches the console's own layout
@@ -230,7 +239,7 @@ static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
 /// Precompiled address runs for uploading an immutable texture layout.
 /// It can be reused for every slice and for new bytes in the same layout.
 pub struct DetilePlan {
-    layout: Layout,
+    layout: std::sync::Arc<Layout>,
     mips: Vec<Option<DetileMip>>,
 }
 
@@ -242,6 +251,10 @@ struct DetileMip {
 
 impl DetilePlan {
     pub fn new(layout: Layout) -> Self {
+        Self::new_shared(std::sync::Arc::new(layout))
+    }
+
+    pub fn new_shared(layout: std::sync::Arc<Layout>) -> Self {
         let mut budget = 64 << 10;
         let mips = layout.mips.iter().map(|mip| {
             // Layouts with short lifetimes and large textures should not
@@ -266,6 +279,20 @@ impl DetilePlan {
         Self { layout, mips }
     }
 
+    /// Includes temporary column-vector growth during admission. The retained
+    /// map itself is limited to 64 KiB by construction. Shared Layout storage
+    /// belongs to its caller and is not another copy of this metadata.
+    pub fn metadata_bound(layout: &Layout) -> usize {
+        (128 << 10) + size_of::<Self>() + layout.mips.len() * size_of::<Option<DetileMip>>()
+    }
+
+    pub fn metadata_bytes(&self) -> usize {
+        size_of::<Self>() + self.mips.capacity() * size_of::<Option<DetileMip>>()
+            + self.mips.iter().flatten().map(|m|
+                m.columns.capacity() * size_of::<(usize, usize, usize)>() + m.rows.capacity() * size_of::<u64>()
+            ).sum::<usize>()
+    }
+
     pub fn layout(&self) -> &Layout {
         &self.layout
     }
@@ -284,7 +311,15 @@ impl DetilePlan {
         depth_pitch: usize,
     ) -> Result<(), Error> {
         let plan = self.mips.get(mip as usize).and_then(Option::as_ref);
-        self.layout.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, plan)
+        self.layout.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, plan, None)
+    }
+
+    pub fn detile_window(
+        &self, tiled: &[u8], base: usize, mip: u32, slice: u32,
+        linear: &mut [u8], row_pitch: usize, depth_pitch: usize,
+    ) -> Result<(), Error> {
+        let plan = self.mips.get(mip as usize).and_then(Option::as_ref);
+        self.layout.detile_window_with_plan(tiled, base, mip, slice, linear, row_pitch, depth_pitch, plan)
     }
 }
 
@@ -763,7 +798,30 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, None)
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, None, None)
+    }
+
+    /// Detile a 2D subresource from a source window at its texture-relative
+    /// byte offset. Other mips and array slices need no scratch backing.
+    pub fn detile_window(
+        &self, tiled: &[u8], base: usize, mip: u32, slice: u32,
+        linear: &mut [u8], row_pitch: usize, depth_pitch: usize,
+    ) -> Result<(), Error> {
+        self.detile_window_with_plan(tiled, base, mip, slice, linear, row_pitch, depth_pitch, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detile_window_with_plan(
+        &self, tiled: &[u8], base: usize, mip: u32, slice: u32,
+        linear: &mut [u8], row_pitch: usize, depth_pitch: usize, plan: Option<&DetileMip>,
+    ) -> Result<(), Error> {
+        if self.render_xor.is_some() { return Err(Error::Unsupported); }
+        let span = self.subresource_span(mip, slice)?;
+        let end = span.end.min(self.bytes_from(mip));
+        if base as u64 > span.start || base.checked_add(tiled.len()).is_none_or(|limit| (limit as u64) < end) {
+            return Err(Error::TooSmall);
+        }
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, plan, Some(base))
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -776,7 +834,94 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, None)
+        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, None, None)
+    }
+
+    /// Visits only spans intersecting a requested tiled range. Metadata is
+    /// bounded by one row's column runs, not by the complete texture. Returning
+    /// false stops visitation (for example after the consumer's I/O failure).
+    pub fn visit_row_spans(&self, mip: u32, slice: u32, range: std::ops::Range<u64>, mut visit: impl FnMut(RowSpan) -> bool) -> Result<(), Error> {
+        let volume = self.desc.dimension == Dimension::Tex3d && self.desc.mips == 1;
+        if (!volume && self.desc.dimension != Dimension::Tex2d)
+            || self.desc.samples != 1 || self.render_xor.is_some() || !self.addressable() {
+            return Err(Error::Unsupported);
+        }
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let depth = if volume { m.depth } else { self.slices };
+        if slice >= depth || range.start > range.end || range.end > self.size { return Err(Error::Invalid); }
+        if range.is_empty() { return Ok(()); }
+        let (slab, z) = self.split(slice);
+        let subresource = if volume {
+            let base = u64::from(slab) * self.slice_size;
+            base..base + self.slice_size
+        } else {
+            self.subresource_span(mip, slice)?
+        };
+        if subresource.end <= range.start || subresource.start >= range.end { return Ok(()); }
+        let base = subresource.start;
+        let lo = range.start.saturating_sub(base);
+        let hi = range.end.min(subresource.end) - base;
+        if self.desc.swizzle == Swizzle::LINEAR {
+            let element = u64::from(self.desc.element_bytes);
+            let pitch = u64::from(m.pitch) * element;
+            let width = u64::from(m.width) * element;
+            let stop = hi.div_ceil(pitch).min(u64::from(m.height));
+            for y in lo / pitch..stop {
+                let row = base + y * pitch;
+                let from = row.max(range.start);
+                let to = (row + width).min(range.end);
+                if from < to && !visit(RowSpan {
+                    row: y as u32, tiled: from, linear: (from - row) as usize, bytes: (to - from) as usize,
+                }) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        let rows = if m.tail.is_some() {
+            // Packed mips have a nonzero origin within the shared block.
+            0..m.height
+        } else {
+            let [bw, bh, _] = self.block;
+            let group_bytes = u64::from(m.pitch / bw) * self.alignment;
+            let row_at = |group: u64| (group * u64::from(bh)).min(u64::from(m.height)) as u32;
+            row_at(lo / group_bytes)..row_at(hi.div_ceil(group_bytes))
+        };
+        if rows.is_empty() { return Ok(()); }
+        let columns = self.column_runs(m);
+        let first = columns.iter().map(|r| r.0).min().unwrap() as u64;
+        let last = columns.iter().map(|r| r.0 + r.2).max().unwrap() as u64;
+        for y in rows {
+            let row = base + self.row(m, y, z);
+            if row + last <= range.start || row + first >= range.end { continue; }
+            for &(column, source, bytes) in &columns {
+                let at = row + column as u64;
+                let from = at.max(range.start);
+                let to = (at + bytes as u64).min(range.end);
+                if from < to && !visit(RowSpan { row: y, tiled: from, linear: source + (from - at) as usize, bytes: (to - from) as usize }) {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Storage occupied by one supported 2D subresource. Mips in a tail share
+    /// its allocation interval; this is a conservative write/publication span,
+    /// not a claim that padding or every other tail mip was actually changed.
+    pub fn subresource_span(&self, mip: u32, slice: u32) -> Result<std::ops::Range<u64>, Error> {
+        if self.desc.dimension != Dimension::Tex2d || self.desc.samples != 1 || self.desc.swizzle.xor() {
+            return Err(Error::Unsupported);
+        }
+        if slice >= self.desc.depth { return Err(Error::Invalid); }
+        let from = self.mips.get(mip as usize).ok_or(Error::Invalid)?.offset;
+        // Both constructors lay standard mips out smallest first. Mips in
+        // the tail all start at zero, so they share its preceding bound.
+        let allocation = mip.min(self.first_tail_mip);
+        let to = if allocation == 0 { self.slice_size } else { self.mips[allocation as usize - 1].offset };
+        let base = u64::from(slice) * self.slice_size;
+        Ok(base + from..base + to)
     }
 
     fn column_runs(&self, mip: &Mip) -> Vec<(usize, usize, usize)> {
@@ -808,6 +953,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
         plan: Option<&DetileMip>,
+        tiled_base: Option<usize>,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
@@ -847,9 +993,10 @@ impl Layout {
             (dst.len(), src.len())
         };
         let tiled_need = if DETILE { self.bytes_from(mip) } else { self.size };
-        if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
+        if (tiled_base.is_none() && tiled_len < tiled_need as usize) || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
+        let tiled_base = tiled_base.unwrap_or(0);
         if let Some(config) = self.render_xor {
             for y in 0..256 {
                 // X0 and X1 select adjacent dwords in both equations.
@@ -879,13 +1026,13 @@ impl Layout {
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+                    copy_run::<DETILE>(src, dst, tiled_row as usize - tiled_base, linear_row, bytes);
                 } else {
                     let row = match plan {
                         Some(plan) => plan.rows[y as usize],
                         None => self.row(m, y, inner),
                     };
-                    let tiled_row = (base + row) as usize;
+                    let tiled_row = (base + row) as usize - tiled_base;
                     match chunk_size {
                         Some(8) if tiled_row.is_multiple_of(8) => {
                             copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
@@ -1549,6 +1696,38 @@ mod tests {
         // Slices each hold their chain: the whole texture.
         let l = Layout::new(&Desc { depth: 2, block: 4, ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S) }).unwrap();
         assert_eq!(l.bytes_from(4), l.size);
+    }
+
+    #[test]
+    fn subresource_write_spans_contain_all_and_only_the_required_allocation() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_D] {
+            let l = Layout::new(&Desc { depth: 2, ..desc(37, 19, 6, 4, swizzle) }).unwrap();
+            for slice in 0..2 {
+                for (mip, geometry) in l.mips.iter().enumerate() {
+                    let span = l.subresource_span(mip as u32, slice).unwrap();
+                    assert!(span.start >= slice as u64 * l.slice_size);
+                    assert!(span.end <= (slice as u64 + 1) * l.slice_size);
+                    assert!(span.start < span.end);
+                    let row = geometry.width as usize * 4;
+                    let linear = vec![0xa5; row * geometry.height as usize];
+                    let mut tiled = vec![0x6d; l.size as usize];
+                    l.tile(&mut tiled, mip as u32, slice, &linear, row, linear.len()).unwrap();
+                    assert!(tiled[..span.start as usize].iter().chain(&tiled[span.end as usize..]).all(|&byte| byte == 0x6d),
+                        "copy producer must not write outside its published interval");
+                    for y in 0..geometry.height {
+                        for x in 0..geometry.width {
+                            let at = l.offset(mip as u32, x, y, slice).unwrap();
+                            assert!(at >= span.start && at + 4 <= span.end);
+                            assert_eq!(&tiled[at as usize..at as usize + 4], &[0xa5; 4]);
+                        }
+                    }
+                }
+            }
+            assert_eq!(l.subresource_span(6, 0), Err(Error::Invalid));
+            assert_eq!(l.subresource_span(0, 2), Err(Error::Invalid));
+        }
+        let xor = Layout::new(&desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        assert_eq!(xor.subresource_span(0, 0), Err(Error::Unsupported));
     }
 
     #[test]

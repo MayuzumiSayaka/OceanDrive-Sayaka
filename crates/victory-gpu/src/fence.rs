@@ -39,6 +39,46 @@ struct Fence {
     waiters: Mutex<Vec<(u64, usize)>>,
 }
 
+/// An owned title fence reference held by asynchronous storage or queue work.
+pub struct StorageFence(usize);
+
+impl StorageFence {
+    /// # Safety
+    /// `address` names a live fence created by this runtime. The caller holds
+    /// its original reference until this method returns.
+    pub unsafe fn retain(address: usize) -> Self {
+        object::add_ref(address as This);
+        Self(address)
+    }
+
+    /// Publish the value and CPU events without executing held GPU submissions
+    /// under a storage scheduler lock. Resume those after dropping that lock.
+    pub fn publish(&self, value: u64) { set(self.0 as This, value); }
+
+    pub(crate) fn value(&self) -> u64 { completed(self.0 as This) }
+
+    pub(crate) fn address(&self) -> usize { self.0 }
+
+    #[cfg(windows)]
+    pub(crate) fn after_flights(&self, value: u64) {
+        if !crate::host::late_signal(self.0, value) { self.publish(value); }
+    }
+}
+
+impl Clone for StorageFence {
+    fn clone(&self) -> Self {
+        // SAFETY: this owned reference keeps the fence live through retain.
+        unsafe { Self::retain(self.0) }
+    }
+}
+
+impl Drop for StorageFence {
+    fn drop(&mut self) { release(self.0 as This); }
+}
+
+#[cfg(windows)]
+pub fn resume_storage_fences() { crate::queue::release_held(false); }
+
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only.
     unsafe { &*this.cast::<Fence>() }
@@ -206,6 +246,18 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn storage_completion_owns_fence_after_the_original_reference_is_released() {
+        let mut raw = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 2, 0, &FENCE_IIDS[0], &mut raw), S_OK);
+        // SAFETY: a fence just created above, still held by its original owner.
+        let completion = unsafe { StorageFence::retain(raw as usize) };
+        assert_eq!(release(raw), 1);
+        completion.publish(19);
+        assert_eq!(completed(raw), 19);
+        drop(completion);
+    }
+
     use super::*;
     use crate::object::slot;
 

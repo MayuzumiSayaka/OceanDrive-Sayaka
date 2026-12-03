@@ -22,12 +22,18 @@ pub struct PreparedImage {
     pub bytes: Vec<u8>,
     /// BLAKE3 of the original bytes: identifies the exact build.
     pub original_hash: blake3::Hash,
+    pub(crate) native_render_variant: u8,
 }
 
 impl PreparedImage {
     /// File name for the patched copy, unique per original build.
     pub fn file_name(&self) -> String {
-        format!("victory-image-{}.dll", &self.original_hash.to_hex()[..16])
+        let hash = self.original_hash.to_hex();
+        let build = &hash[..16];
+        match self.native_render_variant {
+            0 => format!("victory-image-{build}.dll"),
+            variant => format!("victory-image-{build}-native-r20-{variant}.dll"),
+        }
     }
 }
 
@@ -42,8 +48,13 @@ impl PreparedImage {
 ///   its base relocation is made a no-op so the 0 survives a rebase;
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
-    let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    prepare_owned(original.to_vec())
+}
+
+/// Prepare an owned file buffer in place, keeping one image-sized allocation.
+pub fn prepare_owned(mut bytes: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&bytes)?;
+    let original_hash = blake3::hash(&bytes);
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -109,7 +120,8 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
+        native_render_variant: 0,
     })
 }
 
@@ -118,7 +130,7 @@ const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
 
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
-fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
+pub(crate) fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
     const DIR64: u16 = 10;
     let mut out = Vec::new();
     let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {

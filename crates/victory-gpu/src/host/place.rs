@@ -47,8 +47,10 @@ pub(super) fn on() -> bool {
 const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
-/// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// out of a host copy, texture copies out of one, direct texture-copy bytes,
+/// and CPU snapshot bytes skipped for uploads waiting on a destination writer.
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(super) static SELF_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
@@ -79,18 +81,28 @@ impl Placed {
     /// source or destination), title memory at the destination does. Gives
     /// the bytes if it took them.
     pub(super) fn prepare(&self, free: bool, batch: &mut Batch) -> Option<Vec<u8>> {
-        if !free && self.from.is_none() {
+        if !free {
+            if let Some(to) = self.from {
+                // Title writeback is deferred. The GPU's upload is the only
+                // consumer at this point, so fill it without a CPU snapshot.
+                #[cfg(feature = "diagnostics")]
+                if crate::copystat::mode() == 2 {
+                    // SAFETY: the list owns the writable upload span.
+                    unsafe { (to as *mut u8).write_bytes(0, self.len) };
+                    return None;
+                }
+                fill_upload_bytes(to as *mut u8, self.src, self.len);
+                STATS[5].fetch_add(self.len as u64, Ordering::Relaxed);
+            }
             return None;
         }
         let mut bytes = vec![0u8; self.len];
-        // (What is not there reads as zeros, as any copy's source.)
-        copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+        // The CPU copy and any GPU upload consume one captured value. Send
+        // retirement needs the same bytes even after title memory changes.
+        fill_upload_bytes(bytes.as_mut_ptr(), self.src, self.len);
         if let Some(to) = self.from {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
-        }
-        if !free {
-            return None;
         }
         batch.copy_title(self.dst, bytes.as_ptr() as usize, self.len).then_some(bytes)
     }
@@ -115,6 +127,10 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
                 let (at, len) = staging.memory();
                 touches(&ranges, at, at + len)
             }
+            Step::NativeTexture(refresh) => {
+                let (at, len) = refresh.memory();
+                touches(&ranges, at, at + len)
+            }
             &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
             Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
             Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
@@ -123,11 +139,7 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
     })
 }
 
-/// Everything recorded so far is done, and seen, before what follows.
-///
-/// # Safety
-/// An open list.
-unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+fn enhanced_copy_list<'a>(host: &Host, list: &'a HostList) -> Option<&'a ID3D12GraphicsCommandList7> {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -141,9 +153,17 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
         };
         known.is_ok() && o.EnhancedBarriersSupported.as_bool()
     });
+    list.enhanced_copy_list.get_or_init(|| enhanced.then(|| list.list.cast().ok()).flatten()).as_ref()
+}
+
+/// Everything recorded so far is done, and seen, before what follows.
+///
+/// # Safety
+/// An open list.
+unsafe fn wait_for_all(host: &Host, list: &HostList) {
     // SAFETY: the caller's.
     unsafe {
-        if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+        if let Some(list) = enhanced_copy_list(host, list) {
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -178,8 +198,32 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
                 }),
             },
         };
-        list.ResourceBarrier(&[alias, uav]);
+        list.list.ResourceBarrier(&[alias, uav]);
     }
+}
+
+/// Record a whole-buffer access barrier. Offset ranges are checked at the
+/// copy instead because the current Windows API synchronizes entire buffers.
+unsafe fn buffer_barrier(
+    list: &ID3D12GraphicsCommandList7, resource: &ID3D12Resource,
+    before: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS), after: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+) {
+    let barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: before.0,
+        SyncAfter: after.0,
+        AccessBefore: before.1,
+        AccessAfter: after.1,
+        // SAFETY: a borrowed resource pointer, kept by the command list.
+        pResource: unsafe { std::mem::transmute_copy(resource) },
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    // SAFETY: this open list consumes a live group and resource.
+    unsafe { list.Barrier(&[D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
+    }]) };
 }
 
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
@@ -211,24 +255,46 @@ impl HostList {
             None => return false,
         };
         let at = to.offset(dst as u64);
+        static SELF_COPY: OnceLock<bool> = OnceLock::new();
+        let self_copy = own.as_ref().and_then(|from| {
+            if from.buffer.as_raw() != to.buffer.as_raw() || !from.carded()
+                || at.abs_diff(from.offset(src as u64)) < len as u64
+                || !*SELF_COPY.get_or_init(|| crate::switch::on("VICTORY_ENHANCED_SELF_COPY"))
+            {
+                return None;
+            }
+            enhanced_copy_list(host, self)
+        });
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
-        unsafe { wait_for_all(host, &self.list) };
+        if self_copy.is_none() { unsafe { wait_for_all(host, self) }; }
         match (&own, &scratch) {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
-                if from.buffer.as_raw() == to.buffer.as_raw() {
-                    let Some(between) = self.between(host, len as u64) else {
+                if let Some(enhanced) = self_copy {
+                    let all = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
+                    let copy = (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST);
+                    // SAFETY: ranges are disjoint within the same live buffer.
+                    unsafe {
+                        buffer_barrier(enhanced, &from.buffer, all, copy);
+                        self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64);
+                        buffer_barrier(enhanced, &to.buffer, copy, all);
+                    }
+                    SELF_COPY_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+                } else if from.buffer.as_raw() == to.buffer.as_raw() {
+                    let Some(between) = self.alias_copy_scratch(len as u64) else {
                         return false;
                     };
                     unsafe {
+                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                        wait_for_all(host, &self.list);
+                        wait_for_all(host, self);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                     }
                 } else {
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
@@ -240,7 +306,7 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        if self_copy.is_none() { unsafe { wait_for_all(host, self) }; }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -252,7 +318,7 @@ impl HostList {
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
         }));
-        deferred.title_written();
+        deferred.title_written(dst, len);
         self.changed_something();
         true
     }
@@ -260,23 +326,53 @@ impl HostList {
     /// For a copy of `[src, src + len)` into a texture: a buffer (readable by
     /// copies) that holds what shaders wrote there, at this place of the list.
     /// `None` where shaders do not write it.
-    pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
+    pub(crate) fn place_source(&self, src: usize, len: usize, texture_reads_here: bool) -> Option<(ID3D12Resource, u64, bool)> {
         if !on() {
             return None;
         }
         let host = host()?;
         let from = shaders_own(src, len)?;
-        let between = self.between(host, len as u64)?;
+        let offset = from.offset(src as u64);
+        if texture_reads_here && offset.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
+            from.refresh(self, src as u64, len as u64);
+            self.keep(&from.buffer);
+            // SAFETY: the caller copies from this live buffer on this list
+            // and finishes the read before allowing a later shader write.
+            unsafe { wait_for_all(host, self) };
+            STATS[3].fetch_add(1, Ordering::Relaxed);
+            STATS[4].fetch_add(len as u64, Ordering::Relaxed);
+            return Some((from.buffer.clone(), offset, true));
+        }
+        let between = if texture_reads_here {
+            self.copy_scratch(len as u64, true)?
+        } else {
+            self.between(host, len as u64)?
+        };
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            wait_for_all(host, &self.list);
-            self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+            wait_for_all(host, self);
+            if texture_reads_here {
+                self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            wait_for_all(host, &self.list);
+            wait_for_all(host, self);
         }
-        Some(between)
+        Some((between, 0, false))
+    }
+
+    pub(crate) fn finish_texture_source_read(&self, source: &ID3D12Resource, direct: bool) {
+        // SAFETY: the caller has recorded the texture copy on this open list.
+        unsafe {
+            if direct {
+                wait_for_all(host().expect("the texture source has a host"), self);
+            } else {
+                self.list.ResourceBarrier(&[transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                self.returned_texture_copy_scratch(source);
+            }
+        }
     }
 
     /// A buffer on the card for this recording alone.

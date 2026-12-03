@@ -550,6 +550,16 @@ namespace OceanDrive
             "VICTORY_PIPELINE_BOOK=1",
         };
 
+        public static readonly string[] NativePerformance = {
+            "VICTORY_NATIVE_ROOT_TABLES", "VICTORY_NATIVE_COMPUTE_TABLES", "VICTORY_NATIVE_DIRECT_DRAWS",
+            "VICTORY_NATIVE_INDIRECT_DRAWS", "VICTORY_NATIVE_SINGLE_GRAPHICS",
+            "VICTORY_PREPARE_INDIRECT", "VICTORY_PREPARE_SINGLE_INDIRECT", "VICTORY_PIPELINE_RECORD_AHEAD",
+            "VICTORY_PIPELINE_SPECULATIVE",
+            "VICTORY_COMPILED_REFRESH", "VICTORY_DISJOINT_REFRESH_FRONT",
+            "VICTORY_COMPILED_DETILE", "VICTORY_DIRECT_TEXTURE_UPLOADS", "VICTORY_FRAGMENTED_TEXTURE_READS",
+            "VICTORY_PACKED_UPLOAD_FILLS",
+        };
+
         // Switches that do not change a shader's translation: left out of the stamp that decides
         // whether the shaders are gone through again.
         public static readonly string[] NotOfShaders = {
@@ -561,8 +571,19 @@ namespace OceanDrive
             "VICTORY_TABLE_CONSTANT_REUSE",
             "VICTORY_NATIVE_ROOT_TABLES",
             "VICTORY_NATIVE_COMPUTE_TABLES",
+            "VICTORY_NATIVE_DIRECT_DRAWS",
             "VICTORY_NATIVE_INDIRECT_DRAWS",
+            "VICTORY_PREPARE_INDIRECT", "VICTORY_PIPELINE_RECORD_AHEAD",
+            "VICTORY_PIPELINE_SPECULATIVE",
+            "VICTORY_GEOMETRY_CAPTURE", "VICTORY_DSTORAGE_LOG",
+            "VICTORY_PC_TEXTURES", "VICTORY_PC_GEOMETRY", "VICTORY_PC_PACKED_TEXTURES",
+            "VICTORY_DEFER_SOFT_COMMIT", "VICTORY_DEFER_TEXTURE_BACKING", "VICTORY_DEFER_GEOMETRY_BACKING",
+            "VICTORY_GEOMETRY_GPU_UPLOAD",
+            "VICTORY_GEOMETRY_ASYNC_UPLOAD",
+            "VICTORY_NATIVE_TEXTURE_LAZY_STAGING",
+            "VICTORY_STREAM_PREPARE_NATIVE_TEXTURES",
             "VICTORY_NATIVE_SEND_SCATTER",
+            "VICTORY_SCOPED_BUFFER_BARRIERS",
             "VICTORY_PREPARE_SINGLE_INDIRECT",
             "VICTORY_INDIRECT_BUFFER_HINT",
             "VICTORY_BATCH_RESOURCE_RETIRE",
@@ -576,7 +597,10 @@ namespace OceanDrive
             "VICTORY_DISJOINT_REFRESH_FRONT",
             "VICTORY_JOURNAL_BATCHES",
             "VICTORY_STALL_BENCH",
+            "VICTORY_TRANSLATE_TIMING",
+            "VICTORY_PIPELINE_FIRST_USE_TIMING",
             "VICTORY_COMPILED_DETILE",
+            "VICTORY_ARRAY_MIP_STAGING",
             "VICTORY_DIRECT_TEXTURE_UPLOADS",
             "VICTORY_FRAGMENTED_TEXTURE_READS",
             "VICTORY_PACKED_UPLOAD_FILLS",
@@ -617,7 +641,7 @@ namespace OceanDrive
             return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Gb == 0);
         }
 
-        public static Dictionary<string, string> Environment_(Store s, Card card)
+        public static Dictionary<string, string> Environment_(Store s, Card card, bool nativePerformance, bool packageArguments)
         {
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string kv in Base) { int eq = kv.IndexOf('='); env[kv.Substring(0, eq)] = kv.Substring(eq + 1); }
@@ -689,6 +713,7 @@ namespace OceanDrive
             }
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
+            bool softViewsExplicit = false;
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
@@ -696,8 +721,14 @@ namespace OceanDrive
                 if (eq <= 0 || line.StartsWith("#")) continue;
                 string name = line.Substring(0, eq).Trim();
                 if (!name.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) name = "VICTORY_" + name;
+                if (name.Equals("VICTORY_SOFT_VIEWS", StringComparison.OrdinalIgnoreCase)) softViewsExplicit = true;
                 env[name.ToUpperInvariant()] = line.Substring(eq + 1).Trim();
             }
+            string textureRoot, geometryRoot;
+            if (nativePerformance && !softViewsExplicit && (packageArguments
+                || env.TryGetValue("VICTORY_PC_TEXTURES", out textureRoot) && textureRoot.Length != 0
+                || env.TryGetValue("VICTORY_PC_GEOMETRY", out geometryRoot) && geometryRoot.Length != 0))
+                env["VICTORY_SOFT_VIEWS"] = "1";
             return env;
         }
 
@@ -2062,6 +2093,14 @@ namespace OceanDrive
         readonly bool disjointRefreshFront;
         readonly bool journalBatches;
         readonly bool stallBenchmark;
+        readonly bool translateTiming;
+        readonly bool nativePerformance;
+        readonly bool syncGeometryUpload;
+        readonly bool asyncGeometryUpload;
+        readonly string texturePackage;
+        readonly string geometryPackage;
+        readonly string geometryCapture;
+        readonly string nativeAssets;
         readonly bool compiledDetile;
         readonly bool directTextureUploads;
         readonly bool fragmentedTextureReads;
@@ -2096,6 +2135,19 @@ namespace OceanDrive
                 else if (args[n] == "--disjoint-refresh-front") disjointRefreshFront = true;
                 else if (args[n] == "--journal-batches") journalBatches = true;
                 else if (args[n] == "--stall-benchmark") stallBenchmark = true;
+                else if (args[n] == "--translate-timing") translateTiming = true;
+                else if (args[n] == "--native-performance") nativePerformance = true;
+                else if (args[n] == "--native-assets")
+                {
+                    nativeAssets = n + 1 < args.Length && !args[n + 1].StartsWith("--", StringComparison.Ordinal) ? args[++n] : "";
+                    nativePerformance = true;
+                }
+                else if (args[n] == "--sync-geometry-upload") syncGeometryUpload = true;
+                else if (args[n] == "--async-geometry-upload") asyncGeometryUpload = true;
+                else if (args[n] == "--texture-package" && n + 1 < args.Length) texturePackage = args[++n];
+                else if (args[n] == "--geometry-package" && n + 1 < args.Length) geometryPackage = args[++n];
+                else if (args[n] == "--geometry-capture")
+                    geometryCapture = n + 1 < args.Length && !args[n + 1].StartsWith("--", StringComparison.Ordinal) ? args[++n] : "";
                 else if (args[n] == "--compiled-detile") compiledDetile = true;
                 else if (args[n] == "--direct-texture-uploads") directTextureUploads = true;
                 else if (args[n] == "--fragmented-texture-reads") fragmentedTextureReads = true;
@@ -2613,6 +2665,41 @@ namespace OceanDrive
         void Play()
         {
             if (game != null || loading != null || installingUpdate) return;
+            if (syncGeometryUpload && asyncGeometryUpload)
+            {
+                status.Text = "Choose one geometry upload mode.";
+                return;
+            }
+            string selectedTextures = texturePackage, selectedGeometry = geometryPackage;
+            if (nativeAssets != null)
+            {
+                if (selectedTextures != null || selectedGeometry != null)
+                {
+                    status.Text = "Use --native-assets on its own to select both packages.";
+                    return;
+                }
+                try
+                {
+                    string cache = Settings.CacheDir(store);
+                    string root = nativeAssets.Length == 0
+                        ? Path.Combine(cache.Length == 0 ? Settings.DefaultCacheDir : cache, "native-assets")
+                        : Path.GetFullPath(nativeAssets);
+                    string marker = Path.Combine(root, "native-assets.complete");
+                    selectedTextures = Path.Combine(root, "textures");
+                    selectedGeometry = Path.Combine(root, "geometry");
+                    if (!Directory.Exists(selectedTextures) || !Directory.Exists(selectedGeometry)
+                        || !File.Exists(marker) || File.ReadAllText(marker) != "Ocean Drive native assets 1\n")
+                    {
+                        status.Text = "No completed native asset package at " + root + ".";
+                        return;
+                    }
+                }
+                catch (Exception error)
+                {
+                    status.Text = "Could not open the native asset package. " + error.Message;
+                    return;
+                }
+            }
             store.Set("extra", extraBox.Text.Replace("\r", ""));
             store.Save();
             if (!File.Exists(Victory)) { status.Text = "victory.exe is not beside this launcher."; return; }
@@ -2626,7 +2713,62 @@ namespace OceanDrive
                 status.Text = "On Windows 10 the game needs Microsoft's Direct3D 12 runtime beside victory.exe.";
                 return;
             }
-            Dictionary<string, string> env = Settings.Environment_(store, card);
+            Dictionary<string, string> env = Settings.Environment_(store, card, nativePerformance, selectedTextures != null || selectedGeometry != null);
+            if (selectedTextures != null) env["VICTORY_PC_TEXTURES"] = Path.GetFullPath(selectedTextures);
+            if (selectedGeometry != null) env["VICTORY_PC_GEOMETRY"] = Path.GetFullPath(selectedGeometry);
+            if (geometryCapture != null)
+            {
+                try
+                {
+                    if (geometryCapture.Length == 0) { status.Text = "Choose a path for the geometry capture log."; return; }
+                    string path = Path.GetFullPath(geometryCapture);
+                    if (File.Exists(path) || Directory.Exists(path) || !Directory.Exists(Path.GetDirectoryName(path)))
+                    {
+                        status.Text = "Choose a new geometry capture log in an existing folder.";
+                        return;
+                    }
+                    env["VICTORY_GEOMETRY_CAPTURE"] = "1";
+                    env["VICTORY_DSTORAGE_LOG"] = path;
+                }
+                catch (Exception error)
+                {
+                    status.Text = "Could not open the geometry capture path. " + error.Message;
+                    return;
+                }
+            }
+            if (nativePerformance)
+            {
+                foreach (string name in Settings.NativePerformance)
+                    if (!env.ContainsKey(name)) env[name] = "1";
+                string textureRoot, geometryRoot;
+                bool textures = env.TryGetValue("VICTORY_PC_TEXTURES", out textureRoot) && textureRoot.Length != 0;
+                bool geometry = env.TryGetValue("VICTORY_PC_GEOMETRY", out geometryRoot) && geometryRoot.Length != 0;
+                if ((textures || geometry) && !env.ContainsKey("VICTORY_DEFER_SOFT_COMMIT")) env["VICTORY_DEFER_SOFT_COMMIT"] = "1";
+                if (textures)
+                {
+                    if (!env.ContainsKey("VICTORY_PC_PACKED_TEXTURES")) env["VICTORY_PC_PACKED_TEXTURES"] = "1";
+                    if (!env.ContainsKey("VICTORY_DEFER_TEXTURE_BACKING")) env["VICTORY_DEFER_TEXTURE_BACKING"] = "1";
+                    if (!env.ContainsKey("VICTORY_STREAM_UPLOADS")) env["VICTORY_STREAM_UPLOADS"] = "1";
+                    if (!env.ContainsKey("VICTORY_STREAM_PREPARE_NATIVE_TEXTURES")) env["VICTORY_STREAM_PREPARE_NATIVE_TEXTURES"] = "1";
+                    if (!env.ContainsKey("VICTORY_NATIVE_TEXTURE_LAZY_STAGING")) env["VICTORY_NATIVE_TEXTURE_LAZY_STAGING"] = "1";
+                }
+                if (geometry)
+                {
+                    if (!env.ContainsKey("VICTORY_DEFER_GEOMETRY_BACKING")) env["VICTORY_DEFER_GEOMETRY_BACKING"] = "1";
+                }
+            }
+            if (syncGeometryUpload)
+            {
+                env["VICTORY_RELAY"] = "0";
+                env["VICTORY_LATE_WAIT"] = "0";
+                if (!env.ContainsKey("VICTORY_GEOMETRY_GPU_UPLOAD")) env["VICTORY_GEOMETRY_GPU_UPLOAD"] = "1";
+            }
+            else if (asyncGeometryUpload)
+            {
+                if (!env.ContainsKey("VICTORY_LATE_WAIT")) env["VICTORY_LATE_WAIT"] = "3";
+                if (!env.ContainsKey("VICTORY_GEOMETRY_GPU_UPLOAD")) env["VICTORY_GEOMETRY_GPU_UPLOAD"] = "1";
+                if (!env.ContainsKey("VICTORY_GEOMETRY_ASYNC_UPLOAD")) env["VICTORY_GEOMETRY_ASYNC_UPLOAD"] = "1";
+            }
             if (titleBindings) env["VICTORY_TITLE_BINDINGS"] = "1";
             if (directRendering) env["VICTORY_DIRECT_RENDERING"] = "1";
             if (reuseTableConstants && !env.ContainsKey("VICTORY_TABLE_CONSTANT_REUSE")) env["VICTORY_TABLE_CONSTANT_REUSE"] = "1";
@@ -2640,7 +2782,15 @@ namespace OceanDrive
             if (compiledRefresh && !env.ContainsKey("VICTORY_COMPILED_REFRESH")) env["VICTORY_COMPILED_REFRESH"] = "1";
             if (disjointRefreshFront && !env.ContainsKey("VICTORY_DISJOINT_REFRESH_FRONT")) env["VICTORY_DISJOINT_REFRESH_FRONT"] = "1";
             if (journalBatches && !env.ContainsKey("VICTORY_JOURNAL_BATCHES")) env["VICTORY_JOURNAL_BATCHES"] = "1";
-            if (stallBenchmark) env["VICTORY_STALL_BENCH"] = "1";
+            if (translateTiming) env["VICTORY_TRANSLATE_TIMING"] = "1";
+            if (stallBenchmark) {
+                env["VICTORY_STALL_BENCH"] = "1";
+                env["VICTORY_STREAM_TIMING"] = "1";
+                env["VICTORY_PIPELINE_FIRST_USE_TIMING"] = "1";
+                env["VICTORY_FRAMEGEN"] = "0";
+                env["VICTORY_FSR_FRAMEGEN"] = "0";
+                env.Remove("VICTORY_FRAMEGEN_FRAMES");
+            }
             if (compiledDetile && !env.ContainsKey("VICTORY_COMPILED_DETILE")) env["VICTORY_COMPILED_DETILE"] = "1";
             if (directTextureUploads && !env.ContainsKey("VICTORY_DIRECT_TEXTURE_UPLOADS")) env["VICTORY_DIRECT_TEXTURE_UPLOADS"] = "1";
             if (fragmentedTextureReads && !env.ContainsKey("VICTORY_FRAGMENTED_TEXTURE_READS")) env["VICTORY_FRAGMENTED_TEXTURE_READS"] = "1";
@@ -2725,6 +2875,17 @@ namespace OceanDrive
                 string before = File.Exists(stampFile) ? File.ReadAllText(stampFile) : "";
                 string prepLog = Path.Combine(Store.LogDir, "prepare.log");
                 File.WriteAllText(prepLog, "");
+                if (prepareOnly)
+                {
+                    Stage("Preparing the Windows image", "Applying the selected graphics and display settings.", -1, 0);
+                    int imageCode = RunTool("run \"" + exe + "\" --console " + console + " --prepare-image", env, prepLog, delegate(string line) { });
+                    if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
+                    if (imageCode != 0)
+                    {
+                        Ui(delegate { BackToLauncher("The Windows image could not be prepared. See prepare.log under Logs."); });
+                        return;
+                    }
+                }
                 DateTime began = DateTime.Now;
                 if (before != stamp)
                 {
@@ -2749,11 +2910,14 @@ namespace OceanDrive
                 began = DateTime.Now;
                 Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of the compatibility layer or graphics driver.", -1, 0);
                 int known = -1;
+                int warmRemaining = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool("warm --used", toolEnv, prepLog, delegate(string line)
+                int warmCode = RunTool("warm --used", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);
+                    Match result = Regex.Match(line, @"^pipeline warm result .* remaining=(\d+)$");
+                    if (result.Success) warmRemaining = int.Parse(result.Groups[1].Value);
                     Match m = Regex.Match(line, @"^(\d+) of (\d+), ");
                     if (!m.Success) return;
                     int done = int.Parse(m.Groups[1].Value), all = int.Parse(m.Groups[2].Value);
@@ -2767,10 +2931,13 @@ namespace OceanDrive
                 if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
                 if (prepareOnly)
                 {
-                    Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
+                    Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Environment.ExitCode = warmCode; Application.Exit(); });
                     return;
                 }
-                Stage("Starting the title", known == 0
+                Stage("Starting the title", warmCode != 0
+                    ? (warmRemaining >= 0 ? string.Format("Pipeline warm-up stopped with {0:N0} left. They can still compile during play. Details are in prepare.log.", warmRemaining)
+                        : "Pipeline warm-up stopped early. Some pipelines may compile during play. Details are in prepare.log.")
+                    : known == 0
                     ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. This is remembered; the next start compiles them here, ahead. F1 while playing: settings."
                     : "The window appears in about half a minute. F1 while playing: settings, restart, quit.", -1, 0);
                 Ui(delegate { Start(exe, console, env); });
@@ -2854,7 +3021,8 @@ namespace OceanDrive
                 log = new StreamWriter(logPath, false, new UTF8Encoding(false));
                 log.AutoFlush = true;
                 List<string> parts = new List<string>();
-                foreach (KeyValuePair<string, string> p in env) if (p.Key != "VICTORY_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
+                foreach (KeyValuePair<string, string> p in env)
+                    if (p.Key != "VICTORY_GAME_DIR" && p.Key != "VICTORY_DSTORAGE_LOG") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();

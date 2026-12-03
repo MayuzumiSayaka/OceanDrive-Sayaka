@@ -389,6 +389,10 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
                 .iter()
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
             Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
+            Step::NativeTexture(refresh) => {
+                let (at, len) = refresh.memory();
+                copies.iter().any(|w| w.from < at + len && at < w.to)
+            }
             Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
             _ => false,
         })
@@ -682,6 +686,10 @@ fn does_and_fills(
                         to: at + len,
                         asked: touches(written, at, at + len),
                     }
+                }
+                Step::NativeTexture(refresh) => {
+                    let (at, len) = refresh.memory();
+                    Does::Read { from: at, to: at + len, asked: touches(written, at, at + len) }
                 }
                 &Step::Plane((at, len), _) => Does::Read {
                     from: at,

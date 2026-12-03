@@ -18,6 +18,8 @@ static LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static RAW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static ACCESSES: AtomicU64 = AtomicU64::new(0);
+static STALE_IMPORTS: AtomicU64 = AtomicU64::new(0);
+static WINDOW_IMPORTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 // Import attempts, unowned private, scattered/holes, mapping busy, driver refusal.
 static CANDIDATES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
@@ -49,6 +51,21 @@ enum Backing {
     Section(usize, u64, u64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AccessGroup {
+    Private,
+    Section(usize, u64),
+}
+
+impl Backing {
+    fn group(self) -> AccessGroup {
+        match self {
+            Self::Private => AccessGroup::Private,
+            Self::Section(section, generation, _) => AccessGroup::Section(section, generation),
+        }
+    }
+}
+
 // SAFETY: resource/private owners retain the allocation. A section source is
 // created under the mapping lease and retained only with Buffer's own view.
 unsafe impl Send for Source {}
@@ -60,13 +77,157 @@ impl Source {
     }
 }
 
-struct View(usize);
+#[derive(Clone)]
+pub struct SectionWindow {
+    address: usize,
+    _owner: Arc<dyn Send + Sync>,
+}
+
+pub enum SectionWindowLookup {
+    Available(SectionWindow),
+    Unavailable,
+    /// Copying reads can consume a package without committing the section.
+    PackageBacked,
+}
+
+impl SectionWindow {
+    /// `owner` keeps this committed section window and its handle alive
+    /// until the last import retires.
+    pub fn new(address: usize, owner: Arc<dyn Send + Sync>) -> Self {
+        Self { address, _owner: owner }
+    }
+
+    pub(crate) fn address(&self) -> usize { self.address }
+}
+
+enum View {
+    Independent(usize),
+    Borrowed(SectionWindow),
+}
+
+impl View {
+    fn address(&self) -> usize {
+        match self {
+            Self::Independent(address) => *address,
+            Self::Borrowed(window) => window.address,
+        }
+    }
+}
 
 impl Drop for View {
     fn drop(&mut self) {
-        // SAFETY: our alias, after the resource and its heap were released.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 as *mut _ }) };
+        if let Self::Independent(address) = self {
+            // SAFETY: our alias, after the resource and its heap were released.
+            unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: *address as *mut _ }) };
+        }
     }
+}
+
+/// An independent alias pins a physical section even after the title
+/// unmaps it. Importing the alias into D3D12 can run outside the mapping lease.
+pub(crate) struct SectionImport {
+    source: Source,
+    view: View,
+    backing: Backing,
+    bytes: u64,
+    bias: u64,
+    raw: bool,
+}
+
+fn borrow_section_window() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SHARED_SECTION_WINDOW"))
+}
+
+impl SectionImport {
+    pub(crate) fn capture(
+        start: u64, bytes: u64, section: usize, generation: u64, offset: u64,
+        _mapping: &crate::watch::Reading,
+    ) -> Option<Self> {
+        if !crate::toggled!("VICTORY_SHARED_RAW_BUFFERS") || !crate::queue::cuts() { return None; }
+        let source = Source { _owner: Owner::Section, start, len: bytes };
+        Self::capture_source(source, bytes, 0, section, generation, offset, true)
+    }
+
+    fn capture_source(source: Source, bytes: u64, bias: u64, section: usize, generation: u64, offset: u64, raw: bool) -> Option<Self> {
+        let at = (source.start - bias) as usize;
+        let view = match crate::inplace::section_window(section, generation, offset, bytes as usize) {
+            SectionWindowLookup::Available(window) => {
+                if borrow_section_window() {
+                    View::Borrowed(window)
+                } else {
+                    // Importing an interior sub-range of xmem's multi-GiB
+                    // SEC_RESERVE section window via OpenExistingHeapFromAddress1
+                    // stalls for tens of milliseconds per call in WDDM/NVIDIA.
+                    // Keep `window` alive only to pin the committed section
+                    // while mapping an exact-sized independent view.
+                    let mapped = map_section(section, offset, bytes, raw)?;
+                    drop(window);
+                    mapped
+                }
+            }
+            SectionWindowLookup::PackageBacked => return None,
+            SectionWindowLookup::Unavailable => {
+                if !crate::watch::prepare_soft_access(at, bytes as usize) { return None; }
+                map_section(section, offset, bytes, raw)?
+            }
+        };
+        Some(Self {
+            source,
+            view,
+            backing: Backing::Section(section, generation, offset + bias),
+            bytes, bias, raw,
+        })
+    }
+
+    pub(crate) fn open(self, device: &ID3D12Device) -> Option<Buffer> {
+        let Self { source, view, backing, bytes, bias, raw } = self;
+        if let View::Borrowed(window) = &view {
+            let hold = window.clone();
+            if let Some(buffer) = Buffer::open_backing(device, source.clone(), bytes, Some(view), backing, bias, raw) {
+                WINDOW_IMPORTS[0].fetch_add(1, Relaxed);
+                return Some(buffer);
+            }
+            WINDOW_IMPORTS[1].fetch_add(1, Relaxed);
+            let Backing::Section(section, _, offset) = backing else { unreachable!("section window") };
+            let view = map_section(section, offset - bias, bytes, raw)?;
+            // The borrowed owner pins the handle until the independent view
+            // has been captured, even when the mapping lease was released.
+            drop(hold);
+            return Buffer::open_backing(device, source, bytes, Some(view), backing, bias, raw);
+        }
+        Buffer::open_backing(device, source, bytes, Some(view), backing, bias, raw)
+    }
+
+    fn open_current(self, device: &ID3D12Device, mapping: &mut Option<crate::watch::Reading>) -> Option<Buffer> {
+        let start = (self.source.start - self.bias) as usize;
+        let bytes = self.bytes as usize;
+        let Backing::Section(section, generation, offset) = self.backing else { unreachable!("section import") };
+        let offset = offset - self.bias;
+        drop(mapping.take());
+        let opened = self.open(device);
+        *mapping = crate::watch::title_memory_reading_now();
+        let opened = opened?;
+        if mapping.is_none() || crate::inplace::cover(start, bytes) != crate::inplace::Cover::Run(section, offset)
+            || crate::inplace::section_generation(section) != generation {
+            STALE_IMPORTS.fetch_add(1, Relaxed);
+            return None;
+        }
+        Some(opened)
+    }
+}
+
+fn map_section(section: usize, offset: u64, bytes: u64, raw: bool) -> Option<View> {
+    // SAFETY: the caller retains the title's section while the alias opens.
+    let view = unsafe {
+        mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE,
+            (offset >> 32) as u32, offset as u32, bytes as usize)
+    }.Value as usize;
+    if view == 0 {
+        if raw { CANDIDATES[4].fetch_add(1, Relaxed); }
+        return None;
+    }
+    Some(View::Independent(view))
 }
 
 pub(crate) struct Buffer {
@@ -80,73 +241,90 @@ pub(crate) struct Buffer {
     raw: bool,
 }
 
+enum RawImport {
+    Section(SectionImport),
+    Private(Source, u64, u64),
+}
+
+impl RawImport {
+    fn open(self, device: &ID3D12Device, mapping: &mut Option<crate::watch::Reading>) -> Option<Buffer> {
+        match self {
+            Self::Section(import) => import.open_current(device, mapping),
+            Self::Private(source, bytes, bias) => Buffer::open_backing(device, source, bytes, None, Backing::Private, bias, true),
+        }
+    }
+}
+
 impl Buffer {
+    #[cfg(test)]
     pub(crate) fn open(device: &ID3D12Device, source: &Source) -> Option<Self> {
+        let mut mapping = crate::watch::title_memory_reading_now();
+        Self::open_registered(device, source, &mut mapping)
+    }
+
+    pub(crate) fn open_registered(device: &ID3D12Device, source: &Source, mapping: &mut Option<crate::watch::Reading>) -> Option<Self> {
+        mapping.as_ref()?;
         let at = source.start & !(BLOCK - 1);
         let bytes = source.start.checked_add(source.len)?.checked_next_multiple_of(BLOCK)? - at;
-        // Lookup holds the buffer registry lock. Never wait here for a
-        // mapping writer that needs that lock to retire old bindings.
-        let _mapping = crate::watch::title_memory_reading_now()?;
-        Self::open_locked(device, source, at, bytes, false)
+        let bias = source.start - at;
+        match crate::inplace::cover(at as usize, bytes as usize) {
+            crate::inplace::Cover::Run(section, offset) => {
+                let generation = crate::inplace::section_generation(section);
+                SectionImport::capture_source(source.clone(), bytes, bias, section, generation, offset, false)?
+                    .open_current(device, mapping)
+            }
+            crate::inplace::Cover::None => Self::open_backing(device, source.clone(), bytes, None, Backing::Private, bias, false),
+            _ => None,
+        }
     }
 
     /// Raw windows have no resource owner. A private allocation lease or our
     /// own section view must keep every byte alive through recorded GPU work.
+    #[cfg(test)]
     pub(crate) fn raw(device: &ID3D12Device, start: u64, len: u64) -> Option<Self> {
-        if !crate::toggled!("VICTORY_SHARED_RAW_BUFFERS") || !crate::queue::cuts() { return None; }
-        CANDIDATES[0].fetch_add(1, Relaxed);
-        let Some(_mapping) = crate::watch::title_memory_reading_now() else {
-            CANDIDATES[3].fetch_add(1, Relaxed);
-            return None;
-        };
-        Self::raw_mapped(device, start, len, &_mapping)
+        let mut mapping = crate::watch::title_memory_reading_now();
+        Self::raw_with_mapping(device, start, len, &mut mapping)
     }
 
-    /// The page-table builder already holds this lease for its whole plan.
-    pub(crate) fn raw_mapped(device: &ID3D12Device, start: u64, len: u64, _mapping: &crate::watch::Reading) -> Option<Self> {
+    pub(crate) fn raw_with_mapping(device: &ID3D12Device, start: u64, len: u64, mapping: &mut Option<crate::watch::Reading>) -> Option<Self> {
         if !crate::toggled!("VICTORY_SHARED_RAW_BUFFERS") || !crate::queue::cuts() { return None; }
+        CANDIDATES[0].fetch_add(1, Relaxed);
+        if mapping.is_none() {
+            CANDIDATES[3].fetch_add(1, Relaxed);
+            return None;
+        }
+        Self::raw_source(start, len)?.open(device, mapping)
+    }
+
+    fn raw_source(start: u64, len: u64) -> Option<RawImport> {
         let at = start & !(BLOCK - 1);
         let bytes = start.checked_add(len)?.checked_next_multiple_of(BLOCK)? - at;
-        let owner = match crate::inplace::cover(at as usize, bytes as usize) {
-            crate::inplace::Cover::Run(..) => Owner::Section,
+        let bias = start - at;
+        match crate::inplace::cover(at as usize, bytes as usize) {
+            crate::inplace::Cover::Run(section, offset) => {
+                let generation = crate::inplace::section_generation(section);
+                let source = Source { _owner: Owner::Section, start, len };
+                SectionImport::capture_source(source, bytes, bias, section, generation, offset, true).map(RawImport::Section)
+            }
             crate::inplace::Cover::None => match crate::watch::hold_private_watched(at as usize, bytes as usize) {
-                Some(memory) => Owner::Private { _memory: memory },
+                Some(memory) => Some(RawImport::Private(Source { _owner: Owner::Private { _memory: memory }, start, len }, bytes, bias)),
                 None => {
                     CANDIDATES[1].fetch_add(1, Relaxed);
-                    return None;
+                    None
                 }
             },
             _ => {
                 CANDIDATES[2].fetch_add(1, Relaxed);
-                return None;
+                None
             }
-        };
-        Self::open_locked(device, &Source { _owner: owner, start, len }, at, bytes, true)
+        }
     }
 
-    fn open_locked(device: &ID3D12Device, source: &Source, at: u64, bytes: u64, raw: bool) -> Option<Self> {
-        let cover = crate::inplace::cover(at as usize, bytes as usize);
-        let backing = match cover {
-            crate::inplace::Cover::Run(section, offset) => Backing::Section(section,
-                crate::inplace::section_generation(section), offset + source.start - at),
-            _ => Backing::Private,
-        };
-        let (from, view) = match cover {
-            crate::inplace::Cover::None => (at as usize, None),
-            crate::inplace::Cover::Run(section, offset) => {
-                // Use our own alias so the title can still change its views.
-                let view = unsafe {
-                    mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE,
-                        (offset >> 32) as u32, offset as u32, bytes as usize)
-                }.Value as usize;
-                if view == 0 {
-                    if raw { CANDIDATES[4].fetch_add(1, Relaxed); }
-                    return None;
-                }
-                (view, Some(View(view)))
-            }
-            _ => return None,
-        };
+    fn open_backing(
+        device: &ID3D12Device, source: Source, bytes: u64, view: Option<View>,
+        backing: Backing, bias: u64, raw: bool,
+    ) -> Option<Self> {
+        let from = view.as_ref().map_or((source.start - bias) as usize, View::address);
         // The driver validates residency and page protections once, here.
         let made = crate::inplace::open(device, crate::inplace::From::Part(from, bytes as usize))
             .and_then(|heap| crate::inplace::place(device, &heap, 0, bytes).map(|buffer| (buffer, heap)));
@@ -166,7 +344,7 @@ impl Buffer {
             RAW[0].fetch_add(1, Relaxed);
             RAW[1].fetch_add(source.len, Relaxed);
         }
-        Some(Self { buffer, _heap: heap, _view: view, _source: source.clone(), bias: source.start - at,
+        Some(Self { buffer, _heap: heap, _view: view, _source: source, bias,
             backing, raw })
     }
 
@@ -189,26 +367,26 @@ impl Buffer {
         self.access(id, range, submission, true);
     }
 
-    pub(crate) fn reading(&self, id: u64, submission: u64) {
-        let from = self._source.start as usize;
-        self.access(id, (from, from + self._source.len as usize), submission, false);
+    pub(crate) fn reading(&self, id: u64, range: (usize, usize), submission: u64) {
+        self.access(id, range, submission, false);
     }
 
     fn access(&self, id: u64, range: (usize, usize), submission: u64, wrote: bool) {
         let physical = self.physical(range.0, range.1);
+        let offset = match physical.0 { Backing::Section(_, _, offset) => offset, Backing::Private => 0 };
         {
             let mut writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-            if writes.insert((id, range, wrote, submission), physical).is_some() { return; }
+            if writes.insert((self.backing.group(), id, range, wrote, submission), offset).is_some() { return; }
             ACCESSES.fetch_add(1, Relaxed);
         }
         if wrote { crate::watch::gpu_written(&aliases(physical)); }
     }
 
-    pub(crate) fn read_done(&self, id: u64, submission: u64) {
+    pub(crate) fn read_done(&self, id: u64, range: (usize, usize), submission: u64) {
         let mut writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-        let before = writes.len();
-        writes.retain(|&(owner, _, wrote, number), _| owner != id || number != submission || wrote);
-        ACCESSES.fetch_sub((before - writes.len()) as u64, Relaxed);
+        if writes.remove(&(self.backing.group(), id, range, false, submission)).is_some() {
+            ACCESSES.fetch_sub(1, Relaxed);
+        }
     }
 
     pub(crate) fn finished(&self, id: u64, ranges: &[(usize, usize)]) {
@@ -216,8 +394,9 @@ impl Buffer {
         // writing the same physical bytes. Publish again after the GPU fence.
         {
             let mut writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-            for range in ranges {
-                let key = writes.range((id, *range, true, 0)..=(id, *range, true, u64::MAX))
+            let group = self.backing.group();
+            for &range in ranges {
+                let key = writes.range((group, id, range, true, 0)..=(group, id, range, true, u64::MAX))
                     .next().map(|(key, _)| *key);
                 if let Some(key) = key {
                     writes.remove(&key);
@@ -229,8 +408,8 @@ impl Buffer {
     }
 }
 
-// Owner, original range, write/read, submission -> physical identity.
-type Accesses = BTreeMap<(u64, (usize, usize), bool, u64), (Backing, usize, usize)>;
+// Section generation, owner, original range, write/read, submission -> physical offset.
+type Accesses = BTreeMap<(AccessGroup, u64, (usize, usize), bool, u64), u64>;
 static WRITES: Mutex<Accesses> = Mutex::new(BTreeMap::new());
 
 fn aliases((backing, from, to): (Backing, usize, usize)) -> Vec<(usize, usize)> {
@@ -245,12 +424,12 @@ fn aliases((backing, from, to): (Backing, usize, usize)) -> Vec<(usize, usize)> 
 /// remapped virtual address must never inherit the old binding's writes.
 pub(crate) fn mapped(at: usize, len: usize, section: usize, offset: u64) {
     if ACCESSES.load(Relaxed) == 0 { return; }
-    let generation = crate::inplace::section_generation(section);
+    let group = AccessGroup::Section(section, crate::inplace::section_generation(section));
     let accesses: Vec<_> = {
         let writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-        writes.iter().filter_map(|(&(_, _, wrote, _), &physical)| {
-            let (Backing::Section(s, g, start), from, to) = physical else { return None };
-            if s != section || g != generation { return None; }
+        let first = (group, 0, (0, 0), false, 0);
+        let last = (group, u64::MAX, (usize::MAX, usize::MAX), true, u64::MAX);
+        writes.range(first..=last).filter_map(|(&(_, _, (from, to), wrote, _), &start)| {
             let lo = start.max(offset);
             let hi = (start + (to - from) as u64).min(offset + len as u64);
             (lo < hi).then(|| ((at + (lo - offset) as usize, at + (hi - offset) as usize), wrote))
@@ -286,6 +465,14 @@ pub(crate) fn log() {
     if attempts != 0 {
         tracing::info!(attempts, unowned, scattered, busy, refused,
             "Raw buffer sharing: fallback reasons since startup");
+    }
+    let stale = STALE_IMPORTS.swap(0, Relaxed);
+    if stale != 0 {
+        tracing::info!(stale, "section imports discarded after a remap or busy mapping writer");
+    }
+    let [reused, refused] = WINDOW_IMPORTS.each_ref().map(|n| n.swap(0, Relaxed));
+    if reused + refused != 0 {
+        tracing::info!(reused, refused, "shared buffers imported from retained section windows");
     }
 }
 
@@ -383,7 +570,7 @@ mod tests {
             buffer.writing(u64::MAX - 1, range, 1);
             buffer.writing(u64::MAX - 1, range, 1);
             buffer.writing(u64::MAX - 1, range, 2);
-            assert_eq!(WRITES.lock().unwrap().keys().filter(|k| k.0 == u64::MAX - 1).count(), 2);
+            assert_eq!(WRITES.lock().unwrap().keys().filter(|k| k.1 == u64::MAX - 1).count(), 2);
             let added = mem::MapViewOfFile(first, mem::FILE_MAP_WRITE, 0, 0, BLOCK as usize);
             assert!(!added.Value.is_null());
             crate::inplace::title_memory_view(added.Value as usize, BLOCK as usize, first as usize, 0);
@@ -399,18 +586,19 @@ mod tests {
                 replacement.Value.cast::<u8>().write_bytes(23, BLOCK as usize);
             }
             let aliases = buffer.aliases(&[range]);
-            assert!(aliases.iter().any(|&(from, to)| from <= other.Value as usize && (other.Value as usize) < to));
-            assert!(aliases.iter().any(|&(from, to)| from <= added.Value as usize && (added.Value as usize) < to));
-            assert!(!aliases.iter().any(|&(from, to)| from <= at && at < to), "new pages at the old address are unrelated");
+            assert_eq!(aliases.len(), 2);
+            for base in [other.Value as usize, added.Value as usize] {
+                assert!(aliases.contains(&(base + 16, base + 48)), "only the GPU-written bytes are published");
+            }
             let mut rig = crate::inplace::Rig::new(&host.device).unwrap();
             rig.store(&buffer.buffer, buffer.bias + 16, &[31; 32]).unwrap();
             buffer.finished(u64::MAX - 1, &[range]);
-            assert_eq!(WRITES.lock().unwrap().keys().filter(|k| k.0 == u64::MAX - 1).count(), 1, "later flight keeps its claim");
+            assert_eq!(WRITES.lock().unwrap().keys().filter(|k| k.1 == u64::MAX - 1).count(), 1, "later flight keeps its claim");
             assert_eq!(std::slice::from_raw_parts(other.Value.cast::<u8>().add(16), 32), [31; 32]);
             assert_eq!(std::slice::from_raw_parts(added.Value.cast::<u8>().add(16), 32), [31; 32]);
             assert_eq!(std::slice::from_raw_parts((at + 16) as *const u8, 32), [23; 32]);
             buffer.finished(u64::MAX - 1, &[range]);
-            assert!(!WRITES.lock().unwrap().keys().any(|k| k.0 == u64::MAX - 1));
+            assert!(!WRITES.lock().unwrap().keys().any(|k| k.1 == u64::MAX - 1));
             drop(buffer);
             for view in [mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }, other, added] {
                 crate::watch::title_memory_unmapping(view.Value as usize, BLOCK as usize);

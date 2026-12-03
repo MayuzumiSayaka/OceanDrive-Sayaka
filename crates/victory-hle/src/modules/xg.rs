@@ -389,6 +389,12 @@ extern "system" fn copy_into(
         return E_INVALIDARG;
     }
     let offset = c.texture.planes[plane as usize].offset as usize;
+    // Own this known CPU producer's write interval before any store. Guard
+    // rearming waits for completion, which publishes writes at all mapped
+    // aliases. Only the selected mip's allocation is covered; tail mips share
+    // that allocation. Other layouts retain their existing CPU-fault path.
+    let _writing = a.layout.subresource_span(a.mip, a.slice).ok().map(|span|
+        victory_gpu::kernel_writing(tiled as usize + offset + span.start as usize, (span.end - span.start) as usize));
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
@@ -426,6 +432,17 @@ extern "system" fn copy_from(
         return E_INVALIDARG;
     }
     let offset = c.texture.planes[plane as usize].offset as usize;
+    // Known converted sources already contain native linear rows. Keep the
+    // tiled address as an identifier only: do not make a source slice or read
+    // original bytes before this CPU-consumer adaptation has been attempted.
+    // SAFETY: the title owns the destination and source for this synchronous
+    // texture copy, as required by the ordinary layout-library path below.
+    if unsafe { victory_gpu::copy_converted_texture_rows(
+        a.layout, c.desc.format, tiled.wrapping_add(offset) as usize,
+        a.mip, a.slice, linear, a.linear, row as usize,
+    ) } {
+        return S_OK;
+    }
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (

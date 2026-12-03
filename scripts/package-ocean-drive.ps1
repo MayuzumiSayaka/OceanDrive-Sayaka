@@ -4,22 +4,34 @@ param(
     [string]$OutputDirectory,
     [string]$ReleaseName,
     [string]$SourceRevision,
-    [string]$ReleaseVersion
+    [string]$ReleaseVersion,
+    [switch]$LocalCandidate,
+    [switch]$ValidateCandidate
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+function Get-PackageSha256([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+    finally { $hash.Dispose(); $stream.Dispose() }
+}
 if (-not $ReleaseVersion) {
     $ReleaseVersion = if (Test-Path -LiteralPath (Join-Path $repo 'BUILD-VERSION.txt')) {
         ([IO.File]::ReadAllText((Join-Path $repo 'BUILD-VERSION.txt'))).Trim()
     } else { '0.1.5' }
 }
-if (-not $ReleaseName) { $ReleaseName = "OceanDrive-$ReleaseVersion-by-SpaYco-windows-x64" }
+if (-not $ReleaseName) {
+    $ReleaseName = if ($LocalCandidate) { "OceanDrive-native-candidate-$(Get-Date -Format 'yyyyMMdd-HHmmss')" } else { "OceanDrive-$ReleaseVersion-by-SpaYco-windows-x64" }
+}
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repo 'target\releases' }
 if ($ReleaseName -notmatch '^[A-Za-z0-9._-]+$') { throw 'ReleaseName must be a plain folder name.' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 $package = Join-Path $OutputDirectory $ReleaseName
 $zip = "$package.zip"
 if ((Test-Path -LiteralPath $package) -or (Test-Path -LiteralPath $zip)) { throw 'Release already exists; select a new ReleaseName or output directory.' }
+if ($LocalCandidate -and $SourceRevision) { throw 'A local candidate records its base commit and working-tree hashes.' }
+if ($ValidateCandidate -and -not $LocalCandidate) { throw 'ValidateCandidate requires LocalCandidate.' }
 $streamline = (Resolve-Path -LiteralPath $StreamlineDir).Path
 $bin = Join-Path $streamline 'bin\x64'
 if (-not (Test-Path -LiteralPath (Join-Path $bin 'sl.interposer.dll'))) {
@@ -37,20 +49,100 @@ foreach ($name in $licenses) {
 }
 Push-Location $repo
 $oldFlags = $env:RUSTFLAGS
+$oldEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
-    & (Join-Path $PSScriptRoot 'build-launcher.ps1') -ReleaseVersion $ReleaseVersion
-    $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$repo=. -C target-cpu=x86-64-v3"
-    & cargo build --profile dist --locked -p victory --target-dir (Join-Path $repo 'target\dist')
-    if ($LASTEXITCODE -ne 0) { throw 'The optimized runtime did not build.' }
+    if (Test-Path -LiteralPath (Join-Path $repo '.git')) {
+        $files = @(& git -c core.quotepath=false ls-files)
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot list source files.' }
+        $revision = & git rev-parse HEAD
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the source revision.' }
+        if ($LocalCandidate) {
+            # Include new implementation files that the working-tree build
+            # can already use. Keep untracked local files outside the source
+            # roots out of the package, along with source-derived payloads.
+            $new = @(& git -c core.quotepath=false ls-files --others --exclude-standard -- apps crates launcher scripts docs)
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot list new candidate source files.' }
+            $files += @($new | Where-Object { $_ -match '\.(rs|toml|c|h|cpp|cs|ps1|py|md)$' })
+            $files = @($files | Sort-Object -Unique)
+        }
+    } else {
+        $files = @(Get-Content -LiteralPath (Join-Path $repo 'SOURCE-MANIFEST.txt'))
+        $revision = 'source-distribution'
+    }
+    if ($SourceRevision) {
+        if ($SourceRevision -notmatch '^[a-fA-F0-9]{40,64}$') { throw 'SourceRevision must be a public source commit hash.' }
+        $revision = $SourceRevision
+    }
+    # Validate source paths before copying; never walk the game, build or local cache tree.
+    foreach ($relative in $files) {
+        if ([IO.Path]::IsPathRooted($relative) -or $relative -match '(^|[\\/])(\.\.|\.git|target|cache|caches|game|games|dump|dumps)([\\/]|$)' -or $relative -eq 'victory.toml') {
+            throw "Non-source path in source manifest: $relative"
+        }
+        $item = Get-Item -LiteralPath (Join-Path $repo $relative)
+        if ($item.PSIsContainer -or $item.LinkType) { throw "Source links and directories are not packaged: $relative" }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            # The local OneDrive checkout uses Cloud Files placeholders. Only
+            # accept the Windows Cloud tag family for a local snapshot.
+            if (-not $LocalCandidate) { throw "Source reparse point is not packaged: $relative" }
+            $tag = @(& fsutil.exe reparsepoint query $item.FullName 2>$null) | Select-Object -First 1
+            if ($LASTEXITCODE -ne 0 -or $tag -notmatch '\b0x9000[0-9a-f]01a\b') {
+                throw "Unsupported source reparse point: $relative"
+            }
+        }
+    }
+    $source = Join-Path $package 'source'
+    $buildRepo = $repo
+    $launcherTarget = Join-Path $repo 'target\launcher'
+    $runtimeTarget = Join-Path $repo 'target\dist'
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    $copySource = {
+        foreach ($relative in $files) {
+            $dest = Join-Path $source $relative
+            New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $repo $relative) -Destination $dest
+        }
+    }
+    if ($LocalCandidate) {
+        New-Item -ItemType Directory -Path $package | Out-Null
+        & $copySource
+        [IO.File]::WriteAllText((Join-Path $source 'BUILD-VERSION.txt'), $ReleaseVersion, $utf8)
+        $buildRepo = $source
+        $candidateTarget = Join-Path $repo (Join-Path 'target\local-candidates' $ReleaseName)
+        $launcherTarget = Join-Path $candidateTarget 'launcher'
+        $runtimeTarget = Join-Path $candidateTarget 'runtime'
+    }
+    Push-Location $buildRepo
+    try {
+        if ($ValidateCandidate) {
+            $validationTarget = Join-Path $candidateTarget 'validation'
+            & cargo test --workspace --all-features --locked --no-fail-fast --jobs 4 --target-dir $validationTarget -- --test-threads=1
+            $rustTests = $LASTEXITCODE
+            & python -B -m unittest discover -s scripts -p 'test_*.py'
+            $pythonTests = $LASTEXITCODE
+            if ($rustTests -ne 0 -or $pythonTests -ne 0) {
+                throw "Candidate validation failed (Rust $rustTests, Python $pythonTests). Source snapshot retained at $buildRepo."
+            }
+        }
+        & (Join-Path $buildRepo 'scripts\build-launcher.ps1') -ReleaseVersion $ReleaseVersion -BuildOutputDirectory $launcherTarget
+        $env:CARGO_ENCODED_RUSTFLAGS = (@("--remap-path-prefix=$buildRepo=.", "--remap-path-prefix=$($env:USERPROFILE)=~", '-C', 'target-cpu=x86-64-v3') -join [char]0x1f)
+        $buildJobs = @()
+        if ($LocalCandidate) { $buildJobs = @('--jobs', '4') }
+        & cargo build --profile dist --locked -p victory --target-dir $runtimeTarget @buildJobs
+        if ($LASTEXITCODE -ne 0) { throw 'The optimized runtime did not build.' }
+        $metadataText = & cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc
+        if ($LASTEXITCODE -ne 0) { throw 'Dependency metadata failed.' }
+        $metadata = $metadataText | ConvertFrom-Json
+    } finally { Pop-Location }
+    $executables = @((Join-Path $launcherTarget 'OceanDrive.exe'), (Join-Path $runtimeTarget 'dist\victory.exe'))
     # Remapped compiler paths do not cover env!(CARGO_MANIFEST_DIR); scan the
     # actual product binaries before creating a public release. Vendor DLLs are
     # signed third-party files and are not rewritten.
-    foreach ($relative in @('target\launcher\OceanDrive.exe', 'target\dist\dist\victory.exe')) {
-        $bytes = [IO.File]::ReadAllBytes((Join-Path $repo $relative))
+    foreach ($executable in $executables) {
+        $bytes = [IO.File]::ReadAllBytes($executable)
         foreach ($encoding in @([Text.Encoding]::ASCII, [Text.Encoding]::Unicode)) {
             $strings = $encoding.GetString($bytes)
             if ($strings -match '(?i)[a-z]:[\\/]+Users[\\/]+[^\\/\s\x00]+[\\/]|/(?:home|Users)/[^/\s\x00]+/') {
-                throw "Private build path in $relative; release packaging stopped."
+                throw "Private build path in $(Split-Path $executable -Leaf); release packaging stopped."
             }
         }
     }
@@ -63,40 +155,12 @@ try {
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
         throw 'The bundled Direct3D 12 runtime is not validly signed by Microsoft.'
     }
-    $metadataText = & cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc
-    if ($LASTEXITCODE -ne 0) { throw 'Dependency metadata failed.' }
-    $metadata = $metadataText | ConvertFrom-Json
-    if (Test-Path -LiteralPath (Join-Path $repo '.git')) {
-        $files = @(& git ls-files)
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot list source files.' }
-        $revision = & git rev-parse HEAD
-    } else {
-        $files = @(Get-Content -LiteralPath (Join-Path $repo 'SOURCE-MANIFEST.txt'))
-        $revision = 'source-distribution'
-    }
-    if ($SourceRevision) {
-        if ($SourceRevision -notmatch '^[a-fA-F0-9]{40,64}$') { throw 'SourceRevision must be a public source commit hash.' }
-        $revision = $SourceRevision
-    }
-    # Validate source paths before copying; never walk the game, build or local cache tree.
-    foreach ($relative in $files) {
-        if ([IO.Path]::IsPathRooted($relative) -or $relative -match '(^|[\/])(\.\.|\.git|target|cache|caches|game|games|dump|dumps)([\/]|$)' -or $relative -eq 'victory.toml') {
-            throw "Non-source path in source manifest: $relative"
-        }
-        $item = Get-Item -LiteralPath (Join-Path $repo $relative)
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Source links are not packaged: $relative" }
-    }
     New-Item -ItemType Directory -Path $package -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $repo 'target\launcher\OceanDrive.exe'), (Join-Path $repo 'target\dist\dist\victory.exe') -Destination $package
-    Copy-Item -LiteralPath (Join-Path $repo 'launcher\README.txt'), (Join-Path $repo 'LICENSE'), (Join-Path $repo 'CREDITS.txt') -Destination $package
-    foreach ($relative in $files) {
-        $dest = Join-Path $package (Join-Path 'source' $relative)
-        New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
-        Copy-Item -LiteralPath (Join-Path $repo $relative) -Destination $dest
-    }
-    $utf8 = New-Object Text.UTF8Encoding($false)
+    Copy-Item -LiteralPath $executables -Destination $package
+    Copy-Item -LiteralPath (Join-Path $buildRepo 'launcher\README.txt'), (Join-Path $buildRepo 'LICENSE'), (Join-Path $buildRepo 'CREDITS.txt') -Destination $package
+    if (-not $LocalCandidate) { & $copySource }
     [IO.File]::WriteAllText((Join-Path $package 'source\BUILD-VERSION.txt'), $ReleaseVersion, $utf8)
-    [IO.File]::WriteAllLines((Join-Path $package 'source\SOURCE-MANIFEST.txt'), [string[]]@($files + 'BUILD-VERSION.txt'), $utf8)
+    [IO.File]::WriteAllLines((Join-Path $package 'source\SOURCE-MANIFEST.txt'), [string[]]@($files + 'BUILD-VERSION.txt' | Sort-Object -Unique), $utf8)
     New-Item -ItemType Directory -Path (Join-Path $package 'streamline\bin\x64') -Force | Out-Null
     foreach ($name in $dlls) { Copy-Item -LiteralPath (Join-Path $bin $name) -Destination (Join-Path $package 'streamline\bin\x64') }
     foreach ($name in $licenses) { Copy-Item -LiteralPath (Join-Path $streamline $name) -Destination (Join-Path $package (Join-Path 'streamline' $name)) }
@@ -125,10 +189,11 @@ try {
         }
     }
     [IO.File]::WriteAllText((Join-Path $package 'THIRD_PARTY_NOTICES.txt'), $notices.ToString(), $utf8)
-    [IO.File]::WriteAllText((Join-Path $package 'BUILD.txt'), "Ocean Drive by SpaYco`nSource revision: $revision`nRuntime: optimized dist / x86-64-v3`nNVIDIA components retain their own licenses.`n", $utf8)
+    $sourceLabel = if ($LocalCandidate) { "Working-tree snapshot based on $revision. See SHA256SUMS.txt for the packaged source." } else { "Source revision: $revision" }
+    [IO.File]::WriteAllText((Join-Path $package 'BUILD.txt'), "Ocean Drive by SpaYco`n$sourceLabel`nRuntime: optimized dist / x86-64-v3`nNVIDIA components retain their own licenses.`n", $utf8)
     $hashes = @(Get-ChildItem -LiteralPath $package -File -Recurse | Sort-Object FullName | ForEach-Object {
         $relative = $_.FullName.Substring($package.Length + 1).Replace('\', '/')
-        '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $relative
+        '{0}  {1}' -f (Get-PackageSha256 $_.FullName), $relative
     })
     [IO.File]::WriteAllLines((Join-Path $package 'SHA256SUMS.txt'), [string[]]$hashes, $utf8)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -143,8 +208,9 @@ try {
         "Validated $($archive.Entries.Count) ZIP entries."
     } finally { $archive.Dispose() }
     Get-Item -LiteralPath $zip | Select-Object FullName, Length
-    Get-FileHash -LiteralPath $zip -Algorithm SHA256
+    [pscustomobject]@{ Algorithm = 'SHA256'; Hash = (Get-PackageSha256 $zip); Path = $zip }
 } finally {
     $env:RUSTFLAGS = $oldFlags
+    $env:CARGO_ENCODED_RUSTFLAGS = $oldEncodedFlags
     Pop-Location
 }

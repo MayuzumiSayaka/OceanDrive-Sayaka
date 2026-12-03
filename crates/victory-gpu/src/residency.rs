@@ -36,6 +36,11 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
+pub(crate) fn warm_memory_headroom() -> Option<u64> {
+    let status = memory_status()?;
+    Some(status.ullAvailPhys.min(status.ullAvailPageFile))
+}
+
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);

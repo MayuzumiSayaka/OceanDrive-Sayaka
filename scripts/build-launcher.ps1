@@ -1,10 +1,10 @@
 # Build Ocean Drive with the .NET Framework C# compiler supplied with Windows.
-param([switch]$Package, [string]$StreamlineDir, [string]$OutputDirectory, [string]$ReleaseVersion)
+param([switch]$Package, [string]$StreamlineDir, [string]$OutputDirectory, [string]$ReleaseVersion, [string]$BuildOutputDirectory)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) { throw 'The .NET Framework C# compiler is missing.' }
-$out = Join-Path $repo 'target\launcher'
+$out = if ($BuildOutputDirectory) { [IO.Path]::GetFullPath($BuildOutputDirectory) } else { Join-Path $repo 'target\launcher' }
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $exe = Join-Path $out 'OceanDrive.exe'
 $resources = @(

@@ -393,12 +393,20 @@ fn hooks() -> [usize; 2] {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
+    allocate(size, attributes).0
+}
+
+pub(super) fn allocate(size: usize, attributes: u64) -> (*mut c_void, bool) {
     match hooks()[0] {
-        0 => XMemAllocDefault(size, attributes),
+        0 => {
+            let memory = XMemAllocDefault(size, attributes);
+            let zeroed = graphics_resource_allocation(attributes) && attributes & ALLOC_32BIT == 0;
+            (memory, zeroed)
+        }
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
-            alloc(size, attributes)
+            (alloc(size, attributes), false)
         }
     }
 }
@@ -493,16 +501,282 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 const PAGE: usize = 64 << 10;
 
 struct Section {
+    storage: Arc<SectionStorage>,
+}
+
+impl std::ops::Deref for Section {
+    type Target = SectionStorage;
+
+    fn deref(&self) -> &SectionStorage { &self.storage }
+}
+
+/// The GPU can retain a mapped window after the title drops its page numbers.
+/// Only the title's Section publishes mappings or owns the registry entry.
+struct SectionStorage {
     handle: HANDLE,
     pages: usize,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
-    /// A bit per page: committed, as far as [`Section::window`] asked.
+    /// A bit per page, set after either section view commits that page.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Recipes owned by this physical section, indexed by uncommitted page.
+    deferred: Option<Mutex<BTreeMap<usize, DeferredPage>>>,
 }
 
-impl Section {
+#[derive(Clone)]
+struct DeferredPage {
+    backing: Arc<DeferredAssetRequest>,
+    offset: usize,
+    report_arrival: bool,
+}
+
+enum DeferredRead {
+    Committed,
+    Zero(usize),
+    Asset { first: DeferredPage, bytes: usize, uncommitted_end: usize },
+}
+
+pub(crate) enum DeferredPackage {
+    Texture(victory_gpu::DeferredTextureBacking),
+    Geometry(victory_gpu::GeometryBacking),
+    Decoded(victory_gpu::GeometryBacking),
+    ArchiveGeometry { archive: Option<Arc<victory_gpu::RawGeometryArchive>>, start: u64 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferredKind { Texture, Geometry, Decoded }
+
+const DEFERRED_KINDS: usize = 3;
+
+impl DeferredPackage {
+    fn is_geometry(&self) -> bool {
+        self.kind() == DeferredKind::Geometry
+    }
+
+    fn kind(&self) -> DeferredKind {
+        match self {
+            Self::Texture(_) => DeferredKind::Texture,
+            Self::Geometry(_) | Self::ArchiveGeometry { .. } => DeferredKind::Geometry,
+            Self::Decoded(_) => DeferredKind::Decoded,
+        }
+    }
+
+    fn memory_kind(&self) -> usize { self.kind() as usize }
+
+    fn positioned(&self) -> bool {
+        matches!(self, Self::Geometry(backing) | Self::Decoded(backing) if backing.has_positioned_reads())
+    }
+
+    fn borrow_geometry(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        match self {
+            Self::Geometry(backing) => backing.borrow_range(offset, len),
+            Self::ArchiveGeometry { archive: Some(archive), start } => {
+                archive.borrow_range(start.checked_add(offset as u64)?, len)
+            }
+            _ => None,
+        }
+    }
+
+    fn texture_provenance(&self) -> Option<victory_gpu::DecodedTextureSource> {
+        match self { Self::Texture(texture) => Some(texture.provenance()), _ => None }
+    }
+}
+
+pub(crate) struct DeferredAssetRequest {
+    pub package: DeferredPackage,
+    archive: Box<dyn Fn(usize, &mut [u8]) -> bool + Send + Sync>,
+    restore: Mutex<()>,
+    timing: Option<victory_gpu::StreamRequestTiming>,
+}
+
+static ARCHIVE_RESTORE: Mutex<()> = Mutex::new(());
+const RESTORE_BATCH_PAGES: usize = 8;
+const ARCHIVE_RESTORE_PAGES: usize = (8 << 20) / PAGE;
+// Limit parallel positioned restores to three additional one-page buffers
+// globally. Wider batches still draw from PACKAGE_EXTRA_PAGES.
+static POSITIONED_RESTORE: [Mutex<()>; 3] = [const { Mutex::new(()) }; 3];
+static PACKAGE_EXTRA_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct PackageRestorePages(usize);
+
+impl PackageRestorePages {
+    fn take(wanted: usize) -> Self {
+        const EXTRA_LIMIT: usize = RESTORE_BATCH_PAGES - 1;
+        if wanted == 0 { return Self(0); }
+        let used = PACKAGE_EXTRA_PAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            (used < EXTRA_LIMIT).then(|| used + wanted.min(EXTRA_LIMIT - used))
+        });
+        Self(used.map_or(0, |used| wanted.min(EXTRA_LIMIT - used)))
+    }
+}
+
+impl Drop for PackageRestorePages {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            PACKAGE_EXTRA_PAGES.fetch_sub(self.0, Ordering::Relaxed);
+        }
+    }
+}
+
+impl DeferredAssetRequest {
+    pub(crate) fn new(
+        package: DeferredPackage,
+        archive: impl Fn(usize, &mut [u8]) -> bool + Send + Sync + 'static,
+        timing: Option<victory_gpu::StreamRequestTiming>,
+    ) -> Self {
+        Self { package, archive: Box::new(archive), restore: Mutex::new(()), timing }
+    }
+
+    pub(crate) fn restore_archive(&self, offset: usize, output: &mut [u8]) -> bool {
+        let _archive = ARCHIVE_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+        ARCHIVE_RESTORE_CALLS.fetch_add(1, Ordering::Relaxed);
+        (self.archive)(offset, output)
+    }
+
+    fn read_package(&self, offset: usize, output: &mut [u8]) -> std::io::Result<()> {
+        match &self.package {
+            DeferredPackage::Texture(texture) => texture.read_range(offset, output),
+            DeferredPackage::Geometry(backing) | DeferredPackage::Decoded(backing) => backing.read_range(offset as u64, output),
+            DeferredPackage::ArchiveGeometry { archive, start } => {
+                if let Some(archive) = archive && let Some(at) = start.checked_add(offset as u64)
+                    && archive.read_mapped(at, output)
+                { return Ok(()); }
+                (self.archive)(offset, output).then_some(())
+                    .ok_or_else(|| std::io::Error::other("reading archive-backed geometry"))
+            }
+        }
+    }
+}
+
+// Section bytes are physical backing spans, counted once even when several
+// title addresses or stream requests share them.
+static SECTION_BYTES: AtomicU64 = AtomicU64::new(0);
+static SECTION_TOUCHED: AtomicU64 = AtomicU64::new(0);
+static SECTION_RETIRED: AtomicU64 = AtomicU64::new(0);
+static SECTION_ZERO_READ: AtomicU64 = AtomicU64::new(0);
+// Texture and geometry bytes owned by live recipes, respectively.
+static SECTION_DEFERRED: [AtomicU64; DEFERRED_KINDS] = [const { AtomicU64::new(0) }; DEFERRED_KINDS];
+static SECTION_RESTORED: AtomicU64 = AtomicU64::new(0);
+static SECTION_REPLACED: AtomicU64 = AtomicU64::new(0);
+static RECONSTRUCTION_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static RECONSTRUCTION_IO_NS: AtomicU64 = AtomicU64::new(0);
+static ARCHIVE_RESTORE_CALLS: AtomicU64 = AtomicU64::new(0);
+static ARCHIVE_RESTORE_COMMITTED: AtomicU64 = AtomicU64::new(0);
+static PACKAGE_RESTORE_BATCHED: AtomicU64 = AtomicU64::new(0);
+static PACKAGE_WINDOW_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static TEXTURE_SOFT_READ: AtomicU64 = AtomicU64::new(0);
+static DECODED_SOFT_READ: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_SOFT_READ: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn geometry_backing_activity() -> (u64, u64) {
+    (GEOMETRY_SOFT_READ.swap(0, Ordering::Relaxed), GEOMETRY_DEFERRED.swap(0, Ordering::Relaxed))
+}
+
+pub(crate) fn decoded_backing_reads() -> u64 { DECODED_SOFT_READ.swap(0, Ordering::Relaxed) }
+
+pub(crate) fn physical_section_bytes() -> (u64, u64, u64, u64, [u64; DEFERRED_KINDS], u64, u64) {
+    (SECTION_BYTES.load(Ordering::Relaxed), SECTION_TOUCHED.load(Ordering::Relaxed),
+        SECTION_RETIRED.load(Ordering::Relaxed), SECTION_ZERO_READ.swap(0, Ordering::Relaxed),
+        std::array::from_fn(|kind| SECTION_DEFERRED[kind].load(Ordering::Relaxed)), SECTION_RESTORED.swap(0, Ordering::Relaxed),
+        SECTION_REPLACED.swap(0, Ordering::Relaxed))
+}
+
+fn change_deferred(added: [u64; DEFERRED_KINDS], removed: [u64; DEFERRED_KINDS]) {
+    for ((counter, added), removed) in SECTION_DEFERRED.iter().zip(added).zip(removed) {
+        if added > removed {
+            counter.fetch_add(added - removed, Ordering::Relaxed);
+        } else if removed > added {
+            counter.fetch_sub(removed - added, Ordering::Relaxed);
+        }
+    }
+}
+
+fn remove_deferred_pages(recipes: &mut BTreeMap<usize, DeferredPage>, pages: std::ops::Range<usize>, removed: &mut [u64; DEFERRED_KINDS]) {
+    while let Some((&page, recipe)) = recipes.range(pages.clone()).next() {
+        removed[recipe.backing.package.memory_kind()] += PAGE as u64;
+        recipes.remove(&page);
+    }
+}
+
+pub(crate) fn reconstruction_ms() -> (f64, f64) {
+    (RECONSTRUCTION_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6,
+        RECONSTRUCTION_IO_NS.swap(0, Ordering::Relaxed) as f64 / 1e6)
+}
+
+pub(crate) fn archive_restore_activity() -> (u64, u64) {
+    (ARCHIVE_RESTORE_CALLS.swap(0, Ordering::Relaxed), ARCHIVE_RESTORE_COMMITTED.swap(0, Ordering::Relaxed))
+}
+
+pub(crate) fn package_restore_batched_bytes() -> u64 {
+    PACKAGE_RESTORE_BATCHED.swap(0, Ordering::Relaxed)
+}
+
+pub(crate) fn package_window_refusals() -> u64 {
+    PACKAGE_WINDOW_REFUSALS.swap(0, Ordering::Relaxed)
+}
+
+pub(crate) fn texture_package_read_bytes() -> u64 {
+    TEXTURE_SOFT_READ.swap(0, Ordering::Relaxed)
+}
+
+fn contiguous_deferred(
+    recipes: &BTreeMap<usize, DeferredPage>, span: std::ops::Range<usize>, first: &DeferredPage,
+) -> usize {
+    let mut end = span.start;
+    for (&page, recipe) in recipes.range(span.clone()) {
+        if page != end || recipe.offset != first.offset + (page - span.start) * PAGE
+            || !Arc::ptr_eq(&recipe.backing, &first.backing)
+        {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn commit_words(first: usize, end: usize) -> impl Iterator<Item = (usize, u64)> {
+    (first / 64..end.div_ceil(64)).filter_map(move |word| {
+        let base = word * 64;
+        let lo = first.saturating_sub(base);
+        let hi = (end - base).min(64);
+        (lo < hi).then(|| (word, (u64::MAX >> (64 - hi)) & (u64::MAX << lo)))
+    })
+}
+
+impl SectionStorage {
+    fn next_commit_bit(&self, first: usize, end: usize, committed: bool) -> Option<usize> {
+        commit_words(first, end).find_map(|(word, mask)| {
+            let bits = self.committed[word].load(Ordering::Acquire);
+            let matches = (if committed { bits } else { !bits }) & mask;
+            (matches != 0).then(|| word * 64 + matches.trailing_zeros() as usize)
+        })
+    }
+
+    fn note_committed(&self, first: usize, end: usize) {
+        let mut added = 0;
+        for (word, mask) in commit_words(first, end) {
+            let before = self.committed[word].fetch_or(mask, Ordering::AcqRel);
+            added += (mask & !before).count_ones() as u64;
+        }
+        if added != 0 {
+            SECTION_TOUCHED.fetch_add(added * PAGE as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Borrowable reads must leave untouched pages uncommitted. The copying
+    /// reader handles mixed ranges without requiring one contiguous slice.
+    fn read_window(&self, index: usize, pages: usize) -> Option<usize> {
+        if defer_soft_commit() {
+            if self.next_commit_bit(index, index + pages, false).is_some() {
+                return None;
+            }
+            return self.mapped_window().map(|base| base + index * PAGE);
+        }
+        self.window(index, pages)
+    }
+
     /// Where bytes of `n` pages from page `index` on can be written,
     /// whether or not the pages are mapped anywhere, committed.
     ///
@@ -514,76 +788,305 @@ impl Section {
     /// costs that once per page.
     /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
-        use std::sync::atomic::Ordering;
+        let end = index.checked_add(n)?;
+        if end > self.pages {
+            return None;
+        }
+        let base = self.mapped_window()?;
+        self.resolve_window(base, index..end, true, end)?;
+        Some(base + index * PAGE)
+    }
+
+    fn resolve_window(&self, base: usize, span: std::ops::Range<usize>, commit_empty: bool, archive_end: usize) -> Option<()> {
+        let Some(deferred) = &self.deferred else {
+            return if commit_empty { self.commit_window_span(base, span.start, span.end) } else { Some(()) };
+        };
+        if self.next_commit_bit(span.start, span.end, false).is_none() { return Some(()); }
+        loop {
+            let recipes = deferred.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((&page, recipe)) = recipes.range(span.clone()).next() else {
+                return if commit_empty { self.commit_window_span(base, span.start, span.end) } else { Some(()) };
+            };
+            let recipe = recipe.clone();
+            drop(recipes);
+            self.restore_deferred_pages(deferred, base, page..span.end, archive_end, &recipe)?;
+        }
+    }
+
+    fn restore_deferred_pages(
+        &self, deferred: &Mutex<BTreeMap<usize, DeferredPage>>, base: usize, span: std::ops::Range<usize>,
+        archive_end: usize, recipe: &DeferredPage,
+    ) -> Option<()> {
+        let page = span.start;
+        let mut limit = span.end.min(page + RESTORE_BATCH_PAGES);
+        let mut archive_end = archive_end;
+        let positioned = if recipe.backing.package.positioned() {
+            // Classify by package offsets, so aliases that refer to the
+            // same source bytes always use the same lock.
+            let source_page = recipe.offset / PAGE;
+            let boundary = page + RESTORE_BATCH_PAGES - source_page % RESTORE_BATCH_PAGES;
+            limit = limit.min(boundary);
+            archive_end = archive_end.min(boundary);
+            source_page / RESTORE_BATCH_PAGES % (POSITIONED_RESTORE.len() + 1)
+        } else { 0 };
+        let waiting = std::time::Instant::now();
+        let gate = if positioned == 0 { &recipe.backing.restore } else { &POSITIONED_RESTORE[positioned - 1] };
+        let _source = gate.lock().unwrap_or_else(|e| e.into_inner());
+        RECONSTRUCTION_WAIT_NS.fetch_add(waiting.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let current_end = |limit| {
+            let recipes = deferred.lock().unwrap_or_else(|e| e.into_inner());
+            contiguous_deferred(&recipes, page..limit, recipe)
+        };
+        let end = current_end(limit);
+        if end == page { return Some(()); }
+        // Split the existing extra-page budget among small batches. An
+        // exhausted budget still gives each request its admitted page.
+        let archive;
+        let reserved = PackageRestorePages::take(end - page - 1);
+        let extra = reserved.0 * PAGE;
+        let mut batch = Some(reserved);
+        let mut bytes = Vec::new();
+        let size = if bytes.try_reserve_exact(PAGE + extra).is_ok() {
+            PAGE + extra
+        } else {
+            drop(batch.take());
+            bytes.try_reserve_exact(PAGE).ok()?;
+            PAGE
+        };
+        bytes.resize(size, 0);
+        let began = std::time::Instant::now();
+        archive = match recipe.backing.read_package(recipe.offset, &mut bytes) {
+            Ok(()) => None,
+            Err(_) if matches!(&recipe.backing.package, DeferredPackage::ArchiveGeometry { .. }) => return None,
+            Err(error) => {
+                tracing::warn!(%error, page, "restoring deferred asset page from the original archive");
+                // Package scratch must be returned before waiting for
+                // serialized archive recovery.
+                bytes = Vec::new();
+                drop(batch.take());
+                Some(ARCHIVE_RESTORE.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        };
+        let restored = if archive.is_some() {
+            // Compressed archive recovery walks the stream from the beginning
+            // even for a small range. Serve the requested contiguous pages in
+            // one decode. Only the serialized recovery owns this larger
+            // output buffer, and its bytes never enter the package cache.
+            let end = current_end(archive_end.min(page + ARCHIVE_RESTORE_PAGES));
+            if end == page { return Some(()); }
+            let needed = (end - page) * PAGE;
+            if bytes.try_reserve_exact(needed).is_ok() {
+                bytes.resize(needed, 0);
+            } else {
+                bytes.try_reserve_exact(PAGE).ok()?;
+                bytes.resize(PAGE, 0);
+            }
+            ARCHIVE_RESTORE_CALLS.fetch_add(1, Ordering::Relaxed);
+            (recipe.backing.archive)(recipe.offset, &mut bytes)
+        } else { true };
+        RECONSTRUCTION_IO_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let mut recipes = deferred.lock().unwrap_or_else(|e| e.into_inner());
+        let mut end = contiguous_deferred(&recipes, page..page + bytes.len() / PAGE, recipe);
+        if end == page { return Some(()); }
+        let mut len = (end - page) * PAGE;
+        let address = base + page * PAGE;
+        if !restored { return None; }
+        if !commit(address, len) {
+            if len == PAGE || !commit(address, PAGE) { return None; }
+            end = page + 1;
+            len = PAGE;
+        }
+        // SAFETY: these pages have no exposed native view. Their current
+        // recipes still own the destination, and the lock excludes publication.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, len) };
+        self.note_committed(page, end);
+        for page in page..end { recipes.remove(&page); }
+        SECTION_DEFERRED[recipe.backing.package.memory_kind()].fetch_sub(len as u64, Ordering::Relaxed);
+        SECTION_RESTORED.fetch_add(len as u64, Ordering::Relaxed);
+        if archive.is_some() {
+            ARCHIVE_RESTORE_COMMITTED.fetch_add(len as u64, Ordering::Relaxed);
+        } else if len > PAGE {
+            PACKAGE_RESTORE_BATCHED.fetch_add(len as u64, Ordering::Relaxed);
+        }
+        Some(())
+    }
+
+    /// `Some(false)` leaves the span alone for reconstruction outside the
+    /// mapping lock. With no recipe, commitment and admission serialize.
+    fn commit_without_restore(&self, index: usize, end: usize) -> Option<bool> {
+        if self.next_commit_bit(index, end, false).is_none() { return Some(true); }
+        let base = self.mapped_window()?;
+        let recipes = self.deferred.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        if recipes.range(index..end).next().is_some() { return Some(false); }
+        self.commit_window_span(base, index, end).map(|()| true)
+    }
+
+    /// A completed storage write can replace whole pending pages. Restore
+    /// edge pages only when some bytes in them survive this write.
+    fn replace_deferred_span(&self, index: usize, within: usize, data: &[u8]) -> Option<bool> {
+        let full_first = index + within.div_ceil(PAGE);
+        let full_end = index + (within + data.len()) / PAGE;
+        if full_first >= full_end { return None; }
+        let pending = self.deferred.as_ref()?;
+        let base = self.mapped_window()?;
+        let end = index + (within + data.len()).div_ceil(PAGE);
+        let address = base + index * PAGE;
+        let mut deferred = loop {
+            let recipes = pending.lock().unwrap_or_else(|e| e.into_inner());
+            recipes.range(full_first..full_end).next()?;
+            let edge = recipes.range(index..full_first).next().or_else(|| recipes.range(full_end..end).next());
+            let Some((&page, recipe)) = edge else { break recipes };
+            let recipe = recipe.clone();
+            drop(recipes);
+            if self.restore_deferred_pages(pending, base, page..page + 1, page + 1, &recipe).is_none() { return Some(false); }
+        };
+        if !commit(address, (end - index) * PAGE) { return Some(false); }
+        // SAFETY: the destination has all its pages committed and is owned
+        // by the request. Pending pages remain hidden until this copy ends.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (address + within) as *mut u8, data.len()) };
+        self.note_committed(index, end);
+        let mut replaced = [0; DEFERRED_KINDS];
+        remove_deferred_pages(&mut deferred, full_first..full_end, &mut replaced);
+        change_deferred([0; DEFERRED_KINDS], replaced);
+        SECTION_REPLACED.fetch_add(replaced.iter().sum(), Ordering::Relaxed);
+        Some(true)
+    }
+
+    fn commit_window_span(&self, base: usize, index: usize, end: usize) -> Option<()> {
+        let mut page = index;
+        while let Some(first) = self.next_commit_bit(page, end, false) {
+            let limit = self.next_commit_bit(first, end, true).unwrap_or(end);
+            if limit == first {
+                page = first + 1; // another worker committed it meanwhile
+                continue;
+            }
+            if !commit(base + first * PAGE, (limit - first) * PAGE) {
+                return None;
+            }
+            self.note_committed(first, limit);
+            page = limit;
+        }
+        Some(())
+    }
+
+    fn first_deferred(&self, index: usize, end: usize) -> Option<usize> {
+        let deferred = self.deferred.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        deferred.range(index..end).next().map(|(&page, _)| page)
+    }
+
+    fn deferred_read(&self, index: usize, within: usize, bytes: usize) -> DeferredRead {
+        let recipes = self.deferred.as_ref().map(|recipes| recipes.lock().unwrap_or_else(|error| error.into_inner()));
+        let limit = index + (within + bytes).div_ceil(PAGE);
+        let uncommitted_end = self.next_commit_bit(index, limit, true).unwrap_or(limit);
+        if uncommitted_end == index { return DeferredRead::Committed; }
+        let Some(recipes) = recipes else {
+            return DeferredRead::Zero(bytes.min((uncommitted_end - index) * PAGE - within));
+        };
+        let Some((&page, first)) = recipes.range(index..uncommitted_end).next() else {
+            return DeferredRead::Zero(bytes.min((uncommitted_end - index) * PAGE - within));
+        };
+        if page != index { return DeferredRead::Zero((page - index) * PAGE - within); }
+        // Bound the DDS reader lease for neighboring requests.
+        let limit = if first.backing.package.kind() == DeferredKind::Texture {
+            uncommitted_end.min(index + RESTORE_BATCH_PAGES)
+        } else { uncommitted_end };
+        let end = contiguous_deferred(&recipes, index..limit, first);
+        DeferredRead::Asset { first: first.clone(), bytes: bytes.min((end - index) * PAGE - within), uncommitted_end }
+    }
+
+    fn publish_deferred_view(&self, mapping: &victory_gpu::Reading, base: usize, len: usize, index: usize, arrival: bool) {
+        let Some(deferred) = &self.deferred else { return };
+        // Prevent commitment and subsequent writable exposure until the
+        // source is guarded. A second remap is excluded by the read lease.
+        let deferred = deferred.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pages = deferred.range(index..index + len / PAGE).peekable();
+        let mut ready = Vec::new();
+        while let Some((&first, recipe)) = pages.next() {
+            let mut end = first + 1;
+            while let Some(&(&page, next)) = pages.peek() {
+                if page != end || !Arc::ptr_eq(&recipe.backing, &next.backing)
+                    || next.offset != recipe.offset + (end - first) * PAGE
+                    || (arrival && recipe.report_arrival != next.report_arrival)
+                {
+                    break;
+                }
+                pages.next();
+                end += 1;
+            }
+            let part = victory_gpu::ConvertedSourcePart {
+                address: base + (first - index) * PAGE,
+                bytes: (end - first) * PAGE,
+                source_offset: recipe.offset,
+                section: self.handle as usize,
+                section_offset: (first * PAGE) as u64,
+            };
+            if let Some(source) = recipe.backing.package.texture_provenance() {
+                source.publish_with_mapping(mapping, std::slice::from_ref(&part));
+            }
+            if arrival && recipe.report_arrival && let Some(timing) = recipe.backing.timing {
+                ready.push((part, timing));
+            }
+        }
+        drop(deferred);
+        for (part, timing) in ready {
+            victory_gpu::stream_mapped_bytes_ready(mapping, &part, timing);
+        }
+    }
+
+    fn mapped_window(&self) -> Option<usize> {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
-        if !*ON || index + n > self.pages {
-            return None;
-        }
+        if !*ON { return None; }
         let base = *self.window.get_or_init(|| {
             // SAFETY: the whole of a section we own.
             unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
         });
-        if base == 0 {
-            return None;
-        }
-        let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
-        let mut page = index;
-        while page < index + n {
-            if !missing(page) {
-                page += 1;
-                continue;
-            }
-            let run = (page..index + n).take_while(|&p| missing(p)).count();
-            if run == 0 {
-                continue; // another worker committed it meanwhile
-            }
-            if !commit(base + page * PAGE, run * PAGE) {
-                return None;
-            }
-            for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
-            }
-            page += run;
-        }
-        Some(base + index * PAGE)
+        (base != 0).then_some(base)
     }
 }
 
-impl Section {
+impl SectionStorage {
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
-        use std::sync::atomic::Ordering;
-        let pages = index..(index + len / PAGE).min(self.pages);
-        let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
-        let done = || {
-            pages.clone().all(|p| {
-                let (word, bit) = bit(p);
-                word.load(Ordering::Acquire) & bit != 0
-            })
-        };
-        if lean() && done() {
+        let end = (index + len / PAGE).min(self.pages);
+        if let Some(deferred) = &self.deferred {
+            if self.mapped_window().is_some() {
+                return self.window(index, end - index).is_some();
+            }
+            // If the retained mapping failed, no recipe can have been
+            // installed. Serialize with future admission anyway.
+            let _deferred = deferred.lock().unwrap_or_else(|e| e.into_inner());
+            return self.commit_native_span(index, end, base, len);
+        }
+        self.commit_native_span(index, end, base, len)
+    }
+
+    fn commit_native_span(&self, index: usize, end: usize, base: usize, len: usize) -> bool {
+        if lean() && self.next_commit_bit(index, end, false).is_none() {
             return true;
         }
         if !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
-        for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
-        }
+        self.note_committed(index, end);
         true
     }
 }
 
 // SAFETY: a section handle may be used from any thread.
-unsafe impl Send for Section {}
+unsafe impl Send for SectionStorage {}
 // SAFETY: as above.
-unsafe impl Sync for Section {}
+unsafe impl Sync for SectionStorage {}
 
 impl Drop for Section {
+    fn drop(&mut self) {
+        victory_gpu::title_memory_section_gone(self.handle as usize);
+    }
+}
+
+impl Drop for SectionStorage {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
         if let Some(&base) = self.window.get()
@@ -596,9 +1099,19 @@ impl Drop for Section {
                 })
             };
         }
-        victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
+        if let Some(deferred) = &mut self.deferred {
+            let mut remaining = [0; DEFERRED_KINDS];
+            for recipe in deferred.get_mut().unwrap_or_else(|e| e.into_inner()).values() {
+                remaining[recipe.backing.package.memory_kind()] += PAGE as u64;
+            }
+            change_deferred([0; DEFERRED_KINDS], remaining);
+        }
+        let touched = self.committed.iter().map(|word| word.load(Ordering::Relaxed).count_ones() as u64).sum::<u64>() * PAGE as u64;
+        SECTION_TOUCHED.fetch_sub(touched, Ordering::Relaxed);
+        SECTION_RETIRED.fetch_add(touched, Ordering::Relaxed);
+        SECTION_BYTES.fetch_sub((self.pages * PAGE) as u64, Ordering::Relaxed);
     }
 }
 
@@ -630,6 +1143,36 @@ impl Physical {
                 index: s.index + (at - base) / PAGE,
                 section: s.section.clone(),
             })
+    }
+
+    /// Retain the runs before the first missing source page.
+    fn alias_source_runs(&self, mut at: usize, mut remaining: usize) -> (Vec<(Slice, usize)>, bool) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut runs = Vec::new();
+        let views = self.views.range(..=at).next_back().into_iter()
+            .chain(self.views.range((Excluded(at), Unbounded)));
+        for (&base, (bytes, slice)) in views {
+            if remaining == 0 || at < base { break; }
+            let end = base + bytes;
+            if end <= at { continue; }
+            let index = slice.index + (at - base) / PAGE;
+            let count = (end - at).div_ceil(PAGE).min(remaining);
+            push_page_run(&mut runs, slice, index, count);
+            remaining -= count;
+            if remaining != 0 { at += count * PAGE; }
+        }
+        (runs, remaining == 0)
+    }
+}
+
+fn push_page_run(runs: &mut Vec<(Slice, usize)>, slice: &Slice, index: usize, count: usize) {
+    if let Some((first, pages)) = runs.last_mut()
+        && Arc::ptr_eq(&first.section, &slice.section)
+        && first.index + *pages == index
+    {
+        *pages += count;
+    } else {
+        runs.push((Slice { section: slice.section.clone(), index }, count));
     }
 }
 
@@ -692,18 +1235,24 @@ impl Shown {
     /// Where the title sees the page at `slice`: addresses and bytes.
     fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
         let section = Arc::as_ptr(&slice.section) as usize;
-        let mut out: Vec<(usize, usize)> =
-            self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
+        let mut out = Vec::new();
+        self.each_at(section, slice.index, |at| out.push((at, PAGE)));
+        out
+    }
+
+    fn each_at(&self, section: usize, page: usize, mut visit: impl FnMut(usize)) {
+        for &at in self.pages.get(&(section, page)).into_iter().flatten() {
+            visit(at);
+        }
         for &(base, len, of, index) in &self.long {
-            if of == section && (index..index + len / PAGE).contains(&slice.index) {
-                out.push((base + (slice.index - index) * PAGE, PAGE));
+            if of == section && (index..index + len / PAGE).contains(&page) {
+                visit(base + (page - index) * PAGE);
             }
         }
-        out
     }
 }
 
-/// See [`pages_written`].
+/// See [`PhysicalDestination::publish_write`].
 pub(crate) fn stream_notice() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("VICTORY_STREAM_NOTICE").is_none_or(|v| v != "0"));
@@ -769,20 +1318,8 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `count` is in and out (pages wanted, pages given); all or nothing here.
-pub extern "system" fn XMemAllocatePhysicalPages(
-    flags: u64,
-    count: *mut usize,
-    pages: *mut usize,
-) -> BOOL {
-    if count.is_null() || pages.is_null() {
-        return 0;
-    }
-    // SAFETY: checked non-null.
-    let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
-        return 0;
-    };
+fn physical_section(n: usize) -> std::io::Result<Arc<Section>> {
+    let size = n * PAGE;
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
@@ -802,35 +1339,94 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         )
     };
     if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+        return Err(std::io::Error::last_os_error());
     }
-    tracing::debug!(
-        n,
-        flags = format_args!("{flags:#x}"),
-        "XMemAllocatePhysicalPages"
-    );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
+    let storage = Arc::new(SectionStorage {
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        deferred: defer_asset_backing().then(|| Mutex::new(BTreeMap::new())),
     });
+    SECTION_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+    // The registration is weak. GPU work can pin the storage, while the
+    // title's final page owner remains responsible for retiring the mapping.
+    let owner = Arc::downgrade(&storage);
+    victory_gpu::title_memory_section_with_window(handle as usize, size as u64, on_wine(), Arc::new(move |offset, bytes| {
+        use victory_gpu::SectionWindowLookup;
+        let found = (|| {
+            let storage = owner.upgrade()?;
+            let base = storage.window.get().copied().filter(|&base| base != 0)?;
+            let offset = usize::try_from(offset).ok()?;
+            let within = offset % PAGE;
+            let pages = within.checked_add(bytes)?.div_ceil(PAGE);
+            let index = offset / PAGE;
+            let end = index.checked_add(pages).filter(|&end| end <= storage.pages)?;
+            Some((storage, base + offset, index, end))
+        })();
+        let Some((storage, address, index, end)) = found else { return SectionWindowLookup::Unavailable };
+        if storage.deferred.is_some() {
+            // Import must never read a package or archive under the mapping
+            // lease. Commitment and admission use the same recipe lock,
+            // so a recipe cannot arrive between the decision and commitment.
+            return match storage.commit_without_restore(index, end) {
+                Some(true) => SectionWindowLookup::Available(victory_gpu::SectionWindow::new(address, storage)),
+                Some(false) => {
+                    PACKAGE_WINDOW_REFUSALS.fetch_add(1, Ordering::Relaxed);
+                    SectionWindowLookup::PackageBacked
+                }
+                None => SectionWindowLookup::Unavailable,
+            };
+        }
+        match storage.window(index, end - index) {
+            Some(_) => SectionWindowLookup::Available(victory_gpu::SectionWindow::new(address, storage)),
+            None => SectionWindowLookup::Unavailable,
+        }
+    }));
+    Ok(Arc::new(Section { storage }))
+}
+
+/// `count` is in and out (pages wanted, pages given); all or nothing here.
+pub extern "system" fn XMemAllocatePhysicalPages(
+    flags: u64,
+    count: *mut usize,
+    pages: *mut usize,
+) -> BOOL {
+    if count.is_null() || pages.is_null() {
+        return 0;
+    }
+    // SAFETY: checked non-null.
+    let n = unsafe { *count };
+    if n == 0 || n.checked_mul(PAGE).is_none() {
+        return 0;
+    }
+    static SECTION_PAGES: LazyLock<Option<usize>> = LazyLock::new(|| {
+        // The low-address graphics arrangement still needs one section.
+        if on_wine() || port_on() { return None; }
+        std::env::var("VICTORY_PHYSICAL_SECTION_MIB").ok()?.parse::<usize>().ok()
+            .filter(|mib| (64..=2048).contains(mib)).map(|mib| mib * MIB / PAGE)
+    });
+    let section_pages = SECTION_PAGES.unwrap_or(n);
+    let sections = (0..n).step_by(section_pages).map(|at| physical_section((n - at).min(section_pages)))
+        .collect::<std::io::Result<Vec<_>>>();
+    let sections = match sections {
+        Ok(sections) => sections,
+        Err(error) => {
+            tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        }
+    };
+    tracing::debug!(n, sections = sections.len(), flags = format_args!("{flags:#x}"), "XMemAllocatePhysicalPages");
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    for (group, section) in sections.into_iter().enumerate() {
+        let base = first + group * section_pages * FRAMES;
+        for index in 0..section.pages {
+            table.pages.insert(base + index * FRAMES, Slice { section: section.clone(), index });
+        }
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
@@ -889,7 +1485,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !slice.section.commit_shown(slice.index, at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -919,27 +1515,21 @@ impl Drop for View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+    page_runs(pages).ok()
+}
+
+fn page_runs(pages: &[usize]) -> Result<Vec<(Slice, usize)>, usize> {
     let table = page_table();
     let mut runs: Vec<(Slice, usize)> = Vec::new();
-    for page in pages {
-        let Some(slice) = table.pages.get(page) else {
-            tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
-            return None;
-        };
-        match runs.last_mut() {
-            Some((first, n))
-                if Arc::ptr_eq(&first.section, &slice.section)
-                    && slice.index == first.index + *n =>
-            {
-                *n += 1;
-            }
-            _ => runs.push((slice.clone(), 1)),
-        }
+    for &page in pages {
+        let slice = table.pages.get(&page).ok_or(page)?;
+        push_page_run(&mut runs, slice, slice.index, 1);
     }
-    Some(runs)
+    Ok(runs)
 }
 
 /// Whether the title owns every page under bytes `[offset, offset + len)`.
+#[cfg(test)]
 pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
     let table = page_table();
     pages
@@ -967,41 +1557,324 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// One view per run of consecutive pages, not one per page: each view
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
+#[cfg(test)]
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     write_physical_owned(pages, offset, data).is_some()
 }
 
-pub(crate) fn write_physical_owned(pages: &[usize], offset: usize, data: &[u8]) -> Option<WrittenPages> {
-    let runs = runs(pages, offset, data.len())?;
-    let (mut within, mut done) = (offset % PAGE, 0);
-    for (slice, n) in &runs {
-        let k = (n * PAGE - within).min(data.len() - done);
-        if let Some(at) = slice.section.window(slice.index, *n) {
-            // SAFETY: committed bytes of the section's view, which `runs`
-            // holds; the title's other uses of them race as on the console.
-            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
-        } else {
-            let mut view = View::map(slice, *n)?;
-            view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
-        }
-        (within, done) = (0, done + k);
-    }
-    Some(WrittenPages { runs, within: offset % PAGE })
+#[cfg(test)]
+pub(crate) fn write_physical_owned(pages: &[usize], offset: usize, data: &[u8]) -> Option<PhysicalDestination> {
+    let destination = physical_destination(pages, offset, data.len())?;
+    destination.copy_from(data)?;
+    Some(destination)
 }
 
-/// The physical section slices actually written, retained until publication.
+pub(crate) fn physical_destination(pages: &[usize], offset: usize, len: usize) -> Option<PhysicalDestination> {
+    Some(PhysicalDestination { runs: runs(pages, offset, len)?, within: offset % PAGE, len })
+}
+
+/// The physical section slices selected for one write, held until publication.
 /// A recycled page number must never attribute these bytes to its new owner.
-pub(crate) struct WrittenPages {
+pub(crate) struct PhysicalDestination {
     runs: Vec<(Slice, usize)>,
     within: usize,
+    len: usize,
+}
+
+pub(crate) fn may_defer_virtual(at: usize, len: usize) -> bool {
+    len >= PAGE && (at | len).is_multiple_of(PAGE) && maybe_lazy(at, len)
+}
+
+/// Publish a virtual DirectStorage write through its current physical
+/// owners. Full pages need no edge I/O while the mapping lease is held.
+pub(crate) fn defer_virtual_asset(
+    at: usize, len: usize, backing: &Arc<DeferredAssetRequest>, timing: Option<victory_gpu::StreamRequestTiming>,
+) -> bool {
+    if !may_defer_virtual(at, len) { return false; }
+    let mapping = victory_gpu::title_memory_reading();
+    let Some(spans) = soft_sections(at, len, 64) else { return false; };
+    let mut runs: Vec<(Slice, usize)> = Vec::with_capacity(spans.len());
+    for (section, index, _, bytes) in spans {
+        let pages = bytes / PAGE;
+        if let Some((before, count)) = runs.last_mut()
+            && Arc::ptr_eq(&before.section, &section) && before.index + *count == index
+        {
+            *count += pages;
+        } else {
+            runs.push((Slice { section, index }, pages));
+        }
+    }
+    let destination = PhysicalDestination { runs, within: 0, len };
+    if !destination.defer_asset(backing) { return false; }
+    drop(mapping);
+    destination.publish_deferred_write(backing, timing);
+    true
+}
+
+impl PhysicalDestination {
+    /// Split at physical run boundaries and then on page boundaries so the
+    /// replacement of a complete deferred page is never split across chunks.
+    pub(crate) fn for_each_subrange<E>(
+        &self, limit: usize, mut visit: impl FnMut(&Self, usize, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (mut within, mut offset) = (self.within, 0);
+        let mut part = Self { runs: Vec::with_capacity(1), within: 0, len: 0 };
+        for (slice, pages) in &self.runs {
+            let mut index = slice.index;
+            let end = slice.index + *pages;
+            part.runs.push((slice.clone(), 0));
+            while index < end && offset < self.len {
+                let len = ((end - index) * PAGE - within).min(self.len - offset).min(limit - within);
+                let pages = (within + len).div_ceil(PAGE);
+                part.runs[0].0.index = index;
+                part.runs[0].1 = pages;
+                part.within = within;
+                part.len = len;
+                visit(&part, offset, len)?;
+                index += pages;
+                offset += len;
+                within = 0;
+            }
+            part.runs.clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn defer_asset(&self, backing: &Arc<DeferredAssetRequest>) -> bool {
+        let end = self.within + self.len;
+        let interior = self.within.div_ceil(PAGE)..end / PAGE;
+        let tail = end % PAGE;
+        if interior.is_empty() { return false; }
+        let mut runs: Vec<_> = self.runs.iter().scan(0, |first, (slice, pages)| {
+            let run = (slice, *pages, *first);
+            *first += *pages;
+            Some(run)
+        }).collect();
+        runs.sort_unstable_by_key(|(slice, _, _)| (slice.section.handle as usize, slice.index));
+        // A repeating page could make an edge overwrite another span of
+        // this same request. Keep the ordinary ordered-scatter path for it.
+        if runs.windows(2).any(|pair| {
+            let [(a, pages, _), (b, _, _)] = pair else { unreachable!() };
+            a.section.handle == b.section.handle && a.index + *pages > b.index
+        }) { return false; }
+        let mut edges = Vec::new();
+        if self.within != 0 {
+            let (first, _) = &self.runs[0];
+            let mut bytes = vec![0; PAGE - self.within];
+            if backing.read_package(0, &mut bytes).is_err() { return false; }
+            let Some(window) = Window::open(first, 1) else { return false; };
+            edges.push((window, self.within, bytes));
+        }
+        if tail != 0 {
+            let (last, pages) = self.runs.last().unwrap();
+            let slice = Slice { section: last.section.clone(), index: last.index + *pages - 1 };
+            let mut bytes = vec![0; tail];
+            if backing.read_package(self.len - tail, &mut bytes).is_err() { return false; }
+            let Some(window) = Window::open(&slice, 1) else { return false; };
+            edges.push((window, 0, bytes));
+        }
+        let mut guards = Vec::new();
+        let mut remaining = runs.as_slice();
+        while let Some((first, _, _)) = remaining.first() {
+            let section = &first.section;
+            let count = remaining.partition_point(|(slice, _, _)| slice.section.handle == section.handle);
+            let (group, rest) = remaining.split_at(count);
+            remaining = rest;
+            let Some(deferred) = &section.deferred else { return false };
+            if section.mapped_window().is_none() { return false; }
+            // Order locks by handle and hold them through publication.
+            let deferred = deferred.lock().unwrap_or_else(|e| e.into_inner());
+            for (slice, pages, first) in group {
+                let from = interior.start.max(*first);
+                let to = interior.end.min(*first + *pages);
+                if from < to && section.next_commit_bit(slice.index + from - *first, slice.index + to - *first, true).is_some() {
+                    return false;
+                }
+            }
+            guards.push((group, deferred));
+        }
+        let mut replaced = [0; DEFERRED_KINDS];
+        for (group, deferred) in &mut guards {
+            for (slice, pages, first) in *group {
+                for logical in interior.start.max(*first)..interior.end.min(*first + *pages) {
+                    let page = slice.index + logical - *first;
+                    let offset = logical * PAGE - self.within;
+                    if let Some(old) = deferred.insert(page, DeferredPage { backing: backing.clone(), offset, report_arrival: true }) {
+                        replaced[old.backing.package.memory_kind()] += PAGE as u64;
+                    }
+                }
+            }
+        }
+        for (window, within, bytes) in &mut edges {
+            window.bytes(*within, bytes.len()).copy_from_slice(bytes);
+        }
+        let held = interior.len() as u64 * PAGE as u64;
+        let mut added = [0; DEFERRED_KINDS];
+        added[backing.package.memory_kind()] = held;
+        change_deferred(added, replaced);
+        SECTION_REPLACED.fetch_add(replaced.iter().sum(), Ordering::Relaxed);
+        if backing.package.is_geometry() {
+            GEOMETRY_DEFERRED.fetch_add(held, Ordering::Relaxed);
+        }
+        true
+    }
+
+    pub(crate) fn with_window<T>(&self, fill: impl FnOnce(&mut [u8]) -> T) -> Option<T> {
+        let [(slice, pages)] = self.runs.as_slice() else { return None };
+        let full_first = slice.index + self.within.div_ceil(PAGE);
+        let full_end = slice.index + (self.within + self.len) / PAGE;
+        if full_first < full_end && slice.section.first_deferred(full_first, full_end).is_some() {
+            // Decode into the request's existing staging budget. Its
+            // completed prefix decides which old pages can be discarded.
+            return None;
+        }
+        let mut window = Window::open(slice, *pages)?;
+        Some(fill(window.bytes(self.within, self.len)))
+    }
+
+    /// Write a seekable source into retained section windows in request order.
+    /// Gather the windows before writing so a mapping failure can use staging.
+    pub(crate) fn fill_scattered<T>(
+        &self, mut fill: impl FnMut(usize, &mut [u8]) -> Result<(), T>,
+    ) -> Option<Result<(), T>> {
+        if self.runs.len() < 2 { return None; }
+        let mut windows = Vec::with_capacity(self.runs.len());
+        let (mut within, mut offset) = (self.within, 0);
+        for (slice, pages) in &self.runs {
+            let bytes = (*pages * PAGE - within).min(self.len - offset);
+            let full_first = slice.index + within.div_ceil(PAGE);
+            let full_end = slice.index + (within + bytes) / PAGE;
+            if full_first < full_end && slice.section.first_deferred(full_first, full_end).is_some() {
+                return None;
+            }
+            let window = Window::open(slice, (within + bytes).div_ceil(PAGE))?;
+            windows.push((window, within, offset, bytes));
+            (within, offset) = (0, offset + bytes);
+        }
+        for (mut window, within, offset, bytes) in windows {
+            if let Err(err) = fill(offset, window.bytes(within, bytes)) {
+                return Some(Err(err));
+            }
+        }
+        Some(Ok(()))
+    }
+
+    pub(crate) fn copy_from(&self, data: &[u8]) -> Option<()> {
+        if data.len() > self.len { return None; }
+        if data.is_empty() { return Some(()); }
+        if let [(slice, _)] = self.runs.as_slice() {
+            if let Some(written) = slice.section.replace_deferred_span(slice.index, self.within, data) {
+                return written.then_some(());
+            }
+            let mut window = Window::open(slice, (self.within + data.len()).div_ceil(PAGE))?;
+            window.bytes(self.within, data.len()).copy_from_slice(data);
+            return Some(());
+        }
+        if let Some(written) = self.replace_scattered_pages(data) {
+            return written.then_some(());
+        }
+        // Open only windows touched by the completed prefix. Establish them
+        // all before writing anything so a mapping failure leaves no partial
+        // write. Retries keep the original section owners.
+        let mut windows = Vec::new();
+        let (mut within, mut done) = (self.within, 0);
+        for (slice, pages) in &self.runs {
+            if done == data.len() { break; }
+            let bytes = (pages * PAGE - within).min(data.len() - done);
+            let window = Window::open(slice, (within + bytes).div_ceil(PAGE))?;
+            windows.push((window, within, done, bytes));
+            (within, done) = (0, done + bytes);
+        }
+        for (mut window, within, from, bytes) in windows {
+            window.bytes(within, bytes).copy_from_slice(&data[from..from + bytes]);
+        }
+        Some(())
+    }
+
+    fn replace_scattered_pages(&self, data: &[u8]) -> Option<bool> {
+        if !defer_asset_backing() { return None; }
+        let mut runs: Vec<_> = self.runs.iter().scan((0, self.within), |(offset, within), (slice, pages)| {
+            if *offset == data.len() { return None; }
+            let len = (*pages * PAGE - *within).min(data.len() - *offset);
+            let range = (slice, *within, len, *offset);
+            *offset += len;
+            *within = 0;
+            Some(range)
+        }).collect();
+        if !runs.iter().any(|(slice, within, len, _)| {
+            let first = slice.index + within.div_ceil(PAGE);
+            let end = slice.index + (within + len) / PAGE;
+            first < end && slice.section.first_deferred(first, end).is_some()
+        }) {
+            return None;
+        }
+        // The first and last partial pages keep their untouched bytes.
+        // Restore those edges before holding multiple section locks.
+        for (slice, within, len, _) in &runs {
+            let end = within + len;
+            if *within != 0 { slice.section.window(slice.index, 1)?; }
+            if end % PAGE != 0 && (*within == 0 || end >= PAGE) {
+                slice.section.window(slice.index + end / PAGE, 1)?;
+            }
+        }
+        // Take the recipe locks in handle order. Stable ordering preserves
+        // the original order for repeated physical destinations.
+        runs.sort_by_key(|(slice, _, _, _)| slice.section.handle as usize);
+        let mut locked = Vec::new();
+        let mut remaining = runs.as_slice();
+        while let Some((first, _, _, _)) = remaining.first() {
+            let section = &first.section;
+            let grouped = remaining.partition_point(|(slice, _, _, _)| slice.section.handle == section.handle);
+            let (group, rest) = remaining.split_at(grouped);
+            remaining = rest;
+            let base = section.mapped_window()?;
+            let recipes = section.deferred.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+            for (slice, within, len, _) in group {
+                let end = within + len;
+                if (*within != 0 && recipes.contains_key(&slice.index))
+                    || (end % PAGE != 0 && recipes.contains_key(&(slice.index + end / PAGE)))
+                {
+                    return None;
+                }
+            }
+            locked.push((group, base, recipes));
+        }
+        // Prepare every window before changing any bytes.
+        for (group, base, _) in &locked {
+            for (slice, within, len, _) in *group {
+                let bytes = (within + len).next_multiple_of(PAGE);
+                if !commit(*base + slice.index * PAGE, bytes) {
+                    return Some(false);
+                }
+            }
+        }
+        let mut replaced = [0; DEFERRED_KINDS];
+        for (group, base, recipes) in &mut locked {
+            for (slice, within, len, offset) in *group {
+                let bytes = within + len;
+                let address = *base + slice.index * PAGE + *within;
+                // SAFETY: all destinations are committed and retained. The
+                // request owns the write and the lock serializes recipe use.
+                unsafe { std::ptr::copy_nonoverlapping(data[*offset..].as_ptr(), address as *mut u8, *len) };
+                slice.section.note_committed(slice.index, slice.index + bytes.div_ceil(PAGE));
+                let first = slice.index + within.div_ceil(PAGE);
+                let end = slice.index + bytes / PAGE;
+                if first < end { remove_deferred_pages(recipes, first..end, &mut replaced); }
+            }
+        }
+        change_deferred([0; DEFERRED_KINDS], replaced);
+        SECTION_REPLACED.fetch_add(replaced.iter().sum(), Ordering::Relaxed);
+        Some(true)
+    }
 }
 
 /// Bytes `[offset, offset + len)` of physical pages, writable in place
 /// until dropped: DirectStorage decodes into it instead of a buffer it
 /// would then copy.
+#[cfg(test)]
 pub(crate) struct PageWindow {
     view: Window,
-    written: WrittenPages,
+    written: PhysicalDestination,
     within: usize,
     len: usize,
 }
@@ -1012,20 +1885,35 @@ enum Window {
     Own(View),
 }
 
+impl Window {
+    fn open(slice: &Slice, pages: usize) -> Option<Self> {
+        match slice.section.window(slice.index, pages) {
+            Some(at) => Some(Self::Kept(at, slice.section.clone())),
+            None => View::map(slice, pages).map(Self::Own),
+        }
+    }
+
+    fn bytes(&mut self, offset: usize, len: usize) -> &mut [u8] {
+        match self {
+            // SAFETY: Window::open committed these bytes and retains the
+            // section. Other views may alias them as on the console.
+            Self::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + offset) as *mut u8, len) },
+            Self::Own(view) => &mut view.bytes()[offset..offset + len],
+        }
+    }
+}
+
+#[cfg(test)]
 impl PageWindow {
-    pub(crate) fn publish_converted(&self, source: &victory_gpu::DecodedTextureSource, bytes: usize) {
-        self.written.publish_converted(source, bytes);
+    pub(crate) fn publish_write(
+        &self, completed: Option<(usize, Option<&victory_gpu::DecodedTextureSource>)>,
+        timing: Option<victory_gpu::StreamRequestTiming>,
+    ) {
+        self.written.publish_write(self.len, completed, timing);
     }
 
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
-        let (within, len) = (self.within, self.len);
-        match &mut self.view {
-            // SAFETY: committed bytes of the section's view, ours alone as
-            // far as the runtime goes (other views alias them, as the
-            // console's do).
-            Window::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
-            Window::Own(view) => &mut view.bytes()[within..within + len],
-        }
+        self.view.bytes(self.within, self.len)
     }
 }
 
@@ -1034,18 +1922,16 @@ impl PageWindow {
 /// `None` otherwise (pages of several allocations, out of order, or
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
+#[cfg(test)]
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let runs = runs(pages, offset, len)?;
-    let [(slice, n)] = runs.as_slice() else {
+    let written = physical_destination(pages, offset, len)?;
+    let [(slice, n)] = written.runs.as_slice() else {
         return None;
     };
-    let view = match slice.section.window(slice.index, *n) {
-        Some(at) => Window::Kept(at, slice.section.clone()),
-        None => Window::Own(View::map(slice, *n)?),
-    };
+    let view = Window::open(slice, *n)?;
     Some(PageWindow {
         view,
-        written: WrittenPages { runs, within: offset % PAGE },
+        written,
         within: offset % PAGE,
         len,
     })
@@ -1058,7 +1944,8 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 /// addresses sees it. Empty if no view shows them. Byte for byte, not by
 /// whole pages: the title packs several small textures into one page and
 /// fills each with a request of its own.
-pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+#[cfg(test)]
+fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
     let Some(end) = offset.checked_add(len) else {
         return Vec::new();
     };
@@ -1081,75 +1968,128 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
             pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
         }
     }
-    pieces.sort_unstable();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (at, bytes) in pieces {
-        match runs.last_mut() {
-            Some((start, n)) if *start + *n == at => *n += bytes,
-            _ => runs.push((at, bytes)),
-        }
-    }
-    runs
+    coalesce_aliases(&mut pieces);
+    pieces
 }
 
-impl WrittenPages {
-    /// Snapshot aliases of the written slices, then release SHOWN before the
-    /// GPU mapping lease. The retained sections make handle identity stable.
-    pub(crate) fn publish_converted(&self, source: &victory_gpu::DecodedTextureSource, len: usize) {
+fn coalesce_aliases(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (at, bytes) = ranges[i];
+        if kept != 0 {
+            let (start, len) = &mut ranges[kept - 1];
+            if at <= *start + *len {
+                *len = (*start + *len).max(at + bytes) - *start;
+                continue;
+            }
+        }
+        ranges[kept] = (at, bytes);
+        kept += 1;
+    }
+    ranges.truncate(kept);
+}
+
+impl PhysicalDestination {
+    /// Snapshot aliases once from the sections this request actually wrote.
+    /// Release SHOWN before the GPU side publishes writes and takes its
+    /// mapping lease. A failed decoder can still have dirtied its destination.
+    pub(crate) fn publish_write(
+        &self, len: usize,
+        completed: Option<(usize, Option<&victory_gpu::DecodedTextureSource>)>,
+        timing: Option<victory_gpu::StreamRequestTiming>,
+    ) {
+        self.publish_written(len, completed, timing, None);
+    }
+
+    pub(crate) fn publish_deferred_write(
+        &self, backing: &Arc<DeferredAssetRequest>, timing: Option<victory_gpu::StreamRequestTiming>,
+    ) {
+        let source = backing.package.texture_provenance();
+        self.publish_written(self.len, Some((self.len, source.as_ref())), timing, Some(backing));
+    }
+
+    fn publish_written(
+        &self, len: usize,
+        completed: Option<(usize, Option<&victory_gpu::DecodedTextureSource>)>,
+        timing: Option<victory_gpu::StreamRequestTiming>,
+        backing: Option<&Arc<DeferredAssetRequest>>,
+    ) {
+        let notice = stream_notice();
+        let (completed_bytes, source) = completed.unwrap_or((0, None));
+        let timing = timing.filter(|_| notice && completed_bytes != 0);
+        let geometry = super::dstorage::geometry_archive();
+        let mut ranges = Vec::new();
+        let mut prefix = Vec::new();
         let mut parts = Vec::new();
         {
             let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
             let (mut within, mut done) = (self.within, 0);
             for (first, count) in &self.runs {
-                for i in 0..*count {
+                let section = Arc::as_ptr(&first.section) as usize;
+                let handle = first.section.handle as usize;
+                for page in first.index..first.index + *count {
                     if done == len { break; }
-                    let slice = Slice { section: first.section.clone(), index: first.index + i };
                     let bytes = (PAGE - within).min(len - done);
-                    for (at, _) in shown.at(&slice) {
-                        parts.push(victory_gpu::ConvertedSourcePart { address: at + within, bytes,
-                            source_offset: done, section: slice.section.handle as usize,
-                            section_offset: (slice.index * PAGE + within) as u64 });
-                    }
+                    let ready = bytes.min(completed_bytes.saturating_sub(done));
+                    shown.each_at(section, page, |base| {
+                        let at = base + within;
+                        ranges.push((at, bytes));
+                        if ready != 0 && timing.is_some() && completed_bytes != len {
+                            prefix.push((at, ready));
+                        }
+                        if ready != 0 && (source.is_some() || geometry.is_some()) {
+                            parts.push(victory_gpu::ConvertedSourcePart { address: at, bytes: ready,
+                                source_offset: done, section: handle,
+                                section_offset: (page * PAGE + within) as u64 });
+                        }
+                    });
                     (within, done) = (0, done + bytes);
                 }
             }
         }
-        source.publish(&parts);
-    }
-}
-
-/// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
-/// memory, through a view of our own: the GPU side is told where the title
-/// sees them, so that what it copied there before they arrived (a texture
-/// uploaded when its view was written holds whatever the pages held then)
-/// is copied again. Call when the bytes are there.
-/// `VICTORY_STREAM_NOTICE=0`: not told; what is then done is
-/// `VICTORY_PAGE_WRITES`' to say (`victory_gpu::title_memory_written`).
-pub(crate) fn pages_written(
-    pages: &[usize],
-    offset: usize,
-    len: usize,
-    timed: Option<(usize, victory_gpu::StreamRequestTiming)>,
-) {
-    if len == 0 {
-        return;
-    }
-    let ranges = shown_at(pages, offset, len);
-    if stream_notice() {
-        // The data was written through our section view, not these title
-        // aliases. Publish new bytes without opening their CPU write guards.
-        victory_gpu::title_memory_aliases_written(&ranges);
-    } else {
-        for &(at, bytes) in &ranges {
-            victory_gpu::title_memory_written(at, bytes, true);
+        coalesce_aliases(&mut ranges);
+        if notice {
+            // The section view wrote the data. Leave the title aliases' CPU
+            // write guards in place so they still catch subsequent stores.
+            victory_gpu::title_memory_aliases_written(&ranges);
+        } else {
+            for &(at, bytes) in &ranges {
+                victory_gpu::title_memory_written(at, bytes, true);
+            }
         }
-    }
-    if let Some((done, timing)) = timed
-        && stream_notice()
-    {
-        let written = if done == len { ranges } else { shown_at(pages, offset, done) };
-        for (at, bytes) in written {
-            victory_gpu::stream_bytes_ready(at, bytes, timing);
+        if let Some(read) = geometry { victory_gpu::stream_geometry_source(read, &parts); }
+        if let Some(source) = source {
+            if let Some(backing) = backing {
+                // Partial edges were copied through ordinary committed
+                // windows. For full interior pages, only the still-owned
+                // recipe can establish provenance.
+                if !parts.is_empty() {
+                    let sections: HashMap<_, _> = self.runs.iter().map(|(slice, _)| (slice.section.handle as usize, &slice.section)).collect();
+                    parts.sort_unstable_by_key(|part| part.section);
+                    let mapping = victory_gpu::title_memory_reading();
+                    for group in parts.chunk_by(|a, b| a.section == b.section) {
+                        let section = sections[&group[0].section];
+                        let deferred = section.deferred.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+                        source.publish_parts_with_mapping(&mapping, group.iter().filter(|part| {
+                            part.bytes < PAGE || deferred.get(&(part.section_offset as usize / PAGE)).is_some_and(|page| {
+                                page.offset == part.source_offset && Arc::ptr_eq(&page.backing, backing)
+                            })
+                        }));
+                    }
+                }
+            } else {
+                source.publish(&parts);
+            }
+        }
+        if let Some(timing) = timing {
+            let written = if completed_bytes == len { ranges } else {
+                coalesce_aliases(&mut prefix);
+                prefix
+            };
+            for (at, bytes) in written {
+                victory_gpu::stream_bytes_ready(at, bytes, timing);
+            }
         }
     }
 }
@@ -1406,59 +2346,85 @@ pub extern "system" fn XMemMapPhysicalPages(
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
     let base = address as usize;
+    let Some(bytes) = n.checked_mul(PAGE).filter(|&bytes| base.checked_add(bytes).is_some()) else {
+        return std::ptr::null_mut();
+    };
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
-    let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
-    if port_on()
-        && let Some(pages) = &pages
-    {
-        arrange(base, pages);
-    }
+    let mut pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
+    let arranging = port_on();
+    let mut mapped = None;
+    if let Some(pages) = &pages {
+        if arranging {
+            arrange(base, pages);
+        } else {
+            match page_runs(pages) {
+                Ok(runs) => mapped = Some(runs),
+                Err(page) => {
+                    tracing::warn!(page, "XMemMapPhysicalPages: unknown page");
+                    return std::ptr::null_mut();
+                }
+            }
+        }
+    }
+    if !arranging { drop(pages.take()); }
+    if let Some(runs) = &mapped {
+        if !runs.iter().all(|(slice, count)| prime_mapped_slice(slice, *count, lazy)) {
+            return std::ptr::null_mut();
+        }
+    }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`). Taken before
     // the views, as everywhere: a reader that holds it may fault into a
     // lazy view and need the views to make it real ([`materialize`]).
+    let waiting = costed.as_ref().map(|_| std::time::Instant::now());
     let _changing = victory_gpu::title_memory_remapping();
     let mut physical = physical();
-    if let Some(costed) = &mut costed {
-        costed.waited = costed.started.elapsed().as_nanos() as u64;
+    if let Some((costed, waiting)) = costed.as_mut().zip(waiting) {
+        costed.waited = waiting.elapsed().as_nanos() as u64;
     }
-    unmap(&mut physical, base, n * PAGE);
-    let Some(pages) = pages else {
-        return address;
+    let mapped = match (mapped, pages) {
+        (Some(runs), _) => runs,
+        (None, None) => Vec::new(),
+        (None, Some(pages)) => match page_runs(&pages) {
+            Ok(runs) => runs,
+            Err(page) => {
+                tracing::warn!(page, "XMemMapPhysicalPages: unknown page");
+                return std::ptr::null_mut();
+            }
+        },
     };
-    let slices: Vec<Option<Slice>> = {
-        let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
-    };
-    let mut i = 0;
-    while i < n {
-        let Some(first) = slices[i].clone() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
-            return std::ptr::null_mut();
-        };
-        // One view per run of consecutive slices of one section.
-        let run = 1 + slices[i + 1..]
-            .iter()
-            .zip(1..)
-            .take_while(|&(slice, k)| {
-                slice.as_ref().is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
-            })
-            .count();
-        if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
+    unmap(&mut physical, base, bytes);
+    let mut at = base;
+    for (slice, count) in mapped {
+        let bytes = count * PAGE;
+        if !place(&mut physical, at, bytes, slice, lazy.then_some(Soft::NotedPool)) {
             return std::ptr::null_mut();
         }
-        i += run;
+        at += bytes;
     }
     address
+}
+
+fn prime_mapped_slice(slice: &Slice, count: usize, lazy: bool) -> bool {
+    if lean() && !defer_soft_commit() {
+        // Retained sections are independent of where the title shows them.
+        let _ = slice.section.window(slice.index, count);
+    } else if !lazy && defer_asset_backing() {
+        let end = slice.index + count;
+        if let Some(window) = slice.section.mapped_window() && slice.section
+            .resolve_window(window, slice.index..end, false, end).is_none()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -1472,14 +2438,20 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
-        // Read before any lock is taken, as in `XMemMapPhysicalPages`.
-        let wanted: Vec<(usize, usize)> = (0..n)
-            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-            .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
-            .collect();
-        if wanted.iter().all(|w| w.0 % PAGE == 0) {
-            return scatter(&wanted).into();
+    if n > 1 {
+        let special = side_by_side() > 1;
+        let soft = soft_views() & SOFT_POOL != 0;
+        let deferred_pool = defer_soft_commit() && soft;
+        if special || deferred_pool || !port_on() {
+            // Read before any lock is taken, as in `XMemMapPhysicalPages`.
+            let wanted: Vec<(usize, usize)> = (0..n)
+                // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+                .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
+                .collect();
+            if wanted.iter().all(|w| w.0 != 0 && w.0 % PAGE == 0 && w.0.checked_add(PAGE).is_some()) {
+                return (if special && !deferred_pool { scatter(&wanted) }
+                    else { scatter_ordered(&wanted, lazy_views() || soft) }).into();
+            }
         }
     }
     for i in 0..n {
@@ -1499,6 +2471,67 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
     }
     1
+}
+
+/// Keep a scatter group in one mapping transaction. Repeated destinations
+/// start a new transaction so the preceding mapping's publication finishes.
+fn scatter_ordered(wanted: &[(usize, usize)], lazy: bool) -> bool {
+    let capacity = wanted.len().min(GROUP);
+    let mut ops = Vec::with_capacity(capacity);
+    let mut touched = std::collections::HashSet::with_capacity(capacity);
+    let mut at = 0;
+    while at < wanted.len() {
+        let _busy = Busy::begin();
+        ops.clear();
+        touched.clear();
+        let mut unknown = None;
+        {
+            let table = page_table();
+            for &(base, page) in wanted[at..].iter().take(GROUP) {
+                if !touched.insert(base) { break; }
+                let slice = if page == 0 { None } else {
+                    let Some(slice) = table.pages.get(&page) else {
+                        unknown = Some(page);
+                        break;
+                    };
+                    Some(slice.clone())
+                };
+                ops.push((base, slice));
+                at += 1;
+            }
+        }
+        // Resolve section owners and their commitments before taking the
+        // global mapping lease. Keep the successful prefix on failure.
+        let mut ready = ops.len();
+        if let Some(failed) = ops.iter().position(|(_, slice)| slice.as_ref()
+            .is_some_and(|slice| !prime_mapped_slice(slice, 1, lazy)))
+        {
+            ready = failed;
+        }
+        if ready != 0 {
+            let mut costed = Costed::begin(Some(ready));
+            let waiting = costed.as_ref().map(|_| std::time::Instant::now());
+            let _changing = victory_gpu::title_memory_remapping();
+            let mut physical = physical();
+            if let Some((costed, waiting)) = costed.as_mut().zip(waiting) {
+                costed.waited = waiting.elapsed().as_nanos() as u64;
+            }
+            for (base, slice) in ops.drain(..ready) {
+                unmap(&mut physical, base, PAGE);
+                if let Some(slice) = slice
+                    && !place(&mut physical, base, PAGE, slice, lazy.then_some(Soft::NotedPool))
+                {
+                    return false;
+                }
+            }
+        }
+        if !ops.is_empty() { return false; }
+        if let Some(page) = unknown {
+            tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+            return false;
+        }
+    }
+    true
 }
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
@@ -1546,33 +2579,47 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     }
     // The pages to show, up to the first that is not mapped physical
     // memory (those before it are mapped all the same, as before).
-    let mut slices = Vec::with_capacity(len / PAGE);
-    let mut found = true;
-    for k in (0..len).step_by(PAGE) {
-        match physical.slice_at(from + k) {
-            Some(slice) => slices.push(slice),
-            None => {
-                found = false;
-                break;
-            }
-        }
-    }
-    let runs = runs_of(&slices);
+    let (runs, found) = physical.alias_source_runs(from, len.div_ceil(PAGE));
     if super::dstorage::stream_log::on() {
-        MAPPING[15].fetch_add(slices.len() as u64, Ordering::Relaxed);
-        MAPPING[16].fetch_add((slices.len() - runs.len()) as u64, Ordering::Relaxed);
+        let pages: usize = runs.iter().map(|(_, pages)| pages).sum();
+        MAPPING[15].fetch_add(pages as u64, Ordering::Relaxed);
+        MAPPING[16].fetch_add((pages - runs.len()) as u64, Ordering::Relaxed);
+    }
+    let at_page = |slice: &Slice, page: usize| Slice { section: slice.section.clone(), index: slice.index + page };
+    if let Some(who) = lazy && defer_soft_commit() && (to | from | len).is_multiple_of(PAGE) {
+        let mut target = to;
+        for (slice, run) in runs {
+            for begin in (0..run).step_by(GROUP) {
+                let past = run.min(begin + GROUP);
+                let base = target + begin * PAGE;
+                let bytes = (past - begin) * PAGE;
+                let grouped = past - begin > 1 && slice.section.mapped_window().is_some()
+                    && (one_placeholder(&mut physical, base, bytes)
+                        || ((begin..past).all(|page| !physical.holes.contains_key(&(target + page * PAGE)))
+                            && (split(base, bytes) || one_placeholder_there(base, bytes))));
+                if grouped {
+                    physical.holes.insert(base, bytes);
+                    if !map_lazy(&mut physical, base, bytes, at_page(&slice, begin), Some(who)) { return false; }
+                } else {
+                    for page in begin..past {
+                        if !map_lazy(&mut physical, target + page * PAGE, PAGE, at_page(&slice, page), Some(who)) { return false; }
+                    }
+                }
+            }
+            target += run * PAGE;
+        }
+        return found;
     }
     if runs_in_one && lazy.is_none() {
         // One view per run of consecutive section pages, where its
         // addresses are one placeholder or can be joined into one; else a
         // view a page, as before.
-        let mut k = 0;
-        for run in runs {
-            let base = to + k * PAGE;
+        let mut base = to;
+        for (slice, run) in runs {
             let len = run * PAGE;
             let one = run > 1
                 && if one_placeholder(&mut physical, base, len) {
-                    if !map(&mut physical, base, len, slices[k].clone()) {
+                    if !map(&mut physical, base, len, slice.clone()) {
                         return false;
                     }
                     true
@@ -1580,23 +2627,27 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
                     // Memory no view of ours left holes in: mostly part of
                     // one placeholder the title reserved, which is cut there
                     // (else nothing is changed, and it goes page by page).
-                    (k..k + run).all(|page| !physical.holes.contains_key(&(to + page * PAGE)))
-                        && map_as(&mut physical, base, len, slices[k].clone(), true)
+                    (0..run).all(|page| !physical.holes.contains_key(&(base + page * PAGE)))
+                        && map_as(&mut physical, base, len, slice.clone(), true)
                 };
             if !one {
-                for page in k..k + run {
-                    if !map(&mut physical, to + page * PAGE, PAGE, slices[page].clone()) {
+                for page in 0..run {
+                    if !map(&mut physical, base + page * PAGE, PAGE, at_page(&slice, page)) {
                         return false;
                     }
                 }
             }
-            k += run;
+            base += len;
         }
         return found;
     }
-    for (k, slice) in slices.into_iter().enumerate() {
-        if !place(&mut physical, to + k * PAGE, PAGE, slice, lazy) {
-            return false;
+    let mut target = to;
+    for (slice, run) in runs {
+        for page in 0..run {
+            if !place(&mut physical, target, PAGE, at_page(&slice, page), lazy) {
+                return false;
+            }
+            target += PAGE;
         }
     }
     found
@@ -1644,6 +2695,7 @@ fn one_placeholder(physical: &mut Physical, base: usize, len: usize) -> bool {
 
 /// The lengths of the runs of `slices` that are consecutive pages of one
 /// section, in order.
+#[cfg(test)]
 fn runs_of(slices: &[Slice]) -> Vec<usize> {
     let mut runs: Vec<usize> = Vec::new();
     for (k, slice) in slices.iter().enumerate() {
@@ -1725,30 +2777,34 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
     while at < wanted.len() {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
-        let mut ops: Vec<Op> = Vec::new();
-        let _changing = victory_gpu::title_memory_remapping();
-        let mut physical = physical();
-        if let Some(costed) = &mut costed {
-            costed.waited = costed.started.elapsed().as_nanos() as u64;
-        }
+        let mut ops = Vec::with_capacity((wanted.len() - at).min(GROUP));
+        let mut touched = std::collections::HashSet::with_capacity(ops.capacity());
+        let mut unknown = None;
         {
             let table = page_table();
-            let mut touched = std::collections::HashSet::new();
             for &(to, page) in &wanted[at..] {
                 if ops.len() == GROUP || !touched.insert(to) {
                     break;
                 }
                 let slice = table.pages.get(&page).cloned();
                 if page != 0 && slice.is_none() {
-                    tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+                    unknown.get_or_insert(page);
                     ok = false;
                 }
                 ops.push(Op::new(to, slice));
                 at += 1;
             }
         }
-        if let Some(costed) = &mut costed {
+        if let Some(page) = unknown {
+            tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+        }
+        drop(touched);
+        let waiting = costed.as_ref().map(|_| std::time::Instant::now());
+        let _changing = victory_gpu::title_memory_remapping();
+        let mut physical = physical();
+        if let Some((costed, waiting)) = costed.as_mut().zip(waiting) {
             costed.pages = Some(ops.len());
+            costed.waited = waiting.elapsed().as_nanos() as u64;
         }
         ok &= change(&mut physical, ops);
     }
@@ -2092,7 +3148,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 /// [`map`]; `quiet`: a failure is not said (the caller tries another way).
 fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet: bool) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
-    if !show_as(base, len, &slice, own, quiet) {
+    if !show_as(base, len, &slice, own, quiet, false) {
         return false;
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
@@ -2109,7 +3165,7 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
 
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
 /// harmlessly when the range is the whole placeholder).
-fn split(base: usize, len: usize) {
+fn split(base: usize, len: usize) -> bool {
     // SAFETY: acts only on a placeholder.
     counted(Call::Split, || unsafe {
         VirtualFree(
@@ -2117,17 +3173,25 @@ fn split(base: usize, len: usize) {
             len,
             MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
         )
-    });
+    }) != 0
 }
 
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
 /// long already.
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
-    show_as(base, len, slice, own, false)
+    show_as(base, len, slice, own, false, false)
 }
 
-/// [`show`]; `quiet`: a failure to map is not said.
-fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bool {
+/// [`show`]; `quiet` suppresses a mapping failure log. A lazy view's producer
+/// has already committed the page range through the section window.
+fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool, already_committed: bool) -> bool {
+    // A new native view must not allow a CPU write before the commitment
+    // bitmap is published. Soft readers use that bitmap to supply zeroes for
+    // untouched backing. Sections without a window cannot have a soft view.
+    let already_committed = if defer_soft_commit() && !already_committed && slice.section.mapped_window().is_some() {
+        if slice.section.window(slice.index, len / PAGE).is_none() { return false; }
+        true
+    } else { already_committed };
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -2161,7 +3225,7 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         );
         return false;
     }
-    if !slice.section.commit_shown(slice.index, base, len) {
+    if !(already_committed && lean()) && !slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
@@ -2418,6 +3482,9 @@ fn soft_views() -> u8 {
             tracing::info!(
                 pool = which & SOFT_POOL != 0,
                 copies = which & SOFT_COPIES != 0,
+                deferred_commit = defer_soft_commit(),
+                deferred_texture = texture_recipes_configured(),
+                deferred_geometry = geometry_recipes_configured(),
                 line = said.is_ok(),
                 "title views are kept in the books alone until the title's CPU touches them (VICTORY_SOFT_VIEWS)"
             );
@@ -2430,12 +3497,24 @@ fn soft_views() -> u8 {
 /// Tells the GPU side how views in our books alone are read, asked about
 /// and made real ([`soft_views`]).
 fn use_soft_views() {
+    let geometry = geometry_recipes_configured();
+    let texture = texture_recipes_configured();
     victory_gpu::use_soft_views(victory_gpu::SoftViews {
         may_contain: maybe_lazy,
+        covers: soft_covers,
+        prepare_access: defer_soft_commit().then_some(prepare_soft_access),
+        package_geometry: geometry.then_some(soft_package_geometry),
+        visit_package_geometry: geometry.then_some(soft_visit_package_geometry),
+        read_package_bytes: geometry.then_some(soft_read_package_bytes),
+        package_texture: texture.then_some(soft_package_texture),
         materialize: |at, len| materialize_for(at, len, Touch::Asked),
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
         visit: soft_visit,
+        visit_ready: soft_visit_ready,
+        overwrite_deferred: if geometry || texture { Some(soft_overwrite_deferred) } else { None },
+        copy_deferred: if geometry || texture { Some(soft_copy_deferred) } else { None },
+        publish_deferred_texture: if texture { Some(soft_publish_deferred_texture) } else { None },
         visit_segments: soft_visit_segments,
         visit_parts: soft_visit_parts,
         runs: soft_runs,
@@ -2597,13 +3676,11 @@ fn unlazy(at: usize) -> bool {
 /// `who`: whose view it is, for the counts (`None`: what stays of one that
 /// was cut).
 fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who: Option<Soft>) -> bool {
-    // The pages are committed now, as mapping a view commits them: the GPU
-    // side reads and writes them through views of its own of the section
-    // (ours, [`soft_read`]; its own, where it puts bytes in beside a guard),
-    // and a page nothing has written yet would fault there. Through the
-    // section's view, once a page ([`Section::window`]); without that view
-    // (`VICTORY_SECTION_WINDOW=0`) a view of the host's, as before.
-    if slice.section.window(slice.index, len / PAGE).is_none() {
+    // Either commit now or defer until a consumer opens the required pages.
+    // A soft mapping always needs an available section window for I/O.
+    let window = if defer_soft_commit() { slice.section.mapped_window() }
+        else { slice.section.window(slice.index, len / PAGE) };
+    if window.is_none() {
         return map(physical, base, len, slice);
     }
     let own = physical.holes.remove(&base) == Some(len);
@@ -2628,6 +3705,13 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     shown_mut().note(base, len, &slice);
     victory_gpu::title_memory_remapped(base, len);
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    if slice.section.first_deferred(slice.index, slice.index + len / PAGE).is_some() {
+        let index = slice.index;
+        let storage = Arc::downgrade(&slice.section.storage);
+        victory_gpu::after_title_memory_remapping(move |mapping| {
+            if let Some(storage) = storage.upgrade() { storage.publish_deferred_view(mapping, base, len, index, true); }
+        });
+    }
     physical.views.insert(base, (len, slice));
     if let Some(who) = who {
         count(Soft::Noted, 1);
@@ -2645,8 +3729,8 @@ fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: O
 }
 
 /// For the GPU side (`victory_gpu::SoftViews::read`): if a view in our
-/// books alone holds `at`, its bytes from there on, to its end or `len` at
-/// most, are copied from the pages to `to`: `(true, bytes copied)`. Else
+/// books alone holds `at`, its bytes through the end of the available run,
+/// at most `len`, go to `to`: `(true, bytes copied)`. Else
 /// `(false, n)`: the next `n` bytes, `len` at most, are in no such view.
 /// (A view whose section has no view of ours, [`Section::window`], is made
 /// a mapping of the host's and answered as the second.)
@@ -2665,12 +3749,65 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
         Ok(view) => view,
         Err(n) => return (false, n),
     };
-    let n = (base + size - at).min(len);
+    let mut n = (base + size - at).min(len);
     let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
-    // Committed, as the view would be when mapped: a page nothing wrote
-    // reads as zeros, as it would there. (The section is held: its view
-    // stands while the bytes are copied, whatever the title unmaps.)
-    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+    let index = slice.index + first;
+    let pages = (within + n).div_ceil(PAGE);
+    if defer_soft_commit() {
+        let committed = slice.section.next_commit_bit(index, index + 1, true).is_some();
+        if !committed {
+            let bytes = match slice.section.deferred_read(index, within, n) {
+                DeferredRead::Committed => return soft_read(at, to, n),
+                DeferredRead::Zero(bytes) => {
+                    // SAFETY: the output is writable. The read plan saw no
+                    // commitment or recipe for these bytes under the lock.
+                    unsafe { std::ptr::write_bytes(to, 0, bytes) };
+                    SECTION_ZERO_READ.fetch_add(bytes as u64, Ordering::Relaxed);
+                    bytes
+                }
+                DeferredRead::Asset { first, bytes, uncommitted_end } => {
+                    // SAFETY: the caller owns this writable output span.
+                    let output = unsafe { std::slice::from_raw_parts_mut(to, bytes) };
+                    if first.backing.read_package(first.offset + within, output).is_ok() {
+                        let counter = match first.backing.package.kind() {
+                            DeferredKind::Texture => &TEXTURE_SOFT_READ,
+                            DeferredKind::Geometry => &GEOMETRY_SOFT_READ,
+                            DeferredKind::Decoded => &DECODED_SOFT_READ,
+                        };
+                        counter.fetch_add(bytes as u64, Ordering::Relaxed);
+                        count(Soft::Reads, 1);
+                        count(Soft::ReadBytes, bytes as u64);
+                        return (true, bytes);
+                    }
+                    let Some(base) = slice.section.mapped_window() else { return (false, n.min(PAGE - within)) };
+                    if slice.section.resolve_window(base, index..index + 1, true, uncommitted_end).is_none() {
+                        return (false, n.min(PAGE - within));
+                    }
+                    let end = slice.section.next_commit_bit(index + 1, uncommitted_end, false).unwrap_or(uncommitted_end);
+                    let bytes = n.min((end - index) * PAGE - within);
+                    let window = base + index * PAGE;
+                    // SAFETY: both endpoints own at least `bytes`; the
+                    // section just published the reconstructed page.
+                    unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, bytes) };
+                    bytes
+                }
+            };
+            count(Soft::Reads, 1);
+            count(Soft::ReadBytes, bytes as u64);
+            return (true, bytes);
+        }
+        if let Some(next) = slice.section.next_commit_bit(index + 1, index + pages, false) {
+            n = (next - index) * PAGE - within;
+        }
+    }
+    // In deferred mode every page in this run is already committed. The
+    // retained section keeps the window alive even if a title alias changes.
+    let window = if defer_soft_commit() {
+        slice.section.mapped_window().map(|base| base + index * PAGE)
+    } else {
+        slice.section.window(index, pages)
+    };
+    let Some(window) = window else {
         materialize_for(at, n, Touch::Asked);
         return (false, n);
     };
@@ -2686,38 +3823,19 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
 /// Adjacent aliases can share the borrow when they name consecutive pages
 /// of the same section. This is the same source that soft_read copies.
 fn soft_visit(at: usize, len: usize, visit: &mut dyn FnMut(&[u8])) -> bool {
-    if len == 0 || !maybe_lazy(at, len) {
-        return false;
+    let Some((section, index, within)) = soft_contiguous(at, len) else { return false };
+    let pages = (within + len).div_ceil(PAGE);
+    static ZERO: [u8; PAGE] = [0; PAGE];
+    if defer_soft_commit() && len <= ZERO.len() && section.first_deferred(index, index + pages).is_none()
+        && section.next_commit_bit(index, index + pages, true).is_none()
+    {
+        visit(&ZERO[..len]);
+        SECTION_ZERO_READ.fetch_add(len as u64, Ordering::Relaxed);
+        count(Soft::Reads, 1);
+        count(Soft::ReadBytes, len as u64);
+        return true;
     }
-    let Some(end) = at.checked_add(len) else { return false };
-    let (section, index, within) = {
-        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
-        let Some((&base, (size, slice))) = lazy.range(..=at).next_back()
-            .filter(|(base, view)| at < **base + view.0)
-        else {
-            return false;
-        };
-        let mut covered = base + size;
-        if covered < end {
-            for (&next, (bytes, following)) in lazy.range(covered..end) {
-                if next != covered || !std::sync::Arc::ptr_eq(&slice.section, &following.section)
-                    || following.index != slice.index + (next - base) / PAGE
-                {
-                    return false;
-                }
-                covered += bytes;
-                if covered >= end {
-                    break;
-                }
-            }
-            if covered < end {
-                return false;
-            }
-        }
-        let offset = at - base;
-        (slice.section.clone(), slice.index + offset / PAGE, offset % PAGE)
-    };
-    let Some(window) = section.window(index, (within + len).div_ceil(PAGE)) else {
+    let Some(window) = section.read_window(index, pages) else {
         return false;
     };
     // SAFETY: window committed the entire span. The retained section
@@ -2729,41 +3847,222 @@ fn soft_visit(at: usize, len: usize, visit: &mut dyn FnMut(&[u8])) -> bool {
     true
 }
 
+fn soft_visit_ready(at: usize, len: usize, visit: &mut dyn FnMut(&[(usize, usize)])) -> bool {
+    let ready = |section: &Section, index: usize, within: usize, bytes: usize| {
+        let base = section.window.get().copied().filter(|&base| base != 0)?;
+        let end = index + (within + bytes).div_ceil(PAGE);
+        if defer_soft_commit() && section.next_commit_bit(index, end, false).is_some() { return None; }
+        Some((base + index * PAGE + within, bytes))
+    };
+    // The caller's lease keeps lazy aliases stable. Keep the section owners
+    // through the callback and admit every piece before exposing any writes.
+    if let Some((section, index, within)) = soft_contiguous(at, len) {
+        let Some(window) = ready(&section, index, within, len) else { return false; };
+        visit(&[window]);
+        return true;
+    }
+    let Some(sections) = soft_sections(at, len, 64) else { return false; };
+    let mut windows = Vec::with_capacity(sections.len());
+    for (section, index, within, bytes) in &sections {
+        let Some(window) = ready(section, *index, *within, *bytes) else { return false; };
+        windows.push(window);
+    }
+    visit(&windows);
+    true
+}
+
+fn soft_overwrite_deferred(
+    at: usize, len: usize, fill: &mut dyn FnMut(&mut [u8]) -> bool,
+) -> Option<bool> {
+    if at % PAGE != 0 || len < PAGE || len % PAGE != 0 { return None; }
+    let (section, first, within) = soft_contiguous(at, len)?;
+    if within != 0 { return None; }
+    let end = first + len / PAGE;
+    let base = section.window.get().copied().filter(|&base| base != 0)?;
+    let mut recipes = section.deferred.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+    recipes.range(first..end).next()?;
+
+    // The copy can read a prefix before a source fault. Publish only complete
+    // pages, and keep the old recipe available for the first failed page.
+    let mut bytes = [0u8; PAGE];
+    let mut page = first;
+    let mut replaced = [0; DEFERRED_KINDS];
+    while page < end {
+        if !fill(&mut bytes) { break; }
+        let address = base + page * PAGE;
+        if section.next_commit_bit(page, page + 1, false).is_some() && !commit(address, PAGE) { break; }
+        // SAFETY: the retained window covers this committed page. Scratch
+        // is private to this call and the recipe lock serializes restoration.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, PAGE) };
+        section.note_committed(page, page + 1);
+        if let Some(recipe) = recipes.remove(&page) {
+            replaced[recipe.backing.package.memory_kind()] += PAGE as u64;
+        }
+        page += 1;
+    }
+    change_deferred([0; DEFERRED_KINDS], replaced);
+    SECTION_REPLACED.fetch_add(replaced.iter().sum(), Ordering::Relaxed);
+    Some(page == end)
+}
+
+fn soft_copy_deferred(dst: usize, src: usize, len: usize) -> Option<bool> {
+    const MAX_PAGES: usize = 256;
+    if len == 0 || len > MAX_PAGES * PAGE || !(src | dst | len).is_multiple_of(PAGE) { return None; }
+    let source = soft_sections(src, len, 64)?;
+    let destination = soft_sections(dst, len, 64)?;
+
+    // Hold the source and destination recipe locks in physical handle order.
+    // Native publication and restoration use the same locks before exposing
+    // writable backing. This copy performs no file I/O or Windows mapping.
+    let mut sections: Vec<_> = source.iter().chain(&destination).map(|(section, ..)| section).collect();
+    sections.sort_unstable_by_key(|section| section.handle as usize);
+    sections.dedup_by_key(|section| section.handle as usize);
+    let mut locks = Vec::with_capacity(sections.len());
+    for section in &sections {
+        let deferred = section.deferred.as_ref()?;
+        locks.push(match deferred.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        });
+    }
+    let lock_index = |section: &Section| {
+        sections.binary_search_by_key(&(section.handle as usize), |owner| owner.handle as usize).unwrap()
+    };
+    let mut recipes = Vec::with_capacity(len / PAGE);
+    for (section, first, _, bytes) in &source {
+        let pages = &locks[lock_index(section)];
+        let before = recipes.len();
+        recipes.extend(pages.range(*first..*first + *bytes / PAGE).map(|(_, recipe)| recipe.clone()));
+        if recipes.len() - before != *bytes / PAGE { return None; }
+    }
+    for (section, first, _, bytes) in &destination {
+        if section.next_commit_bit(*first, *first + *bytes / PAGE, true).is_some() { return None; }
+    }
+    let mut recipes = recipes.into_iter();
+    let (mut added, mut replaced) = ([0; DEFERRED_KINDS], [0; DEFERRED_KINDS]);
+    for (section, first, _, bytes) in &destination {
+        let pages = &mut locks[lock_index(section)];
+        for page in *first..*first + *bytes / PAGE {
+            let mut recipe = recipes.next().unwrap();
+            recipe.report_arrival = false;
+            added[recipe.backing.package.memory_kind()] += PAGE as u64;
+            if let Some(old) = pages.insert(page, recipe) {
+                replaced[old.backing.package.memory_kind()] += PAGE as u64;
+            }
+        }
+    }
+    change_deferred(added, replaced);
+    SECTION_REPLACED.fetch_add(replaced.iter().sum(), Ordering::Relaxed);
+    Some(added[DeferredKind::Texture as usize] != 0)
+}
+
+fn soft_publish_deferred_texture(mapping: &victory_gpu::Reading, ranges: &[(usize, usize)]) {
+    for &(start, end) in ranges {
+        let Some(spans) = soft_sections(start, end - start, 64) else { continue; };
+        let mut address = start;
+        for (section, index, _, bytes) in spans {
+            section.publish_deferred_view(mapping, address, bytes, index, false);
+            address += bytes;
+        }
+    }
+}
+
+fn defer_soft_commit() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        !on_wine() && !port_on() && std::env::var_os("VICTORY_DEFER_SOFT_COMMIT").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+// These predicates are also used to install callbacks while soft_views() is
+// being initialized. They must be independent of that initializer.
+fn texture_recipes_configured() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        defer_soft_commit() && std::env::var_os("VICTORY_DEFER_TEXTURE_BACKING").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+fn geometry_recipes_configured() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        defer_soft_commit() && std::env::var_os("VICTORY_DEFER_GEOMETRY_BACKING").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+pub(crate) fn defer_texture_backing() -> bool { texture_recipes_configured() && soft_views() != 0 }
+pub(crate) fn defer_geometry_backing() -> bool { geometry_recipes_configured() && soft_views() != 0 }
+
+fn defer_asset_backing() -> bool { defer_texture_backing() || defer_geometry_backing() }
+
+fn prepare_soft_access(at: usize, len: usize) -> bool {
+    if let Some((section, index, within)) = soft_contiguous(at, len) {
+        return section.window(index, (within + len).div_ceil(PAGE)).is_some();
+    }
+    soft_visit_parts_inner(at, len, true, &mut |_| false)
+}
+
+fn soft_contiguous(at: usize, len: usize) -> Option<(Arc<Section>, usize, usize)> {
+    if len == 0 || !maybe_lazy(at, len) {
+        return None;
+    }
+    let end = at.checked_add(len)?;
+    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    let (&base, (size, slice)) = lazy.range(..=at).next_back()
+        .filter(|(base, view)| at < **base + view.0)?;
+    let mut covered = base + size;
+    if covered < end {
+        for (&next, (bytes, following)) in lazy.range(covered..end) {
+            if next != covered || !Arc::ptr_eq(&slice.section, &following.section)
+                || following.index != slice.index + (next - base) / PAGE
+            {
+                return None;
+            }
+            covered += bytes;
+            if covered >= end {
+                break;
+            }
+        }
+    }
+    let offset = at - base;
+    (covered >= end).then(|| (slice.section.clone(), slice.index + offset / PAGE, offset % PAGE))
+}
+
+type SoftSectionSpan = (Arc<Section>, usize, usize, usize);
+
+fn soft_sections(at: usize, len: usize, limit: usize) -> Option<Vec<SoftSectionSpan>> {
+    if len == 0 || !maybe_lazy(at, len) {
+        return None;
+    }
+    let end = at.checked_add(len)?;
+    let mut spans = Vec::new();
+    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    let (&base, _) = lazy.range(..=at).next_back().filter(|(base, view)| at < **base + view.0)?;
+    let mut next = at;
+    for (&base, (bytes, slice)) in lazy.range(base..end) {
+        if base > next || (!spans.is_empty() && base != next) || spans.len() == limit {
+            return None;
+        }
+        let begin = next - base;
+        let covered = (base + bytes).min(end);
+        if covered <= next {
+            return None;
+        }
+        spans.push((slice.section.clone(), slice.index + begin / PAGE, begin % PAGE, covered - next));
+        next = covered;
+    }
+    (next == end).then_some(spans)
+}
+
 /// Borrow ordered bytes when the title range is fully covered by multiple
 /// software views but one section window cannot cover it.
 fn soft_visit_segments(at: usize, len: usize, visit: &mut dyn FnMut(&[&[u8]])) -> bool {
-    if len == 0 || !maybe_lazy(at, len) {
-        return false;
-    }
-    let Some(end) = at.checked_add(len) else { return false };
-    let mut spans = Vec::new();
-    {
-        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
-        let Some((&base, _)) = lazy.range(..=at).next_back()
-            .filter(|(base, view)| at < **base + view.0)
-        else {
-            return false;
-        };
-        let mut next = at;
-        for (&base, (bytes, slice)) in lazy.range(base..end) {
-            if base > next || (!spans.is_empty() && base != next) {
-                return false;
-            }
-            let begin = next - base;
-            let covered = (base + bytes).min(end);
-            if covered <= next {
-                return false;
-            }
-            spans.push((slice.section.clone(), slice.index + begin / PAGE, begin % PAGE, covered - next));
-            next = covered;
-        }
-        if next != end || spans.len() < 2 {
-            return false;
-        }
-    }
+    let Some(spans) = soft_sections(at, len, usize::MAX) else { return false; };
+    if spans.len() < 2 { return false; }
     let mut windows = Vec::with_capacity(spans.len());
     for (section, index, within, bytes) in &spans {
-        let Some(base) = section.window(*index, (within + bytes).div_ceil(PAGE)) else {
+        let Some(base) = section.read_window(*index, (within + bytes).div_ceil(PAGE)) else {
             return false;
         };
         // SAFETY: the section window covers this span and spans owns the
@@ -2780,6 +4079,10 @@ fn soft_visit_segments(at: usize, len: usize, visit: &mut dyn FnMut(&[&[u8]])) -
 /// left to the caller's fault-safe reader. Retain each section until the
 /// visitor returns, even if a lazy view is materialized in the meantime.
 fn soft_visit_parts(at: usize, len: usize, visit: &mut dyn FnMut(&[(usize, &[u8])]) -> bool) -> bool {
+    soft_visit_parts_inner(at, len, false, visit)
+}
+
+fn soft_visit_parts_inner(at: usize, len: usize, prepare: bool, visit: &mut dyn FnMut(&[(usize, &[u8])]) -> bool) -> bool {
     if len == 0 || !maybe_lazy(at, len) {
         visit(&[]);
         return true;
@@ -2825,7 +4128,9 @@ fn soft_visit_parts(at: usize, len: usize, visit: &mut dyn FnMut(&[(usize, &[u8]
         &mut heap[..]
     };
     for (window, (from, section, index, within, bytes)) in windows.iter_mut().zip(spans) {
-        let Some(base) = section.window(*index, (within + bytes).div_ceil(PAGE)) else {
+        let pages = (within + bytes).div_ceil(PAGE);
+        let base = if prepare { section.window(*index, pages) } else { section.read_window(*index, pages) };
+        let Some(base) = base else {
             return false;
         };
         // SAFETY: window commits the span; spans retains its section for
@@ -2839,9 +4144,128 @@ fn soft_visit_parts(at: usize, len: usize, visit: &mut dyn FnMut(&[(usize, &[u8]
     true
 }
 
-/// For the GPU side (`victory_gpu::SoftViews::runs`): the parts of
-/// `[at, at + len)` that views in our books alone show, in order, those
-/// that touch as one: (address, bytes).
+fn soft_package_geometry(at: usize, len: usize) -> bool {
+    if len == 0 || !maybe_lazy(at, len) { return false; }
+    let Some(end) = at.checked_add(len) else { return false };
+    let Ok(views) = LAZY.try_read() else { return false };
+    let Some((&first_base, (size, _))) = views.range(..=at).next_back() else { return false };
+    if at >= first_base + size { return false; }
+    let mut next = at;
+    for (&base, (bytes, slice)) in views.range(first_base..end) {
+        if base > next { return false; }
+        let covered = (base + bytes).min(end);
+        let first = slice.index + (next - base) / PAGE;
+        let last = slice.index + (covered - base).div_ceil(PAGE);
+        let Some(recipes) = slice.section.deferred.as_ref().and_then(|pages| pages.try_lock().ok()) else { return false };
+        let mut pending = recipes.range(first..last);
+        if !(first..last).all(|page| {
+            pending.next().is_some_and(|(&index, recipe)| index == page && recipe.backing.package.is_geometry())
+        }) { return false; }
+        next = covered;
+    }
+    next == end
+}
+
+fn soft_package_spans(
+    at: usize, len: usize, accept: impl Fn(DeferredKind) -> bool,
+) -> Option<Vec<(Arc<DeferredAssetRequest>, usize, usize)>> {
+    const LIMIT: usize = 64;
+    let sections = soft_sections(at, len, LIMIT)?;
+    let mut plan: Vec<(Arc<DeferredAssetRequest>, usize, usize)> = Vec::new();
+    for (section, mut first, mut within, mut left) in sections {
+        let recipes = section.deferred.as_ref()?.try_lock().ok()?;
+        let end = first + (within + left).div_ceil(PAGE);
+        while left != 0 {
+            let recipe = recipes.get(&first)?;
+            if !accept(recipe.backing.package.kind()) { return None; }
+            let next = contiguous_deferred(&recipes, first..end, recipe);
+            let bytes = left.min((next - first) * PAGE - within);
+            let offset = recipe.offset + within;
+            if let Some((backing, from, count)) = plan.last_mut()
+                && Arc::ptr_eq(backing, &recipe.backing) && *from + *count == offset
+            {
+                *count += bytes;
+            } else {
+                if plan.len() == LIMIT { return None; }
+                plan.push((recipe.backing.clone(), offset, bytes));
+            }
+            left -= bytes;
+            first = next;
+            within = 0;
+        }
+    }
+    Some(plan)
+}
+
+fn soft_read_package_bytes(at: usize, output: &mut [u8], linear_only: bool) -> bool {
+    let Some(plan) = soft_package_spans(at, output.len(), |kind| {
+        kind == DeferredKind::Geometry || !linear_only && kind == DeferredKind::Decoded
+    }) else { return false; };
+    let mut tail = &mut output[..];
+    let (mut geometry, mut decoded) = (0, 0);
+    for (backing, offset, bytes) in plan {
+        let (part, rest) = tail.split_at_mut(bytes);
+        if backing.read_package(offset, part).is_err()
+            && !(matches!(&backing.package, DeferredPackage::Geometry(_) | DeferredPackage::Decoded(_))
+                && backing.restore_archive(offset, part))
+        {
+            return false;
+        }
+        if backing.package.is_geometry() { geometry += bytes as u64; } else { decoded += bytes as u64; }
+        tail = rest;
+    }
+    let bytes = output.len() as u64;
+    if geometry != 0 { GEOMETRY_SOFT_READ.fetch_add(geometry, Ordering::Relaxed); }
+    if decoded != 0 { DECODED_SOFT_READ.fetch_add(decoded, Ordering::Relaxed); }
+    count(Soft::Reads, 1);
+    count(Soft::ReadBytes, bytes);
+    true
+}
+
+fn soft_visit_package_geometry(at: usize, len: usize, visit: &mut dyn FnMut(&[&[u8]]) -> bool) -> bool {
+    let Some(plan) = soft_package_spans(at, len, |kind| kind == DeferredKind::Geometry) else { return false };
+    let mut views = Vec::with_capacity(plan.len());
+    for (request, offset, count) in &plan {
+        let Some(bytes) = request.package.borrow_geometry(*offset, *count) else { return false };
+        views.push(bytes);
+    }
+    if !visit(&views) { return false; }
+    GEOMETRY_SOFT_READ.fetch_add(len as u64, Ordering::Relaxed);
+    count(Soft::Reads, 1);
+    count(Soft::ReadBytes, len as u64);
+    true
+}
+
+fn soft_package_texture(
+    at: usize, len: usize, visit: &mut dyn FnMut(&[victory_gpu::DeferredTextureSpan<'_>]) -> bool,
+) -> bool {
+    let Some(plan) = soft_package_spans(at, len, |kind| kind == DeferredKind::Texture) else { return false; };
+    let spans: Vec<_> = plan.iter().map(|(request, offset, bytes)| {
+        let DeferredPackage::Texture(backing) = &request.package else { unreachable!() };
+        victory_gpu::DeferredTextureSpan { backing, offset: *offset, bytes: *bytes }
+    }).collect();
+    visit(&spans)
+}
+
+/// Exact soft coverage for guarding, without building a range list.
+fn soft_covers(at: usize, len: usize) -> bool {
+    if len == 0 || !maybe_lazy(at, len) { return false; }
+    let end = at.saturating_add(len);
+    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    let Some((&base, (size, _))) = lazy.range(..=at).next_back() else { return false; };
+    let mut next = base + size;
+    if next <= at { return false; }
+    if next >= end { return true; }
+    for (&base, (size, _)) in lazy.range(next..end) {
+        if base != next { return false; }
+        next += size;
+        if next >= end { return true; }
+    }
+    false
+}
+
+/// The parts of the requested range that soft views show, with touching
+/// ranges joined in address order.
 fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
     if len == 0 || !maybe_lazy(at, len) {
@@ -2915,56 +4339,118 @@ fn materialize(at: usize, len: usize) -> bool {
     materialize_for(at, len, Touch::Asked)
 }
 
+/// Split a software view at a physical page boundary. Both sides retain
+/// exactly the same backing and GPU provenance, so no remap is announced.
+fn split_lazy_prefix(physical: &mut Physical, base: usize, size: usize, slice: &Slice, prefix: usize) -> bool {
+    if !split(base, prefix) { return false; }
+    let suffix = Slice { index: slice.index + prefix / PAGE, section: slice.section.clone() };
+    {
+        let mut lazy = LAZY.write().unwrap_or_else(|e| e.into_inner());
+        lazy_at(base, prefix, true);
+        lazy_at(base + prefix, size - prefix, true);
+        lazy_at(base, size, false);
+        lazy.insert(base, (prefix, slice.clone()));
+        lazy.insert(base + prefix, (size - prefix, suffix.clone()));
+        LAZY_N.fetch_add(1, Ordering::AcqRel);
+    }
+    {
+        let mut shown = shown_mut();
+        shown.forget(base, size, slice);
+        shown.note(base, prefix, slice);
+        shown.note(base + prefix, size - prefix, &suffix);
+    }
+    physical.views.insert(base, (prefix, slice.clone()));
+    physical.views.insert(base + prefix, (size - prefix, suffix));
+    true
+}
+
 /// [`materialize`]; `touch`: what asks, for the counts.
 fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
-    if !maybe_lazy(at, len.max(1)) {
+    if HOLDING.get() || !maybe_lazy(at, len.max(1)) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
-    let overlapping = |lazy: &BTreeMap<usize, (usize, Slice)>| -> Vec<usize> {
-        lazy.range(..end).rev().take_while(|&(&base, view)| base + view.0 > at).map(|(&base, _)| base).collect()
-    };
     {
         let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
-        if lazy.is_empty() || overlapping(&lazy).is_empty() {
+        // Lazy intervals are disjoint, so only the final start before end
+        // can prove there is no overlap. Leave collection to the owner.
+        if !lazy.range(..end).next_back().is_some_and(|(&base, (size, _))| base + size > at) {
             return false;
         }
     }
-    if HOLDING.get() {
-        return false;
-    }
-    let physical = physical();
-    let bases = overlapping(&LAZY.read().unwrap_or_else(|e| e.into_inner()));
-    let mut all = !bases.is_empty();
-    for base in bases {
-        let Some((size, slice)) = physical.views.get(&base).cloned() else {
-            unlazy(base);
-            all = false;
-            continue;
+    let mut all = true;
+    let mut materialized = false;
+    'resolve: loop {
+        let mut physical = physical();
+        let (first, rest) = {
+            let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+            let mut bases = lazy.range(..end).rev().take_while(|&(&base, view)| base + view.0 > at).map(|(&base, _)| base);
+            let Some(first) = bases.next() else {
+                // A concurrent fault may have installed the view after our
+                // initial lazy lookup. A still-mapped address can retry.
+                let mapped = matches!(touch, Touch::Fault(_)) && physical.views.range(..=at)
+                    .next_back().is_some_and(|(&base, (size, _))| at - base < *size);
+                return (materialized || mapped) && all;
+            };
+            (first, bases.collect::<Vec<_>>())
         };
-        // Its own placeholder is there ([`map_lazy`]).
-        let made = show(base, size, &slice, true);
-        unlazy(base);
-        // Read-write, and there: the title writes through it from now on
-        // with no fault. What the GPU side guarded of it in its books, and
-        // the other views of its pages with it, counts as written.
-        victory_gpu::title_memory_made_real(base, size);
-        count(Soft::Real, 1);
-        match touch {
-            Touch::Fault(code) => {
-                let title = title_code(code);
-                count(if title { Soft::FaultTitle } else { Soft::FaultOther }, 1);
-                let last = if title { 0 } else { 2 };
-                LAST_FAULT[last].store(at, Ordering::Relaxed);
-                LAST_FAULT[last + 1].store(code, Ordering::Relaxed);
+        for mut base in std::iter::once(first).chain(rest) {
+            let Some((mut size, mut slice)) = physical.views.get(&base).cloned() else {
+                unlazy(base);
+                all = false;
+                continue;
+            };
+            let mut needs_commit = defer_soft_commit()
+                && slice.section.next_commit_bit(slice.index, slice.index + size / PAGE, false).is_some();
+            if needs_commit {
+                // Keep adjacent placeholders soft when only a subset is needed.
+                let original_size = size;
+                let needed_end = end.min(base + size).next_multiple_of(PAGE);
+                if needed_end < base + size && split_lazy_prefix(&mut physical, base, size, &slice, needed_end - base) {
+                    size = needed_end - base;
+                }
+                let skip = (at.max(base) - base) / PAGE * PAGE;
+                if skip != 0 && split_lazy_prefix(&mut physical, base, size, &slice, skip) {
+                    base += skip;
+                    size -= skip;
+                    slice.index += skip / PAGE;
+                }
+                if size != original_size {
+                    needs_commit = slice.section.next_commit_bit(slice.index, slice.index + size / PAGE, false).is_some();
+                }
             }
-            Touch::Asked => count(Soft::Asked, 1),
-            Touch::TitleCall => count(Soft::TitleCall, 1),
+            if needs_commit {
+                // Like archive reads, Windows section commitment can wait
+                // in the kernel. Retain the backing and do both away from
+                // the global view lock. Re-resolve before installing a view.
+                drop(physical);
+                if slice.section.window(slice.index, size / PAGE).is_none() { return false; }
+                continue 'resolve;
+            }
+            // Failed host mappings keep their lazy placeholder and owner.
+            if !show_as(base, size, &slice, true, false, true) {
+                all = false;
+                continue;
+            }
+            unlazy(base);
+            // The range is now writable. Revoke guards on it and its aliases.
+            victory_gpu::title_memory_made_real(base, size);
+            materialized = true;
+            count(Soft::Real, 1);
+            match touch {
+                Touch::Fault(code) => {
+                    let title = title_code(code);
+                    count(if title { Soft::FaultTitle } else { Soft::FaultOther }, 1);
+                    let last = if title { 0 } else { 2 };
+                    LAST_FAULT[last].store(at, Ordering::Relaxed);
+                    LAST_FAULT[last + 1].store(code, Ordering::Relaxed);
+                }
+                Touch::Asked => count(Soft::Asked, 1),
+                Touch::TitleCall => count(Soft::TitleCall, 1),
+            }
         }
-        all &= made;
+        return all;
     }
-    drop(physical);
-    all
 }
 
 /// The oldest layout we know; newer titles pass other flag values (Minecraft
@@ -3193,6 +4679,16 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn commit_word_masks_preserve_neighboring_pages() {
+        use super::commit_words;
+
+        assert_eq!(commit_words(63, 66).collect::<Vec<_>>(), [(0, 1 << 63), (1, 3)]);
+        assert_eq!(commit_words(64, 128).collect::<Vec<_>>(), [(1, u64::MAX)]);
+        assert_eq!(commit_words(3, 7).collect::<Vec<_>>(), [(0, 0b0111_1000)]);
+        assert!(commit_words(65, 65).next().is_none());
+    }
+
     use super::*;
 
     fn query(address: *const c_void) -> BasicInformation {
@@ -4323,7 +5819,7 @@ mod tests {
                             let looked = began.elapsed();
                             window.bytes().fill(t as u8);
                             let began = Instant::now();
-                            pages_written(page, 0, PAGE, None);
+                            window.publish_write(Some((PAGE, None)), None);
                             let took = (looked + began.elapsed()).as_nanos() as u64;
                             waited.fetch_add(took, Ordering::Relaxed);
                             worst.fetch_max(took, Ordering::Relaxed);

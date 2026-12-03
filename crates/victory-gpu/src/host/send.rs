@@ -183,12 +183,16 @@ impl Drop for Memory {
 static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// What submissions that have run gave back.
-static SPARE: Mutex<Spare<Memory>> = Mutex::new(Spare::new());
+static SPARE: Mutex<Spare<(Memory, u64)>> = Mutex::new(Spare::new());
 
 const PRESSURED_SPARE: u64 = 128 << 20;
+const IDLE_MS: u64 = 5_000;
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
+    if crate::residency::critical_commit() {
+        return 0;
+    }
     if crate::residency::reclaim_idle_buffers() {
         return PRESSURED_SPARE;
     }
@@ -223,7 +227,7 @@ fn memory(host: &Host, size: u64, limit: u64) -> Option<Memory> {
     // A changing size class must not trigger native allocations while a
     // suitable completed buffer is idle. Limit excess capacity to one size
     // class and the current part limit; retain its actual size/lifetime.
-    if let Some(memory) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_fitting(size, size.saturating_mul(2).min(limit)) {
+    if let Some((memory, _)) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_fitting(size, size.saturating_mul(2).min(limit)) {
         POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
         if memory.size > size {
             FIT_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -262,7 +266,7 @@ pub(super) fn give_back(memory: Memory) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let size = memory.size;
         spare.bytes += size;
-        spare.kept.push((memory, size));
+        spare.kept.push(((memory, now_ms()), size));
         spare.trim_oldest(kept())
     };
     POOL_STATS[3].fetch_add(freed.iter().map(|(_, bytes)| *bytes).sum(), Ordering::Relaxed);
@@ -270,15 +274,24 @@ pub(super) fn give_back(memory: Memory) {
 }
 
 pub(super) fn trim_idle() -> u64 {
-    let freed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_oldest(PRESSURED_SPARE);
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        let expired = spare.kept.partition_point(|&((_, retired), _)| now.saturating_sub(retired) >= IDLE_MS);
+        let mut freed: Vec<_> = spare.kept.drain(..expired).collect();
+        spare.bytes -= freed.iter().map(|(_, bytes)| *bytes).sum::<u64>();
+        freed.extend(spare.trim_oldest(kept()));
+        freed
+    };
     let bytes = freed.iter().map(|(_, bytes)| *bytes).sum();
     POOL_STATS[3].fetch_add(bytes, Ordering::Relaxed);
     bytes
 }
 
 pub(super) fn memory_bytes() -> (u64, u64) {
-    let idle = SPARE.lock().unwrap_or_else(|e| e.into_inner()).bytes;
-    (LIVE_BYTES.load(Ordering::Relaxed), idle)
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let idle = spare.bytes;
+    (LIVE_BYTES.load(Ordering::Relaxed).saturating_sub(idle), idle)
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -618,7 +631,6 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
 
 fn take_with_limit(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], limit: u64, native: bool) -> Option<Own> {
     let began = std::time::Instant::now();
-    let pass = pass(host)?;
     let ranges: Vec<_> = dirty.iter().map(|(_, ranges)| ranges.as_slice()).collect();
     let layout = LAYOUTS.with(|cache| cache.borrow_mut().get(&ranges, limit));
     let UploadLayout { sizes, copies, runs, pairs, run_bytes, pair_words } = layout.as_ref();
@@ -626,6 +638,7 @@ fn take_with_limit(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if sizes.is_empty() {
         return None;
     }
+    let pass = pass(host)?;
     let layout_done = std::time::Instant::now();
     let mut memories = Vec::with_capacity(sizes.len());
     for &size in sizes {

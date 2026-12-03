@@ -223,7 +223,7 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
 /// (of the title's stride for one record, of the run's step for more) and
 /// the scratch buffer it reads.
 pub(crate) struct Held {
-    pub(crate) signature: ID3D12CommandSignature,
+    pub(crate) signature: crate::draw::NativeSignature,
     pub(crate) buffer: ID3D12Resource,
 }
 
@@ -232,9 +232,9 @@ impl Held {
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &Run) {
         // SAFETY: an open list with the run's binding set (nothing was
         // recorded since: everything that records records this first); the
-        // run's records are in `buffer`, which `self` holds; the signature
-        // is cached for the process.
-        unsafe { list.ExecuteIndirect(&self.signature, run.records, &self.buffer, run.at, None, 0) };
+        // run's records are in `buffer`, which `self` holds. Padded
+        // signatures were retained by the recording before this run was held.
+        unsafe { list.ExecuteIndirect(&self.signature.windows, run.records, &self.buffer, run.at, None, 0) };
     }
 }
 

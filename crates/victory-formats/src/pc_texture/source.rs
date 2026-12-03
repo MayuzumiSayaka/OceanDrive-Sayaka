@@ -5,8 +5,66 @@
 pub const HASH_DOMAIN: &[u8] = b"OceanDrive-decoded-source-v1\0";
 pub const RECORD_BYTES: usize = 128;
 pub const HEADER: [u8; 16] = *b"ODPCSRC\0\x01\0\0\0\x80\0\0\0";
+pub const FORMAT_HEADER: [u8; 16] = *b"ODPCSRC\0\x02\0\0\0\x80\0\0\0";
+/// Same record layout as the decoded index, with a separate hash domain and
+/// only records that cover the entire decoded request.
+pub const PACKED_HEADER: [u8; 16] = *b"ODPCPKD\0\x01\0\0\0\x80\0\0\0";
+/// Version 2 adds the encoded byte count and codec to each packed record.
+pub const PACKED_SHAPED_HEADER: [u8; 16] = *b"ODPCPKD\0\x02\0\0\0\x88\0\0\0";
+pub const PACKED_FORMAT_HEADER: [u8; 16] = *b"ODPCPKD\0\x03\0\0\0\x88\0\0\0";
+pub const PACKED_SHAPED_BYTES: usize = RECORD_BYTES + 8;
+pub const PACKED_HASH_DOMAIN: &[u8] = b"OceanDrive-packed-source-v1\0";
+pub const SORTED_HEADER: [u8; 16] = *b"ODPCSRC\0\x03\0\0\0\x80\0\0\0";
+pub const SORTED_PACKED_HEADER: [u8; 16] = *b"ODPCPKD\0\x04\0\0\0\x80\0\0\0";
+/// Version 5 permits multiple records to supply one packed chunk.
+pub const SEGMENTED_PACKED_HEADER: [u8; 16] = *b"ODPCPKD\0\x05\0\0\0\x80\0\0\0";
+pub const SORTED_PACKED_PREFIX: usize = 32;
+pub const MAX_SORTED_INDEX: u64 = 512 << 20;
+pub const MAX_CHUNK_BYTES: usize = 4 << 20;
+pub const MAX_TILED_BYTES: usize = 64 << 20;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The last layout word is reserved in legacy files and stores the declared
+/// DXGI format in the format-aware index. The tiled content key is unchanged.
+pub fn format_identity(mut identity: [u8; 44], format: u32) -> [u8; 44] {
+    identity[40..44].copy_from_slice(&format.to_le_bytes());
+    identity
+}
+
+pub fn declared_format(identity: &[u8; 44]) -> Option<u32> {
+    let format = u32::from_le_bytes(identity[40..44].try_into().unwrap());
+    (format != 0).then_some(format)
+}
+
+pub fn valid_format(identity: &[u8; 44]) -> bool {
+    let element = u32::from_le_bytes(identity[24..28].try_into().unwrap());
+    let block = u32::from_le_bytes(identity[28..32].try_into().unwrap());
+    declared_format(identity).and_then(super::geometry) == Some((element, block))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedShape {
+    pub encoded: u32,
+    pub codec: u8,
+}
+
+impl PackedShape {
+    pub fn encode(self) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&self.encoded.to_le_bytes());
+        bytes[4] = self.codec;
+        bytes
+    }
+
+    pub fn decode(bytes: [u8; 8]) -> Option<Self> {
+        let encoded = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let codec = bytes[4];
+        (encoded != 0 && matches!(codec, 1 | 2 | 6 | 8 | 10 | 12 | 14)
+            && bytes[5..] == [0; 3]).then_some(Self { encoded, codec })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C)]
 pub struct Segment {
     pub chunk_hash: [u8; 32],
     pub chunk_bytes: u32,
@@ -17,6 +75,38 @@ pub struct Segment {
     pub identity: [u8; 44],
     pub converted_key: [u8; 32],
 }
+
+const _: () = assert!(std::mem::size_of::<Segment>() == RECORD_BYTES);
+
+/// Packed-source admission key, stored after the sorted segments. A separate
+/// table keeps all segments contiguous so they can be borrowed from a mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C)]
+pub struct PackedChunkShape {
+    pub decoded: u32,
+    pub encoded: u32,
+    pub codec: u32,
+}
+
+impl PackedChunkShape {
+    pub const BYTES: usize = 12;
+
+    pub fn encode(self) -> [u8; Self::BYTES] {
+        let mut bytes = [0; Self::BYTES];
+        bytes[..4].copy_from_slice(&self.decoded.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.encoded.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.codec.to_le_bytes());
+        bytes
+    }
+
+    pub fn valid(self) -> bool {
+        (1..=MAX_CHUNK_BYTES as u32).contains(&self.decoded)
+            && (1..=MAX_CHUNK_BYTES as u32).contains(&self.encoded)
+            && matches!(self.codec, 1 | 2 | 6 | 8 | 10 | 12 | 14)
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<PackedChunkShape>() == PackedChunkShape::BYTES);
 
 impl Segment {
     pub fn encode(&self) -> [u8; RECORD_BYTES] {
@@ -39,11 +129,13 @@ impl Segment {
             bytes: word(44), tiled_bytes: word(48), identity: bytes[52..96].try_into().unwrap(),
             converted_key: bytes[96..].try_into().unwrap(),
         };
-        if segment.bytes == 0 || segment.chunk_offset.checked_add(segment.bytes)? > segment.chunk_bytes
-            || segment.texture_offset.checked_add(segment.bytes)? > segment.tiled_bytes {
-            return None;
-        }
-        Some(segment)
+        segment.valid().then_some(segment)
+    }
+
+    pub fn valid(&self) -> bool {
+        self.bytes != 0
+            && self.chunk_offset.checked_add(self.bytes).is_some_and(|end| end <= self.chunk_bytes)
+            && self.texture_offset.checked_add(self.bytes).is_some_and(|end| end <= self.tiled_bytes)
     }
 }
 

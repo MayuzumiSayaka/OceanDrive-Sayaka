@@ -10,7 +10,8 @@
 //! 2. The title pipelines a run drew or dispatched with are listed by a key
 //!    known when the title creates them (their shader containers and
 //!    graphics state); the next run hands those to the workers at
-//!    creation, during loading.
+//!    creation, during loading. A separate bounded first-request journal keeps
+//!    their order and saves independently of the large driver library.
 //!
 //! Library calls overlap: the host documents the library as safe to use
 //! from several threads ("The pipeline library is thread-safe to use, and
@@ -47,10 +48,12 @@
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `VICTORY_LIBRARY_HANDLE=0`: closed, as before.
 
+mod first_use;
+mod warm_blobs;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -60,7 +63,16 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
+    let _ = first_uses();
 }
+
+pub(super) fn export_warm_blobs(dir: &std::path::Path) -> std::io::Result<()> { warm_blobs::export(dir) }
+
+pub(super) fn prepare_warm_blob_catalog() { warm_blobs::prepare_catalog(); }
+
+pub(super) fn benchmark_warm_blobs() { warm_blobs::benchmark_line(); }
+
+pub(super) fn take_warm_blob_activity() -> [u64; 3] { warm_blobs::take_activity() }
 
 /// The folder the library is kept in.
 pub(super) fn folder() -> Option<PathBuf> {
@@ -488,6 +500,13 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
+
+pub(super) fn first_use_order(dir: &std::path::Path) -> std::collections::HashMap<std::sync::Arc<str>, Option<u32>> {
+    first_use::read_order(&dir.join(EARLY_FILE)).unwrap_or_else(|error| {
+        tracing::warn!(%error, "pipeline first-use order unavailable");
+        Default::default()
+    })
+}
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
@@ -577,7 +596,11 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
 /// A pipeline's name in the library: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    let parts = [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]);
+    binary_name(kind, root, code, state.as_bytes())
+}
+
+pub(super) fn binary_name(kind: &str, root: &[u8], code: &[&[u8]], state: &[u8]) -> String {
+    let parts = [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state]);
     // One contiguous input lets BLAKE3 hash multiple short shader chunks in
     // parallel. Keep the original streaming path for large pipeline descriptions.
     let size = parts.clone().try_fold(0usize, |n, p| n.checked_add(8)?.checked_add(p.len()));
@@ -602,64 +625,152 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
-    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn(D3D12_CACHED_PIPELINE_STATE) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let wide = HSTRING::from(name);
+    pipeline_named(Names { exact: name, legacy: None }, load, create)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Names<'a> {
+    pub exact: &'a str,
+    pub legacy: Option<&'a dyn Fn() -> String>,
+}
+
+pub(super) fn pipeline_named(
+    names: Names<'_>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn(D3D12_CACHED_PIPELINE_STATE) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let name = names.exact;
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return warm_blobs::create(name, create);
     };
     let began = std::time::Instant::now();
-    let loaded = {
+    let build = {
         let _all = one_call();
         let _one = same_name(name);
-        let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
-    };
-    // The load read the library's file (see `trim`).
-    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-    TRIMMED.store(false, Ordering::Relaxed);
-    let refused = match loaded {
-        Ok(pso) => {
-            LOADED.fetch_add(1, Ordering::Relaxed);
-            crate::host::trail(|| {
-                let label = LABEL.with(|l| l.borrow().clone());
-                format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
-            });
-            return Ok(pso);
+        if let Some(build) = pending_build(name) {
+            SHARED_BUILDS.fetch_add(1, Ordering::Relaxed);
+            build
+        } else {
+            let loaded = {
+                let wide = HSTRING::from(name);
+                let _call = call("load", name);
+                load(&library.library, PCWSTR(wide.as_ptr()))
+            };
+            // The load read the library's file (see `trim`).
+            LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+            TRIMMED.store(false, Ordering::Relaxed);
+            match loaded {
+                Ok(pso) => {
+                    drop(_one);
+                    drop(_all);
+                    LOADED.fetch_add(1, Ordering::Relaxed);
+                    crate::host::trail(|| {
+                        let label = LABEL.with(|l| l.borrow().clone());
+                        format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
+                    });
+                    return Ok(pso);
+                }
+                Err(refused) => ColdPipeline::begin(name, refused),
+            }
         }
-        Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
-    let pso = {
+    // Only callers of this description share the result; unrelated names
+    // still reach the driver independently, outside the library locks.
+    let pso = build.result.get_or_init(|| {
+        if let Some(legacy) = names.legacy {
+            let legacy = legacy();
+            let _all = one_call();
+            let _one = same_name(&legacy);
+            let wide = HSTRING::from(legacy.as_str());
+            let _call = call("load", &legacy);
+            // The driver compares the full descriptor for this older key.
+            if let Ok(pso) = load(&library.library, PCWSTR(wide.as_ptr())) {
+                build.store_queued.store(true, Ordering::Relaxed);
+                LOADED.fetch_add(1, Ordering::Relaxed);
+                LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+                TRIMMED.store(false, Ordering::Relaxed);
+                return Ok(pso);
+            }
+        }
         let _call = call("make", name);
-        create()?
-    };
-    MADE.fetch_add(1, Ordering::Relaxed);
-    crate::host::trail(|| {
-        let label = LABEL.with(|l| l.borrow().clone());
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
-    });
+        let pso = warm_blobs::create(name, create)?;
+        MADE.fetch_add(1, Ordering::Relaxed);
+        crate::host::trail(|| {
+            let label = LABEL.with(|l| l.borrow().clone());
+            format!(
+                "pipeline library: made {label} in {:.1} ms (the library did not load it: {})",
+                began.elapsed().as_secs_f64() * 1e3, build.refused,
+            )
+        });
+        Ok(pso)
+    }).as_ref().map_err(Clone::clone)?;
     // The draw can use the pipeline before its cache entry is stored. In
     // particular, a library serialization must not hold its compiler here.
-    if let Some(writer) = writer() {
-        if writer.try_send(Write::Store(name.to_owned(), pso.clone())).is_err() {
+    if !build.store_queued.swap(true, Ordering::Relaxed) && let Some(writer) = writer() {
+        if writer.try_send(Write::Store(build.clone())).is_err() {
             static MISSED: AtomicU64 = AtomicU64::new(0);
             let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() { tracing::warn!(n, "pipeline cache writer behind; pipelines remain usable"); }
         }
     }
-    Ok(pso)
+    Ok(pso.clone())
+}
+
+struct ColdPipeline {
+    name: Arc<str>,
+    refused: windows::core::Error,
+    result: OnceLock<windows::core::Result<ID3D12PipelineState>>,
+    store_queued: AtomicBool,
+}
+
+type ColdPipelines = std::collections::HashMap<Arc<str>, std::sync::Weak<ColdPipeline>>;
+static COLD: std::sync::LazyLock<Mutex<ColdPipelines>> = std::sync::LazyLock::new(Mutex::default);
+static SHARED_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+#[test]
+fn cold_build_registration_follows_callers_and_the_writer() {
+    const NAME: &str = "cold build ownership fixture";
+    let first = ColdPipeline::begin(NAME, windows::core::Error::empty());
+    let writer = pending_build(NAME).unwrap();
+    assert!(Arc::ptr_eq(&first, &writer));
+    drop(first);
+    assert!(Arc::ptr_eq(&writer, &pending_build(NAME).unwrap()));
+    drop(writer);
+    assert!(pending_build(NAME).is_none());
+}
+
+fn pending_build(name: &str) -> Option<Arc<ColdPipeline>> {
+    COLD.lock().unwrap_or_else(|e| e.into_inner()).get(name)?.upgrade()
+}
+
+impl ColdPipeline {
+    /// A name's load lock serializes initial misses through registration.
+    fn begin(name: &str, refused: windows::core::Error) -> Arc<Self> {
+        let name: Arc<str> = Arc::from(name);
+        let build = Arc::new(Self { name: name.clone(), refused, result: OnceLock::new(), store_queued: AtomicBool::new(false) });
+        COLD.lock().unwrap_or_else(|e| e.into_inner()).insert(name, Arc::downgrade(&build));
+        build
+    }
+}
+
+impl Drop for ColdPipeline {
+    fn drop(&mut self) {
+        let mut builds = COLD.lock().unwrap_or_else(|e| e.into_inner());
+        if builds.get(&self.name).is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self)) {
+            builds.remove(&self.name);
+        }
+    }
 }
 
 // All stores and saves run on this thread. The bounded queue never makes
 // a compiler wait for disk I/O; an overflow only loses a cache entry.
 enum Write {
-    Store(String, ID3D12PipelineState),
+    Store(Arc<ColdPipeline>),
     Save(Option<std::sync::mpsc::Sender<()>>),
 }
 
@@ -672,14 +783,16 @@ fn writer() -> Option<&'static std::sync::mpsc::SyncSender<Write>> {
         std::thread::Builder::new().name("ocean-drive-pipeline-store".into()).spawn(move || {
             for job in rx {
                 match job {
-                    Write::Store(name, pso) => {
+                    Write::Store(build) => {
                         if let Some(library) = library() {
+                            let name = &build.name;
+                            let pso = build.result.get().unwrap().as_ref().unwrap();
                             let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
                             let _all = one_call();
                             let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-                            let _call = call("store", &name);
+                            let _call = call("store", name);
                             // SAFETY: the queued COM reference owns the live pipeline.
-                            if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+                            if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
                                 library.added.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -738,6 +851,9 @@ pub(crate) fn save_while_busy() {
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
 pub(crate) fn save(now: bool) {
+    if now && let Some(uses) = first_uses() && let Err(error) = uses.flush() {
+        tracing::warn!(%error, "pipeline first-use journal shutdown flush failed");
+    }
     let Some(writer) = writer() else { return };
     if now {
         // End of run: store every earlier entry before saving the library.
@@ -779,7 +895,7 @@ fn save_inner(now: bool) {
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        if !SLOW_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;
         }
         if added == 0 {
@@ -798,9 +914,6 @@ fn save_inner(now: bool) {
             size
         }
     };
-    // Through `used`: a process that asked for none yet (`victory shaders`)
-    // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
@@ -818,16 +931,16 @@ fn save_inner(now: bool) {
     }
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = library_written
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()));
     match written {
         Ok(()) => tracing::info!(
             bytes,
-            early = used.len(),
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
+            shared_builds = SHARED_BUILDS.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             startup_reused = super::make::startup_hits(),
+            live_reused = super::make::live_hits(),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -927,37 +1040,32 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     if ms > *known {
         *known = ms;
         // With the next save of the early list.
-        USED_CHANGED.store(true, Ordering::Relaxed);
+        SLOW_CHANGED.store(true, Ordering::Relaxed);
     }
 }
 
-/// Title pipeline keys requested by draws or dispatches (this run and the last).
-static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+static SLOW_CHANGED: AtomicBool = AtomicBool::new(false);
+static UNPERSISTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-/// Whether no title pipeline was listed to start early when the list was
-/// first read: a first start, or the first after the cache was emptied.
-static COLD: OnceLock<bool> = OnceLock::new();
-
-/// A first start ([`COLD`]): every pipeline a place draws with is made when
+/// A first start: every pipeline a place draws with is made when
 /// a draw first wants it.
 pub(crate) fn cold_start() -> bool {
-    COLD.get().copied().unwrap_or(false)
+    first_uses().map_or(DIR.get().is_some(), |uses| uses.cold)
 }
 
-fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
-    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
-    if used.is_none() {
-        let listed = DIR
-            .get()
-            .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
-            .unwrap_or_default();
-        let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
-        tracing::info!(pipelines = set.len(), "title pipelines to start early");
-        let _ = COLD.set(set.is_empty());
-        *used = Some(set);
+fn first_uses() -> Option<&'static first_use::Store> {
+    static USES: OnceLock<Option<first_use::Store>> = OnceLock::new();
+    let dir = DIR.get()?;
+    USES.get_or_init(|| first_use::Store::open(dir.join(EARLY_FILE))
+        .inspect_err(|error| tracing::warn!(%error, "pipeline first-use journal unavailable")).ok()).as_ref()
+}
+
+pub(super) fn first_use_priority(key: &str, legacy: &str) -> (bool, u32) {
+    if let Some(uses) = first_uses() { uses.priority(key, legacy) }
+    else {
+        let known = UNPERSISTED.lock().unwrap_or_else(|e| e.into_inner());
+        (known.as_ref().is_some_and(|set| set.contains(key) || set.contains(legacy)), u32::MAX)
     }
-    used
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
@@ -970,15 +1078,17 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
     }
-    used().as_ref().is_some_and(|s| s.contains(key))
+    if let Some(uses) = first_uses() { uses.contains(key) }
+    else { UNPERSISTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(key)) }
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
-    let mut used = used();
-    let set = used.get_or_insert_with(HashSet::new);
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
-        USED_CHANGED.store(true, Ordering::Relaxed);
+    if let Some(uses) = first_uses() { uses.note(key); }
+    else {
+        let mut known = UNPERSISTED.lock().unwrap_or_else(|e| e.into_inner());
+        let known = known.get_or_insert_with(HashSet::new);
+        if known.len() < EARLY_MAX { known.insert(key.to_owned()); }
     }
 }
 
@@ -1027,7 +1137,7 @@ mod tests {
                     looked.set(true);
                     Err(windows::core::Error::empty())
                 },
-                || Err(windows::core::Error::empty()),
+                |_| Err(windows::core::Error::empty()),
             );
             assert!(made.is_err());
             assert!(!looked.get(), "the library was asked");

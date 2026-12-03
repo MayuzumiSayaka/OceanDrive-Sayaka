@@ -1,5 +1,4 @@
-//! Command signatures: the record layout of indirect execution. Kept for
-//! translating it later.
+//! Command signatures: immutable record layouts and their Windows equivalents.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::object::{
@@ -32,9 +31,56 @@ pub(crate) struct Desc {
 struct Signature {
     object: Object,
     stride: u32,
-    arguments: Vec<[u32; 4]>,
+    arguments: Arguments,
     #[cfg(windows)]
-    single: std::sync::OnceLock<&'static crate::draw::NativeIndirectSignature>,
+    native: Option<NativeLayout>,
+}
+
+enum Arguments {
+    Empty,
+    Single([u32; 4]),
+    Multiple(Box<[[u32; 4]]>),
+}
+
+impl Arguments {
+    fn as_slice(&self) -> &[[u32; 4]] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(argument) => std::slice::from_ref(argument),
+            Self::Multiple(arguments) => arguments,
+        }
+    }
+}
+
+#[cfg(windows)]
+struct NativeLayout {
+    kind: u32,
+    windows: std::sync::OnceLock<&'static crate::draw::NativeIndirectSignature>,
+    padded: Option<std::sync::Arc<crate::draw::NativeIndirectSignature>>,
+}
+
+#[cfg(windows)]
+impl NativeLayout {
+    fn new(arguments: &[[u32; 4]], stride: u32) -> Option<Self> {
+        let [[kind, ..]] = arguments else { return None };
+        let kind = execution_kind(*kind);
+        crate::indirect::ClampLayout::new(kind, stride)?;
+        Some(Self { kind, windows: std::sync::OnceLock::new(), padded: None })
+    }
+
+    fn prepare(&self, stride: u32) -> Option<&'static crate::draw::NativeIndirectSignature> {
+        if let Some(&prepared) = self.windows.get() {
+            return Some(prepared);
+        }
+        let prepared = crate::draw::native_signature(self.kind, stride)?;
+        let _ = self.windows.set(prepared);
+        Some(prepared)
+    }
+
+    fn cached(&self) -> Option<crate::draw::NativeSignature> {
+        self.windows.get().map(|&signature| crate::draw::NativeSignature::Common(signature))
+            .or_else(|| self.padded.as_ref().map(|signature| crate::draw::NativeSignature::Padded(signature.clone())))
+    }
 }
 
 /// Device method.
@@ -53,18 +99,33 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     }
     let arguments = if desc.count == 0 {
-        Vec::new()
+        &[][..]
     } else {
         // SAFETY: the title passes `count` argument descriptions.
-        unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }.to_vec()
+        unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }
     };
     tracing::debug!(stride = desc.stride, ?arguments, "command signature");
+    #[cfg(windows)]
+    let mut native = NativeLayout::new(arguments, desc.stride);
+    #[cfg(windows)]
+    if crate::indirect::prepare_enabled() && let Some(native) = &mut native {
+        if crate::draw::padded_stride(desc.stride) {
+            native.padded = crate::draw::padded_signature(native.kind, desc.stride);
+        } else {
+            let _ = native.prepare(desc.stride);
+        }
+    }
+    let arguments = match arguments {
+        [] => Arguments::Empty,
+        [argument] => Arguments::Single(*argument),
+        arguments => Arguments::Multiple(arguments.into()),
+    };
     let signature = Box::new(Signature {
         object: Object::new(&FUNCTIONS),
         stride: desc.stride,
         arguments,
         #[cfg(windows)]
-        single: std::sync::OnceLock::new(),
+        native,
     });
     object::hand_out(COMMAND_SIGNATURE, signature, iid, &SIGNATURE_IIDS, out)
 }
@@ -77,13 +138,28 @@ pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
     }
     // SAFETY: the title passes one of our signatures.
     let s = unsafe { &*this.cast::<Signature>() };
-    Some((s.stride, &s.arguments))
+    Some((s.stride, s.arguments.as_slice()))
+}
+
+#[cfg(windows)]
+pub(crate) fn native_graphics_layout(this: This) -> Option<(u32, u32)> {
+    // SAFETY: the caller passes one of our signatures or null.
+    let s = unsafe { this.cast::<Signature>().as_ref()? };
+    let layout = s.native.as_ref()?;
+    (layout.kind != 2).then_some((layout.kind, s.stride))
+}
+
+#[cfg(windows)]
+pub(crate) fn cached_native(this: This) -> Option<crate::draw::NativeSignature> {
+    // SAFETY: the caller passes one of our signatures or null.
+    let s = unsafe { this.cast::<Signature>().as_ref()? };
+    s.native.as_ref()?.cached()
 }
 
 /// Lowers a verified single-record graphics signature once. Windows
 /// signatures are shared by layout and outlive queued commands.
 #[cfg(windows)]
-pub(crate) fn graphics(this: This) -> Option<&'static crate::draw::NativeIndirectSignature> {
+pub(crate) fn graphics(this: This) -> Option<crate::draw::NativeSignature> {
     prepared(this, false)
 }
 
@@ -93,27 +169,17 @@ pub(crate) fn execution_kind(kind: u32) -> u32 {
 }
 
 #[cfg(windows)]
-pub(crate) fn single_record(this: This) -> Option<&'static crate::draw::NativeIndirectSignature> {
+pub(crate) fn single_record(this: This) -> Option<crate::draw::NativeSignature> {
     prepared(this, true)
 }
 
 #[cfg(windows)]
-fn prepared(this: This, compute: bool) -> Option<&'static crate::draw::NativeIndirectSignature> {
+fn prepared(this: This, compute: bool) -> Option<crate::draw::NativeSignature> {
     // SAFETY: the title passes one of our signatures.
     let s = unsafe { this.cast::<Signature>().as_ref()? };
-    if let Some(&prepared) = s.single.get() {
-        return (compute || prepared.kind != 2).then_some(prepared);
-    }
-    let [[kind, ..]] = s.arguments.as_slice() else {
-        return None;
-    };
-    let kind = execution_kind(*kind);
-    if !compute && kind == 2 || s.stride < crate::indirect::min_stride(kind)? || !s.stride.is_multiple_of(4) {
-        return None;
-    }
-    let prepared = crate::draw::native_signature(kind, s.stride)?;
-    let _ = s.single.set(prepared);
-    Some(prepared)
+    let layout = s.native.as_ref()?;
+    if !compute && layout.kind == 2 { return None; }
+    layout.cached().or_else(|| layout.prepare(s.stride).map(crate::draw::NativeSignature::Common))
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -150,10 +216,12 @@ mod tests {
         let mut title = null;
         assert_eq!(create(null, &desc, null, &SIGNATURE_IIDS[0], &mut title), S_OK);
         let prepared = graphics(title).expect("Windows indexed draw signature");
-        assert!(std::ptr::eq(prepared, graphics(title).unwrap()));
+        assert_eq!(native_graphics_layout(title), Some((1, 20)));
+        assert!(std::ptr::eq(&*prepared, &*cached_native(title).unwrap()));
+        assert!(std::ptr::eq(&*prepared, &*graphics(title).unwrap()));
         assert_eq!(release(title), 0);
-        assert_eq!((prepared.kind, prepared.stride), (1, 20));
-        assert!(std::ptr::eq(prepared, crate::draw::native_signature(1, 20).unwrap()));
+        assert_eq!((prepared.layout.kind, prepared.layout.stride), (1, 20));
+        assert!(std::ptr::eq(&*prepared, crate::draw::native_signature(1, 20).unwrap()));
     }
 
     #[cfg(windows)]
@@ -181,11 +249,12 @@ mod tests {
         }
         let title = make(&[[105, 0, 0, 0]], 12);
         let prepared = single_record(title).expect("Windows dispatch signature");
-        assert_eq!((prepared.kind, prepared.stride), (2, 12));
-        assert!(std::ptr::eq(prepared, single_record(title).unwrap()));
+        assert!(native_graphics_layout(title).is_none());
+        assert_eq!((prepared.layout.kind, prepared.layout.stride), (2, 12));
+        assert!(std::ptr::eq(&*prepared, &*single_record(title).unwrap()));
         assert!(graphics(title).is_none());
         assert_eq!(release(title), 0);
-        assert!(std::ptr::eq(prepared, crate::draw::native_signature(2, 12).unwrap()));
+        assert!(std::ptr::eq(&*prepared, crate::draw::native_signature(2, 12).unwrap()));
     }
 
     #[test]

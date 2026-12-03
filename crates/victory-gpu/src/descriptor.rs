@@ -239,6 +239,16 @@ pub(crate) fn slots_in_use(shown: u32) -> Vec<String> {
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    mirror_as(handle, None, false);
+}
+
+#[cfg(windows)]
+fn mirror_copied(handle: u64) {
+    mirror_as(handle, None, true);
+}
+
+#[cfg(windows)]
+fn mirror_as(handle: u64, record: Option<[u32; 3]>, copied: bool) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -252,9 +262,14 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    let publish = |host: &host::HostHeap| {
+        if let Some(record) = record { host.mirror_created(index, handle, record); }
+        else if copied { host.mirror_copied(index, handle); }
+        else { host.mirror(index, handle, false); }
+    };
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror(index, handle, false);
+            publish(host);
         }
         return;
     }
@@ -264,7 +279,7 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                publish(host);
             }
         }
     }
@@ -279,7 +294,7 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
         return;
     }
     if count == 1 {
-        mirror(dst);
+        mirror_copied(dst);
         return;
     }
     let Some(len) = u64::from(count).checked_mul(step) else {
@@ -296,7 +311,7 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
     if dst < start || range_end > end || overlaps.next().is_some() {
         drop(heaps);
         for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+            mirror_copied(dst + i * step);
         }
         return;
     };
@@ -312,38 +327,26 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
     if heap_step != step || dst - start != u64::from(first) * step {
         drop(heaps);
         for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+            mirror_copied(dst + i * step);
         }
         return;
     }
+    let avail = heap.desc.count.saturating_sub(first).min(count);
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            for i in 0..count {
-                let index = first + i;
-                if index >= heap.desc.count {
-                    break;
-                }
-                host.mirror(index, dst + u64::from(i) * step, false);
-            }
+            host.mirror_copied_range(first, avail, dst, step);
         }
         return;
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => {
-            let avail = heap.desc.count.saturating_sub(first).min(count);
             pending.extend(first..first + avail);
         }
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                for i in 0..count {
-                    let index = first + i;
-                    if index >= heap.desc.count {
-                        break;
-                    }
-                    host.mirror(index, dst + u64::from(i) * step, false);
-                }
+                host.mirror_copied_range(first, avail, dst, step);
             }
         }
     }
@@ -568,6 +571,11 @@ pub(crate) fn sync_heaps() {
     let mut kinds = [0u64; 5];
     let mut short = 0u64;
     let mut wait: Vec<u32> = Vec::new();
+    let mut before = Vec::new();
+    let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
+    let mut parts = Vec::new();
+    let mut make = Vec::new();
+    let mut retry = Vec::new();
     let frame = crate::frame::current();
     let (pages_a_job, records_a_job) = sync_jobs();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -584,9 +592,11 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
+        if mirrored_count == 0 { continue; }
+        let mirrored_end = (start + u64::from(mirrored_count) * step) as usize;
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
-        let before = host.copied_before(frame);
+        host.copied_before(frame, &mut before);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
@@ -602,18 +612,33 @@ pub(crate) fn sync_heaps() {
         mirrored += before.len() as u64 - of_tables;
         kinds[4] += before.len() as u64 - of_tables;
         // Those of the changed pages, made together at the end.
-        let mut make: Vec<u32> = Vec::new();
+        make.clear();
         let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
+        // Observe the whole last tracked page once, to avoid leaving its
+        // discarded tail perpetually dirty. Only mirrored bytes get copied.
+        let tracked_end = mirrored_end.checked_next_multiple_of(crate::watch::PAGE)
+            .map_or(end as usize, |boundary| boundary.min(end as usize));
+        let taken = written.take(start as usize, tracked_end);
         spent[0] += since(began);
-        let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
+            let range_end = range_end.min(mirrored_end);
+            if range_from >= range_end { continue; }
+            let slots = changed_slots(range_from, range_end, start as usize, step, mirrored_count);
+            if let Some(previous) = runs.last_mut() && slots.start <= previous.end {
+                previous.end = previous.end.max(slots.end);
+            } else {
+                runs.push(slots);
             }
         }
+        if runs.is_empty() { continue; }
+        // Split on slot boundaries so a descriptor touching two dirty
+        // subpages is compared once, by exactly one worker.
+        let slots_a_part = crate::watch::PAGE as u64 / step;
+        parts.clear();
+        parts.extend(runs.drain(..).flat_map(|slots| {
+            let end = slots.end;
+            slots.step_by(slots_a_part as usize).map(move |first| (first, slots_a_part.min(end - first)))
+        }));
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -627,64 +652,48 @@ pub(crate) fn sync_heaps() {
             SYNC_SCRATCH.with(|scratch| {
                 let mut scratch = scratch.borrow_mut();
                 let SyncScratch { page_bytes, changed, bits } = &mut *scratch;
-                for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
-                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                    // A record that straddles the range's ends is left
-                    // to the range that holds its first byte.
-                    let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                    let lead = (start + first * step) as usize;
-                    let records: &[u8] = if in_place {
+                for &(first, count) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
+                    let from = (start + first * step) as usize;
+                    let to = from + (count * step) as usize;
+                    changed.clear();
+                    if in_place {
                         // Read where they are, each record once, and compared
                         // as it is read (`host::Copied::changes_in_place`).
-                        let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
-                        changed.clear();
                         // SAFETY: as below; title memory is read by a copy that
                         // fails where a page is not there.
                         let whole =
-                            unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, bits, changed) };
+                            unsafe { copied.changes_in_place(first as u32, from as *const u8, count as usize, bits, changed) };
                         out.pages += 1;
                         out.views += u64::from(crate::watch::guarded(from, to));
                         out.bytes += (to - from) as u64;
                         out.looked += count;
                         out.short += u64::from(!whole);
-                        // What was read of the changed records is in the records
-                        // last seen now.
-                        // SAFETY: this part's records alone, which nothing else
-                        // writes meanwhile.
-                        unsafe { copied.seen(first as u32, count as usize) }
+                        if !whole { out.retry.push((from, to)); }
                     } else {
                         // The page's records are read through the kernel, into a
                         // copy: a page the title unmaps meanwhile fails the read
                         // where 2,048 reads in place would fault.
                         page_bytes.resize(to - from, 0);
                         if !crate::host::read_into(from as *const u8, page_bytes) {
+                            out.retry.push((from, to));
                             continue;
                         }
                         out.pages += 1;
                         out.views += u64::from(crate::watch::guarded(from, to));
                         out.bytes += (to - from) as u64;
-                        let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
-                            continue;
-                        };
-                        let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
                         out.looked += count;
                         // Only the records that are not the ones last seen
                         // there (`host::Copied::changes`).
-                        changed.clear();
                         // SAFETY: the parts are ranges of the heap apart from one
                         // another, and only records that lie whole in one are its.
-                        unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
-                        records
-                    };
+                        unsafe { copied.changes(first as u32, page_bytes, changed) };
+                    }
+                    // SAFETY: every cached word in this part belongs to this
+                    // worker, including the slots reported by the comparison.
+                    let records = unsafe { copied.seen(first as u32, count as usize) };
                     for &index in changed.iter() {
-                        let at = (u64::from(index) - first) as usize * step as usize;
-                        let word = |n: usize| {
-                            records
-                                .get(at + 4 * n..at + 4 * n + 4)
-                                .and_then(|b| b.try_into().ok())
-                                .map_or(0, u32::from_le_bytes)
-                        };
-                        if !samplers && word(0) == VIEW_TAG {
+                        let [tag, _, generation] = records[(u64::from(index) - first) as usize];
+                        if !samplers && tag == VIEW_TAG {
                             // A draw's own table: the draw makes what it
                             // reads of it (`draw.rs` `tables`).
                             if policy.tabled(index) {
@@ -695,7 +704,7 @@ pub(crate) fn sync_heaps() {
                             // slot from this anyway, they wait for a draw
                             // or a pass: noted some frames on, unless a
                             // draw's table turns out to hold them.
-                            if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && policy.waits() {
+                            if matches!(generation >> KIND_SHIFT, CONSTANT | PLACED) && policy.waits() {
                                 out.wait.push(index);
                                 continue;
                             }
@@ -703,16 +712,16 @@ pub(crate) fn sync_heaps() {
                         // No view, in a slot that shows none: nothing to make or
                         // unmake (32,000 of 41,000 a frame on the water, run
                         // b2-water).
-                        if word(0) != VIEW_TAG && host.shows_none(index) {
+                        if tag != VIEW_TAG && host.shows_none(index) {
                             out.nothing += 1;
                             continue;
                         }
                         out.make.push(index);
                         out.kinds[if samplers {
                             3
-                        } else if word(0) != VIEW_TAG {
+                        } else if tag != VIEW_TAG {
                             0
-                        } else if word(2) >> KIND_SHIFT == 0 {
+                        } else if generation >> KIND_SHIFT == 0 {
                             1
                         } else {
                             2
@@ -723,6 +732,7 @@ pub(crate) fn sync_heaps() {
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         drop(copied);
+        retry.clear();
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
             pages += part.pages;
@@ -736,10 +746,12 @@ pub(crate) fn sync_heaps() {
             mirrored += part.make.len() as u64;
             wait.append(&mut part.wait);
             make.append(&mut part.make);
+            retry.append(&mut part.retry);
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
             }
         }
+        written.retry(&retry);
         spent[1] += since(began);
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
@@ -749,7 +761,8 @@ pub(crate) fn sync_heaps() {
         });
         spent[2] += since(began);
         if !wait.is_empty() {
-            host.copied_wait(frame, std::mem::take(&mut wait));
+            host.copied_wait(frame, &wait);
+            wait.clear();
         }
     }
     drop(heaps);
@@ -829,6 +842,7 @@ struct SyncPart {
     kinds: [u64; 5],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+    retry: Vec<(usize, usize)>,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -887,6 +901,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    host::produced_line(frames);
     let [twins, off16, null_srvs, null_uavs] = host::TWINS.each_ref().map(|count| count.swap(0, std::sync::atomic::Ordering::Relaxed));
     let recovered = host::READ_TWINS_OFF16.swap(0, std::sync::atomic::Ordering::Relaxed);
     if twins > 0 {
@@ -1122,13 +1137,19 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
     pub(crate) resource: This,
     desc: [u32; 6],
 }
+// SAFETY: the pointer is the title resource's identity. Descriptors can be
+// recorded and replayed on different threads; title command-list ownership
+// keeps the resource alive through execution, just as for the original slot.
+unsafe impl Send for RtvRecord {}
+// SAFETY: a copied record is immutable and uses the same resource lifetime.
+unsafe impl Sync for RtvRecord {}
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
@@ -1146,40 +1167,34 @@ impl RtvRecord {
     #[cfg(windows)]
     pub(crate) fn desc(
         &self,
+        format: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
         const TEXTURE_2D: u32 = 4;
-        self.host_desc(TEXTURE_2D)
+        self.host_desc(TEXTURE_2D, format)
     }
 
     /// The depth view description in the host's type (the same layout).
     #[cfg(windows)]
     pub(crate) fn depth_desc(
         &self,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
         const TEXTURE_2D: u32 = 3;
-        self.host_desc(TEXTURE_2D)
+        self.host_desc(TEXTURE_2D, Some(format))
     }
 
     /// The description words as a host type, the format as the host has it.
     /// Without one, a typeless host copy gets a 2D view (`dimension`) in
     /// the title's format, which the host needs spelled out.
     #[cfg(windows)]
-    fn host_desc<T>(&self, dimension: u32) -> Option<T> {
+    fn host_desc<T>(&self, dimension: u32, format: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>) -> Option<T> {
         assert!(size_of::<T>() <= size_of::<[u32; 6]>());
-        let mut words = if self.described != 0 {
-            self.desc
-        } else {
-            [
-                crate::resource::view_format(self.resource)?,
-                dimension,
-                0,
-                0,
-                0,
-                0,
-            ]
-        };
-        // A target or depth view: of a target, in its stand-in format.
-        words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
+        if self.described != 0 {
+            // SAFETY: the descriptor producer stored the host's field layout.
+            return Some(unsafe { (&raw const self.desc).cast::<T>().read_unaligned() });
+        }
+        let format = crate::resource::view_format_for(self.resource, format?)?;
+        let words = [crate::resource::target_format(format), dimension, 0, 0, 0, 0];
         // SAFETY: both host view descriptions are 24 bytes in this layout.
         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
     }
@@ -1192,33 +1207,36 @@ pub(crate) extern "system" fn create_rtv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    record_target_view(RTV_TAG, resource, desc, handle);
+}
+
+fn record_target_view(tag: u32, resource: This, desc: *const [u32; 6], handle: u64) {
     if handle == 0 {
         return;
     }
     // SAFETY: the title passes a description or null.
     let described = unsafe { desc.as_ref() };
-    let record = RtvRecord {
-        tag: RTV_TAG,
+    let mut record = RtvRecord {
+        tag,
         described: u32::from(described.is_some()),
         resource,
         desc: described.copied().unwrap_or_default(),
     };
+    if described.is_some() {
+        record.desc[0] = crate::resource::target_format(crate::resource::pc_format(record.desc[0]));
+    }
     // SAFETY: the handle is a descriptor slot, at least 112 bytes.
     unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
 }
 
 /// Device method: a depth view, recorded as render target views are.
 pub(crate) extern "system" fn create_dsv(
-    this: This,
+    _: This,
     resource: This,
     desc: *const [u32; 6],
     handle: u64,
 ) {
-    create_rtv(this, resource, desc, handle);
-    if handle != 0 {
-        // SAFETY: just written by `create_rtv`.
-        unsafe { (handle as *mut u32).write_unaligned(DSV_TAG) };
-    }
+    record_target_view(DSV_TAG, resource, desc, handle);
 }
 const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
@@ -1892,7 +1910,7 @@ fn record(handle: u64, view: View) {
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
-    mirror(handle);
+    mirror_as(handle, Some([VIEW_TAG, i, generation]), false);
 }
 
 /// The title released `resource`: the views naming it go stale.

@@ -1124,11 +1124,8 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             continue;
         }
         let (resource, state) = up.resources[i];
-        if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
-            return fail("an input could not be prepared");
-        }
         let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
-        let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
+        let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted, i != OUTPUT) else {
             return fail("a texture has no host copy");
         };
         if legal != wanted {

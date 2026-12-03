@@ -6,6 +6,7 @@
 //! rename is atomic within the directory, and the staging file is removed
 //! if publication fails.
 
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,7 +15,7 @@ static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 /// Writes `bytes` to `path` unless it is already there, using a staging file
 /// unique to this process and call.
 pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if identical(path, bytes).unwrap_or(false) {
         return Ok(());
     }
     let name = path
@@ -29,9 +30,21 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(&staging, bytes)?;
     if let Err(error) = std::fs::rename(&staging, path) {
         let _ = std::fs::remove_file(&staging);
-        return Err(error);
+        if !identical(path, bytes).unwrap_or(false) { return Err(error); }
     }
     Ok(())
+}
+
+fn identical(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    let mut existing = std::fs::File::open(path)?;
+    if existing.metadata()?.len() != bytes.len() as u64 { return Ok(false); }
+    let mut scratch = [0; 64 << 10];
+    for chunk in bytes.chunks(scratch.len()) {
+        let read = &mut scratch[..chunk.len()];
+        existing.read_exact(read)?;
+        if &*read != chunk { return Ok(false); }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

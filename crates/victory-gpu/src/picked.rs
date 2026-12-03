@@ -326,12 +326,20 @@ pub(crate) fn log(frames: f64) {
 
 /// Declared writes, per copy, and those of `picked`.
 pub(crate) fn with(mut back: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, picked: &[Range]) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if picked.is_empty() { return back; }
+    let mut slots = std::collections::HashMap::with_capacity(back.len() + picked.len());
+    for (slot, (copy, _)) in back.iter().enumerate() { slots.entry(copy.id()).or_insert(slot); }
     for (copy, at, len) in picked {
         let range = (*at, *at + *len);
-        match back.iter_mut().find(|b| Arc::ptr_eq(&b.0, copy)) {
-            Some((_, ranges)) if ranges.contains(&range) => {}
-            Some((_, ranges)) => ranges.push(range),
-            None => back.push((copy.clone(), vec![range])),
+        match slots.entry(copy.id()) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let ranges = &mut back[*entry.get()].1;
+                if !ranges.contains(&range) { ranges.push(range); }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(back.len());
+                back.push((copy.clone(), vec![range]));
+            }
         }
     }
     back

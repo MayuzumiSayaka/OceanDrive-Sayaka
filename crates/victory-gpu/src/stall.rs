@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Phase { Submit, Present, PresentSetup, PresentRecord, PresentApi, Meter, ListWait, Signal, SharedCut, CardCut, HostSubmit, AfterSend, TitleCopy, TitleMove, MappingWait, UploadFill, MaterializeSource, MaterializeDestination, MappingAcquire, AliasResolve, ReadDrain, CopyBytes, RemapAcquire, RemapHold }
-const NAMES: [&str; 24] = ["submit", "present", "present_setup", "present_record", "present_api", "meter", "list_wait", "signal", "shared_cut", "card_cut", "host_submit", "after_send", "title_copy", "title_move", "mapping_wait", "upload_fill", "materialize_source", "materialize_destination", "mapping_acquire", "alias_resolve", "read_drain", "copy_bytes", "remap_acquire", "remap_hold"];
+pub(crate) enum Phase { Submit, Present, PresentSetup, PresentRecord, PresentApi, Meter, ListWait, Signal, SharedCut, CardCut, HostSubmit, AfterSend, TitleCopy, TitleMove, MappingWait, UploadFill, MaterializeSource, MaterializeDestination, MappingAcquire, AliasResolve, ReadDrain, CopyBytes, RemapAcquire, RemapHold, MappedGeometryWait, CardCollect, CardHashSetup, CardPayload, CardRecord, Translate }
+const NAMES: [&str; 30] = ["submit", "present", "present_setup", "present_record", "present_api", "meter", "list_wait", "signal", "shared_cut", "card_cut", "host_submit", "after_send", "title_copy", "title_move", "mapping_wait", "upload_fill", "materialize_source", "materialize_destination", "mapping_acquire", "alias_resolve", "read_drain", "copy_bytes", "remap_acquire", "remap_hold", "mapped_geometry_wait", "card_collect", "card_hash_setup", "card_payload", "card_record", "translate"];
 // Calls, wall microseconds, CPU microseconds, maximum wall microseconds.
-static TIMES: [[AtomicU64; 4]; 24] = [const { [const { AtomicU64::new(0) }; 4] }; 24];
+static TIMES: [[AtomicU64; 4]; NAMES.len()] = [const { [const { AtomicU64::new(0) }; 4] }; NAMES.len()];
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STALL_BENCH").is_some_and(|v| v == "1"))
 }
@@ -48,6 +48,8 @@ impl Drop for Scope {
 
 pub(crate) fn line(frames: f64) {
     if !enabled() { return; }
+    crate::host::benchmark_memory_line();
+    crate::pipeline::benchmark_warm_blobs();
     for (name, counters) in NAMES.iter().zip(&TIMES) {
         let [calls, wall, cpu, longest] = counters.each_ref().map(|c| c.swap(0, Relaxed));
         tracing::info!(phase = *name, calls_per_frame = calls as f64 / frames,

@@ -273,31 +273,60 @@ fn decode_layout(bc: u8, bytes: usize) -> Result<(usize, &'static [u8], usize), 
     Ok((blocks, widths, per))
 }
 
-/// Peak owned decode scratch, excluding source, destination and shared tables.
-/// The lane records remain live while the 256-block history is constructed.
+/// Peak heap scratch, excluding source, destination and shared tables.
+/// The lane state and one block's symbols live on the stack.
 pub fn scratch_bytes(bc: u8, bytes: usize) -> Result<usize, Error> {
-    let (blocks, widths, per) = decode_layout(bc, bytes)?;
+    decode_layout(bc, bytes)?;
     let history = HISTORY * match bc {
         6 => std::mem::size_of::<(Bc6Ep, Bc6Ix)>(),
         7 => std::mem::size_of::<(Bc7Ep, Bc7Ix)>(),
         _ => std::mem::size_of::<Plain>(),
     };
-    blocks.checked_mul(widths.len() * per).and_then(|n| n.checked_add(history))
-        .ok_or(Error("decode scratch size overflow"))
+    Ok(history)
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
-/// lanes need are ignored, a stream that runs out is an error.
+/// lanes need are ignored. On error the destination can contain partial output.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    let (blocks, widths, per) = decode_layout(bc, dst.len())?;
-    let stride = widths.len() * per;
-    let block = dst.len() / blocks;
-    let mut records = vec![0u8; blocks * stride];
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
+    decode_from(bc, || next.next(), dst, tables)
+}
+
+/// As `decode`, pulling compressed bytes from a sequential producer.
+pub fn decode_from(
+    bc: u8,
+    next: impl FnMut() -> Option<u8>,
+    dst: &mut [u8],
+    tables: &Tables,
+) -> Result<(), Error> {
+    let bytes = dst.len();
+    decode_blocks::<false>(bc, next, bytes, 0, dst, tables)
+}
+
+/// Decode the complete stream, retaining only the requested output range.
+/// Earlier records still advance the history used by the requested blocks.
+pub fn decode_range_from(
+    bc: u8,
+    next: impl FnMut() -> Option<u8>,
+    decoded_bytes: usize,
+    offset: usize,
+    dst: &mut [u8],
+    tables: &Tables,
+) -> Result<(), Error> {
+    if !offset.checked_add(dst.len()).is_some_and(|end| end <= decoded_bytes) {
+        return Err(Error("requested range is outside the decoded data"));
+    }
+    decode_blocks::<true>(bc, next, decoded_bytes, offset, dst, tables)
+}
+
+fn decode_blocks<const RANGE: bool>(
+    bc: u8, mut next: impl FnMut() -> Option<u8>, bytes: usize, offset: usize, dst: &mut [u8], tables: &Tables,
+) -> Result<(), Error> {
+    let (blocks, widths, per) = decode_layout(bc, bytes)?;
+    let mut decoder = LaneDecoder::new(widths, per);
+    let records = |out: &mut [u8; 32]| decoder.record(tables, |_| next(), out);
+    let out = BlockOutput::<RANGE> { dst, blocks, block: bytes / blocks, offset };
     let t = tables;
     match bc {
         1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
@@ -306,6 +335,38 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
         6 => bc6(records, out, &t.bc6),
         _ => bc7(records, out, t),
+    }
+}
+
+struct BlockOutput<'a, const RANGE: bool> {
+    dst: &'a mut [u8],
+    blocks: usize,
+    block: usize,
+    offset: usize,
+}
+
+impl<const RANGE: bool> BlockOutput<'_, RANGE> {
+    #[inline]
+    fn write(&mut self, index: usize, pack: impl FnOnce(&mut [u8])) {
+        let start = index * self.block;
+        let end = start + self.block;
+        if !RANGE {
+            pack(&mut self.dst[start..end]);
+            return;
+        }
+        let from = start.max(self.offset);
+        let to = end.min(self.offset + self.dst.len());
+        if from >= to {
+            return;
+        }
+        let out = &mut self.dst[from - self.offset..to - self.offset];
+        if from == start && to == end {
+            pack(out);
+        } else {
+            let mut edge = [0; 16];
+            pack(&mut edge[..self.block]);
+            out.copy_from_slice(&edge[from - start..to - start]);
+        }
     }
 }
 
@@ -418,13 +479,73 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     b
 }
 
-/// Decodes `per` symbols per block on every lane into `records` (one record
-/// of `widths.len() * per` symbols per block), taking input from `fetch`
-/// (given the lane that takes the byte) in the order of the schedule: each
-/// round the lanes step in order and take at most 8 bytes between them.
-// shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
-// on one core); if texture streaming needs more, run the schedule only to
-// split the input per lane and decode the lanes apart.
+/// Keep the lane schedule across blocks, including bytes and symbols that
+/// were latched for the next block during this one's last round.
+struct LaneDecoder {
+    lanes: [Lane; 16],
+    count: usize,
+    per: usize,
+}
+
+impl LaneDecoder {
+    fn new(widths: &[u8], per: usize) -> Self {
+        let mut lanes = [Lane::default(); 16];
+        for (lane, &width) in lanes.iter_mut().zip(widths) {
+            lane.width = width;
+            lane.need = true;
+        }
+        Self { lanes, count: widths.len(), per }
+    }
+
+    /// Each round the lanes step in order and take at most eight input bytes.
+    fn record(
+        &mut self,
+        t: &Tables,
+        mut fetch: impl FnMut(usize) -> Option<u8>,
+        out: &mut [u8; 32],
+    ) -> Result<(), Error> {
+        let lanes = &mut self.lanes[..self.count];
+        let full = (1u32 << self.count) - 1;
+        let per = self.per;
+        let (mut pos, mut done, mut idle) = (0, 0u32, 0);
+        while pos < per {
+            let (mut taken, mut moved) = (0, false);
+            for (j, lane) in lanes.iter_mut().enumerate() {
+                let bit = 1 << j;
+                let before = taken;
+                if !lane.stalled {
+                    lane.step(t)?;
+                }
+                let waiting = lane.out.is_some() && done & bit != 0;
+                if lane.need && !waiting && taken < ROUND_BYTES {
+                    if let Some(b) = fetch(j) {
+                        lane.latch = Some(b);
+                        taken += 1;
+                    }
+                }
+                lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
+                if !lane.stalled && let Some(sym) = lane.out.take() {
+                    out[pos + j * per] = sym;
+                    done |= bit;
+                    moved = true;
+                }
+            }
+            if done == full {
+                pos += 1;
+                done = 0;
+                moved = true;
+            }
+            // A few rounds without either input or output mean no lane can proceed.
+            idle = if taken > 0 || moved { 0 } else { idle + 1 };
+            if idle > 3 {
+                return Err(Error("the stream ends early or is corrupt"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 fn lanes(
     t: &Tables,
     widths: &[u8],
@@ -433,57 +554,12 @@ fn lanes(
     mut fetch: impl FnMut(usize) -> Option<u8>,
     records: &mut [u8],
 ) -> Result<(), Error> {
-    let mut lanes = [Lane::default(); 16];
-    let lanes = &mut lanes[..widths.len()];
-    for (lane, &width) in lanes.iter_mut().zip(widths) {
-        lane.width = width;
-        lane.need = true;
-    }
+    let mut decoder = LaneDecoder::new(widths, per);
     let stride = widths.len() * per;
-    let full = (1u32 << widths.len()) - 1;
-    let (mut pos, mut done, mut idle) = (0, 0u32, 0);
-    // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
-    let mut at = 0;
-    while pos < blocks * per {
-        let (mut taken, mut moved) = (0, false);
-        for (j, lane) in lanes.iter_mut().enumerate() {
-            let bit = 1 << j;
-            let before = taken;
-            if !lane.stalled {
-                lane.step(t)?;
-            }
-            let waiting = lane.out.is_some() && done & bit != 0;
-            if lane.need && !waiting && taken < ROUND_BYTES {
-                // Past the end nothing arrives; in a valid stream only finished lanes ask there.
-                if let Some(b) = fetch(j) {
-                    lane.latch = Some(b);
-                    taken += 1;
-                }
-            }
-            lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
-            if !lane.stalled
-                && let Some(sym) = lane.out.take()
-            {
-                records[at + j * per] = sym;
-                done |= bit;
-                moved = true;
-            }
-        }
-        if done == full {
-            pos += 1;
-            at += if pos.is_multiple_of(per) {
-                stride - per + 1
-            } else {
-                1
-            };
-            done = 0;
-            moved = true;
-        }
-        // Nothing read and nothing delivered for a few rounds: no lane can go on.
-        idle = if taken > 0 || moved { 0 } else { idle + 1 };
-        if idle > 3 {
-            return Err(Error("the stream ends early or is corrupt"));
-        }
+    let mut record = [0; 32];
+    for out in records[..blocks * stride].chunks_exact_mut(stride) {
+        decoder.record(t, &mut fetch, &mut record)?;
+        out.copy_from_slice(&record[..stride]);
     }
     Ok(())
 }
@@ -545,9 +621,9 @@ const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
 const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
 const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 
-fn plain<'a>(
-    records: impl Iterator<Item = &'a [u8]>,
-    out: impl Iterator<Item = &'a mut [u8]>,
+fn plain<const RANGE: bool>(
+    mut records: impl FnMut(&mut [u8; 32]) -> Result<(), Error>,
+    mut out: BlockOutput<'_, RANGE>,
     dictionary: &[Plain],
     w: &Widths,
     residual: impl Fn(&[u8]) -> Plain,
@@ -555,7 +631,10 @@ fn plain<'a>(
 ) -> Result<(), Error> {
     let mut history = vec![Plain::default(); HISTORY];
     let zero = Plain::default();
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    let mut record = [0; 32];
+    for i in 0..out.blocks {
+        records(&mut record)?;
+        let s = &record[..];
         let (ep_ref, ix_ref) = references(s, w.paired);
         let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
         let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
@@ -567,7 +646,7 @@ fn plain<'a>(
             *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
         }
         history[i % HISTORY] = v;
-        pack(&v, block);
+        out.write(i, |block| pack(&v, block));
     }
     Ok(())
 }
@@ -785,14 +864,17 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
     p
 }
 
-fn bc7<'a>(
-    records: impl Iterator<Item = &'a [u8]>,
-    out: impl Iterator<Item = &'a mut [u8]>,
+fn bc7<const RANGE: bool>(
+    mut records: impl FnMut(&mut [u8; 32]) -> Result<(), Error>,
+    mut out: BlockOutput<'_, RANGE>,
     t: &Tables,
 ) -> Result<(), Error> {
     let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    let mut record = [0; 32];
+    for i in 0..out.blocks {
+        records(&mut record)?;
+        let s = &record[..];
         let (ep_ref, ix_ref) = references(s, true);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
@@ -870,7 +952,7 @@ fn bc7<'a>(
             }
         }
         history[i % HISTORY] = (ep, ix);
-        bc7_pack(&ep, &ix, prec, block);
+        out.write(i, |block| bc7_pack(&ep, &ix, prec, block));
     }
     Ok(())
 }
@@ -1085,9 +1167,9 @@ fn bc6_index_bits(mode: u8) -> u8 {
     }
 }
 
-fn bc6<'a>(
-    records: impl Iterator<Item = &'a [u8]>,
-    out: impl Iterator<Item = &'a mut [u8]>,
+fn bc6<const RANGE: bool>(
+    mut records: impl FnMut(&mut [u8; 32]) -> Result<(), Error>,
+    mut out: BlockOutput<'_, RANGE>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
     let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
@@ -1104,7 +1186,10 @@ fn bc6<'a>(
             acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
         })
     };
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    let mut record = [0; 32];
+    for i in 0..out.blocks {
+        records(&mut record)?;
+        let s = &record[..];
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
         if !(1..=14).contains(&mode) {
@@ -1159,32 +1244,34 @@ fn bc6<'a>(
             }
         }
         history[i % HISTORY] = (ep, ix);
-        // Fields: the working value has its top bit flipped.
-        let field = |k: usize, c: usize| {
-            let sh = if k == 0 { shift[0] } else { shift[1 + c] };
-            u64::from((ep.e[k][c] ^ 0x8000) >> sh)
-        };
-        let mut w = Bits::default();
-        let (code, n) = BC6_CODE[usize::from(mode)];
-        w.put(code, n);
-        let part = s[31] & 31;
-        for run in BC6_LAYOUT[usize::from(mode)] {
-            if run.ch == 3 {
-                w.put(part.into(), 5);
-            } else {
-                w.put(
-                    field(run.ep.into(), run.ch.into()) >> run.first,
-                    run.len.into(),
-                );
+        out.write(i, |block| {
+            // Fields: the working value has its top bit flipped.
+            let field = |k: usize, c: usize| {
+                let sh = if k == 0 { shift[0] } else { shift[1 + c] };
+                u64::from((ep.e[k][c] ^ 0x8000) >> sh)
+            };
+            let mut w = Bits::default();
+            let (code, n) = BC6_CODE[usize::from(mode)];
+            w.put(code, n);
+            let part = s[31] & 31;
+            for run in BC6_LAYOUT[usize::from(mode)] {
+                if run.ch == 3 {
+                    w.put(part.into(), 5);
+                } else {
+                    w.put(
+                        field(run.ep.into(), run.ch.into()) >> run.first,
+                        run.len.into(),
+                    );
+                }
             }
-        }
-        let anchor = if two { ANCHOR2[usize::from(part)] } else { 0 };
-        for (p, &v) in ix.ix.iter().enumerate() {
-            let short = p == 0 || p == usize::from(anchor);
-            let v = (v as u16).wrapping_add(1 << (bits - 1));
-            w.put(v.into(), u32::from(bits) - u32::from(short));
-        }
-        block.copy_from_slice(&w.v.to_le_bytes());
+            let anchor = if two { ANCHOR2[usize::from(part)] } else { 0 };
+            for (p, &v) in ix.ix.iter().enumerate() {
+                let short = p == 0 || p == usize::from(anchor);
+                let v = (v as u16).wrapping_add(1 << (bits - 1));
+                w.put(v.into(), u32::from(bits) - u32::from(short));
+            }
+            block.copy_from_slice(&w.v.to_le_bytes());
+        });
     }
     Ok(())
 }
@@ -1192,17 +1279,16 @@ fn bc6<'a>(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn scratch_budget_covers_records_and_live_history_for_every_format() {
-        for (bc, block, stride, history) in [(1, 8, 12, 40), (3, 16, 24, 40),
-            (4, 8, 12, 40), (5, 16, 24, 40), (6, 16, 32, 58), (7, 16, 32, 116)] {
+    fn scratch_budget_is_bounded_by_history_for_every_format() {
+        for (bc, block, history) in [(1, 8, 40), (3, 16, 40),
+            (4, 8, 40), (5, 16, 40), (6, 16, 58), (7, 16, 116)] {
             for blocks in [1, 2, 256, 4096] {
-                assert_eq!(super::scratch_bytes(bc, block * blocks).unwrap(), stride * blocks + 256 * history);
+                assert_eq!(super::scratch_bytes(bc, block * blocks).unwrap(), 256 * history);
             }
             assert!(super::scratch_bytes(bc, 0).is_err());
             assert!(super::scratch_bytes(bc, block + 1).is_err());
         }
         assert!(super::scratch_bytes(2, 16).is_err());
-        assert!(super::scratch_bytes(7, usize::MAX - 15).is_err());
     }
 
     #[test]

@@ -635,8 +635,29 @@ pub(crate) fn ask_ahead(ranges: impl IntoIterator<Item = (usize, usize)>) -> boo
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for &(i, k, ..) in &runs {
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+    if runs.len() >= 4 {
+        let pieces: std::sync::Arc<[(usize, usize)]> = pieces.into();
+        let runs: std::sync::Arc<[(usize, usize, usize, usize)]> = runs.into();
+        let results: std::sync::Arc<Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>>> =
+            std::sync::Arc::new((0..runs.len()).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect());
+        let p = pieces.clone();
+        let r = runs.clone();
+        let out = results.clone();
+        crate::shadow::wide_each(runs.len(), move |idx| {
+            let (i, k, ..) = r[idx];
+            let (mut local_asked, mut local_written) = (Vec::new(), Vec::new());
+            ask_run(&p[i..k], &mut local_asked, &mut local_written);
+            *out[idx].lock().unwrap_or_else(|e| e.into_inner()) = (local_asked, local_written);
+        });
+        for slot in results.iter() {
+            let (mut a, mut w) = std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()));
+            asked.append(&mut a);
+            written.append(&mut w);
+        }
+    } else {
+        for &(i, k, ..) in &runs {
+            ask_run(&pieces[i..k], &mut asked, &mut written);
+        }
     }
     note_hot(&written);
     let asked = AskedRanges::from_queries(asked);
@@ -1217,13 +1238,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    let current = |ranged| pages_current(&j, first, last, taken, ranged);
-    // Full-page copies already carry their own version. Only inspect
-    // partial ranges when the per-page versions cannot prove freshness.
-    current(0) || {
-        let partial = ranged();
-        partial != 0 && current(partial)
-    }
+    pages_current(&j, first, last, taken, ranged())
 }
 
 fn pages_current(j: &Journal, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
@@ -1259,25 +1274,32 @@ impl Freshness {
 
     /// Proves freshness from copied pages or a known partial copy. The
     /// callback must never wait while this guard is held.
+    /// Unknown write coverage is distinct from a known stale copy.
     pub(crate) fn current(
         &self, start: usize, end: usize, base: usize, copied: &[u64], ranged: impl FnOnce() -> u64,
-    ) -> bool {
+    ) -> Option<bool> {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         if !self.0.ahead.covers(first, last) && !published(start, end) {
-            return false;
+            return None;
         }
         let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-            return false;
+            return Some(false);
         };
-        pages_current(&self.0, first, last, taken, 0)
-            || {
-                let ranged = ranged();
-                ranged != 0 && pages_current(&self.0, first, last, taken, ranged)
-            }
+        Some(pages_current(&self.0, first, last, taken, ranged()))
     }
 }
 
 impl Tracked {
+    /// Read faults leave the write journal intact. Forget only the local
+    /// observation of the affected pages so a later consumer can retry.
+    pub(crate) fn retry(&self, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() { return; }
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        for &(from, to) in ranges {
+            for page in from / PAGE..to.div_ceil(PAGE) { seen.remove(&page); }
+        }
+    }
+
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
@@ -1870,18 +1892,18 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// ordinary initial rechecks still apply to samples handed out meanwhile.
 fn fault_written(block: usize) {
     let at = block * BLOCK;
-    crate::texture::converted::provenance::invalidate(at, BLOCK);
-    if !native_private(at, BLOCK) && hold_private_watched(at, BLOCK).is_none()
-        && !matches!(crate::inplace::cover(at, BLOCK), crate::inplace::Cover::Run(..) | crate::inplace::Cover::Scattered)
-    {
-        wrote_unknown();
-        return;
+    let end = at + BLOCK;
+    let mut aliases = Vec::new();
+    if !native_private(at, BLOCK) && hold_private_watched(at, BLOCK).is_none() {
+        if !matches!(crate::inplace::cover(at, BLOCK), crate::inplace::Cover::Run(..) | crate::inplace::Cover::Scattered) {
+            wrote_unknown();
+            return;
+        }
+        crate::inplace::each_write_alias(at, end, |start, end| aliases.push((start, end)));
     }
-    crate::descriptor::host::remapped(at, BLOCK);
-    crate::inplace::each_write_alias(at, at + BLOCK, |from, to| {
-        crate::texture::converted::provenance::invalidate(from, to - from);
-        crate::descriptor::host::remapped(from, to - from);
-    });
+    let written = std::iter::once((at, end)).chain(aliases.iter().copied());
+    crate::texture::converted::provenance::invalidate_ranges(written.clone());
+    crate::descriptor::host::remapped_ranges(written);
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
@@ -2003,6 +2025,15 @@ pub(crate) fn hold_private_watched(start: usize, len: usize) -> Option<std::sync
     let live = PRIVATE_WATCHED.read().unwrap_or_else(|e| e.into_inner());
     let (_, allocation) = live.range(..=start).next_back()?;
     (len != 0 && end <= allocation.start + allocation.bytes).then(|| allocation.clone())
+}
+
+/// Retains the private reservation without assuming CPU access permissions.
+pub struct PrivateRange {
+    _owner: std::sync::Arc<PrivateWatched>,
+}
+
+pub fn retain_private_range(start: usize, len: usize) -> Option<PrivateRange> {
+    Some(PrivateRange { _owner: hold_private_watched(start, len)? })
 }
 
 /// Allocate an aligned private reservation with CPU write tracking.
@@ -2161,7 +2192,7 @@ impl MappingRevisions {
 
     fn change(&mut self, start: usize, len: usize) {
         self.clock += 1;
-        if len == 0 || self.boundaries.len() >= 1 << 18 {
+        if len == 0 {
             self.baseline = self.clock;
             self.boundaries.clear();
             return;
@@ -2171,6 +2202,28 @@ impl MappingRevisions {
         self.boundaries.extract_if(start..end, |_, _| true).for_each(drop);
         self.boundaries.insert(start, self.clock);
         self.boundaries.insert(end, after);
+        if self.boundaries.len() > 1 << 18 {
+            self.compact_near(start);
+        }
+    }
+
+    fn compact_near(&mut self, start: usize) {
+        const RUNS: usize = 512;
+        let (&first, _) = self.boundaries.range(..=start).rev().nth(RUNS / 2)
+            .unwrap_or_else(|| self.boundaries.first_key_value().unwrap());
+        let (first, end) = match self.boundaries.range(first..).nth(RUNS) {
+            Some((&end, _)) => (first, end),
+            None => {
+                let (&end, _) = self.boundaries.last_key_value().unwrap();
+                let (&first, _) = self.boundaries.range(..end).rev().nth(RUNS - 1).unwrap();
+                (first, end)
+            }
+        };
+        // Replacing these runs with their maximum can expire a local proof,
+        // but cannot revive one. Keep both sides of the affected span intact.
+        let revision = self.boundaries.extract_if(first..end, |_, _| true)
+            .map(|(_, revision)| revision).max().unwrap();
+        self.boundaries.insert(first, revision);
     }
 }
 
@@ -2186,8 +2239,7 @@ pub(crate) fn mapping_revision(start: usize, end: usize) -> u64 {
 }
 
 fn mapping_changed(start: usize, len: usize) {
-    if len == 0 { crate::texture::converted::provenance::invalidate_all(); }
-    else { crate::texture::converted::provenance::invalidate(start, len); }
+    crate::texture::converted::provenance::invalidate(start, len);
     MAPPING_REVISIONS.write().unwrap_or_else(|e| e.into_inner()).change(start, len);
     crate::shadow::backing_changed(start, len);
 }
@@ -2787,13 +2839,10 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
     }
-    for &(at, len) in spans {
-        // A placed texture there changes with no descriptor written.
-        crate::descriptor::host::remapped(at, len);
-    }
-    for other in elsewhere.into_iter().flat_map(|(_, others)| others) {
-        crate::descriptor::host::remapped(other, BLOCK);
-    }
+    // A placed texture there changes with no descriptor written.
+    crate::descriptor::host::remapped_ranges(spans.iter().map(|&(at, len)| (at, at.saturating_add(len)))
+        .chain(elsewhere.into_iter().flat_map(|(_, others)| others)
+            .map(|at| (at, at.saturating_add(BLOCK)))));
     (noted, before)
 }
 
@@ -3370,8 +3419,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
+    crate::texture::converted::provenance::invalidate_blocks(blocks);
     for &block in blocks {
-        crate::texture::converted::provenance::invalidate(block * BLOCK, BLOCK);
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
@@ -3641,14 +3690,18 @@ fn publish_write_ranges(written: impl Iterator<Item = (usize, usize)> + Clone) {
         }
     }
     drop(j);
-    for (from, to) in written {
-        crate::descriptor::host::remapped(from, to - from);
-    }
+    crate::descriptor::host::remapped_ranges(written);
 }
 
 /// GPU stores bypass CPU page protection and Windows write watching. Expire
 /// their proofs at declaration and completion without changing protections.
 pub(crate) fn gpu_written(written: &[(usize, usize)]) {
+    aliased_write_ranges(written.iter().copied());
+}
+
+/// A synchronous write through an owned section window. The caller holds
+/// the mapping lease and has already resolved (start, end) for every alias.
+pub(crate) fn complete_section_write(written: &[(usize, usize)]) {
     aliased_write_ranges(written.iter().copied());
 }
 
@@ -3662,9 +3715,7 @@ pub fn title_memory_aliases_written(ranges: &[(usize, usize)]) {
 }
 
 fn aliased_write_ranges(written: impl Iterator<Item = (usize, usize)> + Clone) {
-    for (from, to) in written.clone() {
-        crate::texture::converted::provenance::invalidate(from, to - from);
-    }
+    crate::texture::converted::provenance::invalidate_ranges(written.clone());
     {
         let mut g = guards();
         for (from, to) in written.clone() {
@@ -3868,8 +3919,8 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
 pub struct Remapping(
-    #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
-    #[allow(dead_code)] Option<crate::stall::Scope>,
+    Option<std::sync::RwLockWriteGuard<'static, ()>>,
+    Option<crate::stall::Scope>,
 );
 
 impl Drop for Remapping {
@@ -3879,6 +3930,16 @@ impl Drop for Remapping {
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(self.0.take());
+        drop(self.1.take());
+        let mut ready = AFTER_REMAPPING.with(|pending| std::mem::take(&mut *pending.borrow_mut())).into_iter();
+        while let Some(finish) = ready.next() {
+            // Reuse the read lease for a small group of publishers. Drop it
+            // between groups so another remap can make progress.
+            let mapping = title_memory_reading();
+            finish(&mapping);
+            for finish in ready.by_ref().take(7) { finish(&mapping); }
+        }
     }
 }
 
@@ -3890,6 +3951,15 @@ thread_local! {
     /// This thread holds [`Remapping`]; and put blocks in
     /// [`Guards::changing`].
     static CHANGING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static AFTER_REMAPPING: std::cell::RefCell<Vec<Box<dyn FnOnce(&Reading)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run a publisher once the caller's mapping lease has ended. The publisher
+/// receives a read lease and resolves the address against its owner.
+pub fn after_title_memory_remapping(finish: impl FnOnce(&Reading) + 'static) {
+    if CHANGING.get().0 {
+        AFTER_REMAPPING.with(|pending| pending.borrow_mut().push(Box::new(finish)));
+    }
 }
 
 /// For [`again_after_change`]: to be asked before what may fail.
@@ -4032,7 +4102,7 @@ pub fn title_memory_remapping() -> Remapping {
     drop(measured);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing, crate::stall::begin(crate::stall::Phase::RemapHold))
+    Remapping(Some(changing), crate::stall::begin(crate::stall::Phase::RemapHold))
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
@@ -4102,26 +4172,26 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    // MEM_RELEASE supplies size zero: clear every protected sub-range of
-    // the still-live allocation before Windows can reuse its address.
-    if crate::gpu_protection::has_gpu_readonly_from(at) {
-        let end = if len == 0 { allocation_end(at, at) } else { at.saturating_add(len) };
-        if end > at { crate::gpu_protection::gpu_readonly_freed(at, end - at); }
+    // Resolve the extent while the allocation still exists. Use one range
+    // for every observer so a whole-allocation release stays local.
+    let end = if len == 0 { allocation_end(at) } else { at.saturating_add(len) };
+    if end > at {
+        let bytes = end - at;
+        if crate::gpu_protection::has_gpu_readonly_from(at) {
+            crate::gpu_protection::gpu_readonly_freed(at, bytes);
+        }
+        crate::root_pages::changed(at, bytes);
+        mapping_changed(at, bytes);
     }
-    crate::root_pages::changed(at, len);
-    mapping_changed(at, len);
     crate::shadow::write_combined_freed(at, len);
+    if end == at { return; }
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
     };
-    let end = if len != 0 {
-        at.saturating_add(len).div_ceil(BLOCK)
-    } else {
-        allocation_end(at, noted * BLOCK).div_ceil(BLOCK)
-    };
+    let end = end.div_ceil(BLOCK);
     if noted >= end {
         return;
     }
@@ -4141,8 +4211,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     open(&mut g, at, end * BLOCK);
 }
 
-/// The end of the allocation at `at`, if `inside` lies in it; else `at`.
-fn allocation_end(at: usize, inside: usize) -> usize {
+/// The end of the allocation whose base is `at`, or `at` if it doesn't exist.
+fn allocation_end(at: usize) -> usize {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let ask = |address: usize| {
         // SAFETY: plain data filled in by the query.
@@ -4153,10 +4223,8 @@ fn allocation_end(at: usize, inside: usize) -> usize {
             .then(|| (info.BaseAddress as usize).saturating_add(info.RegionSize))
     };
     let mut end = at;
-    let mut next = ask(inside.max(at));
-    while let Some(to) = next {
+    while let Some(to) = ask(end) {
         end = to;
-        next = ask(to);
     }
     end
 }
@@ -4229,6 +4297,13 @@ pub(crate) fn materialize(at: usize, len: usize) -> bool {
     }
 }
 
+/// Part of a texture snapshot held by a deferred storage request.
+pub struct DeferredTextureSpan<'a> {
+    pub backing: &'a crate::DeferredTextureBacking,
+    pub offset: usize,
+    pub bytes: usize,
+}
+
 /// What the runtime gives for the views it keeps in its books alone
 /// (`xmem`, `VICTORY_SOFT_VIEWS`): title memory it tells of as mapped
 /// ([`title_memory_remapped`], `title_memory_view`) where the host has a
@@ -4247,6 +4322,23 @@ pub struct SoftViews {
     /// Cheap conservative range classification. False means no soft backing;
     /// true still requires a successful retained borrow before reading bytes.
     pub may_contain: fn(usize, usize) -> bool,
+    /// Exact full coverage for a guard decision, without allocating a run list.
+    pub covers: fn(usize, usize) -> bool,
+    /// Optional commitment for raw aliases that bypass the ordinary soft reader.
+    pub prepare_access: Option<fn(usize, usize) -> bool>,
+    /// Whether every page in this soft range has deferred linear geometry.
+    /// This selects allocation policy and does not authorize stale reads.
+    pub package_geometry: Option<fn(usize, usize) -> bool>,
+    /// Borrow verified file-mapped geometry in title address order. Callers
+    /// establish that the source revision survived gathering the views.
+    pub visit_package_geometry: Option<fn(usize, usize, &mut dyn FnMut(&[&[u8]]) -> bool) -> bool>,
+    /// Read exact deferred bytes into unpublished caller-owned storage.
+    /// The last argument restricts the read to known linear geometry.
+    /// Callers establish that the source revision survived the I/O.
+    pub read_package_bytes: Option<fn(usize, &mut [u8], bool) -> bool>,
+    /// Visit a fully covered range in title address order, retaining its
+    /// package recipes without holding a title mapping lease.
+    pub package_texture: Option<fn(usize, usize, &mut dyn FnMut(&[DeferredTextureSpan<'_>]) -> bool) -> bool>,
     /// `(address, bytes)`: makes every such view that overlaps the range a
     /// mapping of the host's; whether there was one and all could be made.
     pub materialize: fn(usize, usize) -> bool,
@@ -4260,6 +4352,21 @@ pub struct SoftViews {
     /// Borrow all the bytes from one contiguous section window, if present.
     /// Calls the visitor exactly once on success and keeps its pages alive.
     pub visit: fn(usize, usize, &mut dyn FnMut(&[u8])) -> bool,
+    /// Visit existing readable/writable section windows in title address
+    /// order. The caller holds the mapping lease through access and write
+    /// publication. A miss creates no window and restores no backing.
+    pub visit_ready: fn(usize, usize, &mut dyn FnMut(&[(usize, usize)])) -> bool,
+    /// Replace full deferred pages from complete page-sized source reads.
+    /// A failed source read leaves that page's prior contents available.
+    pub overwrite_deferred: Option<fn(usize, usize, &mut dyn FnMut(&mut [u8]) -> bool) -> Option<bool>>,
+    /// Copy complete immutable page recipes without restoring either range.
+    /// Caller holds the mapping lease, has ordered readers and ruled out
+    /// source/destination alias overlap. None leaves the destination intact.
+    /// A successful copy reports whether it installed any texture recipes.
+    pub copy_deferred: Option<fn(usize, usize, usize) -> Option<bool>>,
+    /// Publish current texture recipes after retiring the old write proofs.
+    /// Ranges are `(start, end)` and the caller retains their mapping lease.
+    pub publish_deferred_texture: Option<fn(&Reading, &[(usize, usize)])>,
     /// Borrow a fully covered range from several physical backing windows.
     /// Calls the visitor once with the ranges in title address order.
     pub visit_segments: fn(usize, usize, &mut dyn FnMut(&[&[u8]])) -> bool,
@@ -4285,6 +4392,10 @@ pub(crate) fn soft() -> Option<&'static SoftViews> {
     SOFT_VIEWS.get()
 }
 
+pub(crate) fn prepare_soft_access(at: usize, len: usize) -> bool {
+    soft().and_then(|soft| soft.prepare_access).is_none_or(|prepare| prepare(at, len))
+}
+
 /// The parts of `[at, at + len)` that views in the runtime's books alone
 /// show ([`SoftViews::runs`]); none without such views.
 pub(crate) fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
@@ -4296,7 +4407,7 @@ pub(crate) fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
 
 /// Whether a view in the runtime's books alone shows all of `block`.
 fn soft_block(block: usize) -> bool {
-    soft_runs(block * BLOCK, BLOCK) == [(block * BLOCK, BLOCK)]
+    soft().is_some_and(|soft| (soft.covers)(block * BLOCK, BLOCK))
 }
 
 /// Since the start: blocks of views in the runtime's books alone guarded
@@ -4325,10 +4436,17 @@ pub fn title_memory_made_real(at: usize, len: usize) {
         let mut g = guards();
         open(&mut g, at, end);
     }
-    crate::descriptor::host::remapped(at, len);
+    let mut aliases = Vec::new();
     crate::inplace::each_write_alias(at, end, |from, to| {
-        crate::descriptor::host::remapped(from, to - from);
+        aliases.push((from, to));
     });
+    aliases.sort_unstable();
+    aliases.dedup_by(|next, last| {
+        if next.0 > last.1 { return false; }
+        last.1 = last.1.max(next.1);
+        true
+    });
+    crate::descriptor::host::remapped_ranges(std::iter::once((at, end)).chain(aliases));
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -4533,9 +4651,29 @@ pub(crate) mod test_books {
         super::use_soft_views(super::SoftViews {
             may_contain: |at, len| super::test_books::IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner()).iter()
                 .any(|&(base, bytes, _)| at < base + bytes && base < at.saturating_add(len)),
+            covers: |at, len| {
+                let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+                let end = at.saturating_add(len);
+                let mut next = at;
+                while next < end {
+                    let Some(&(base, bytes, _)) = views.iter().find(|&&(base, bytes, _)| (base..base + bytes).contains(&next))
+                    else { return false; };
+                    next = base + bytes;
+                }
+                next >= end
+            },
+            prepare_access: None,
+            package_geometry: None,
+            visit_package_geometry: None,
+            read_package_bytes: None,
+            package_texture: None,
             materialize: |_, _| false,
             fault: |_, _| false,
             visit: |_, _, _| false,
+            visit_ready: |_, _, _| false,
+            overwrite_deferred: None,
+            copy_deferred: None,
+            publish_deferred_texture: None,
             visit_segments: |at, len, visit| {
                 let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
                 let end = at + len;
@@ -7298,6 +7436,25 @@ mod many_askers_tests {
         revisions.change(40, 0);
         assert_eq!(revisions.of(10, 15), 3);
         assert_eq!(revisions.of(40, 50), 3);
+    }
+
+    #[test]
+    fn compacting_mapping_revisions_preserves_distant_proofs() {
+        let mut revisions = super::MappingRevisions::default();
+        for start in (0..2048).step_by(2) {
+            revisions.change(start, 1);
+        }
+        let before: Vec<_> = (0..2048).map(|at| revisions.of(at, at + 1)).collect();
+        revisions.compact_near(1024);
+        assert_eq!(revisions.boundaries.len(), 2048 - 511);
+        assert_eq!(revisions.of(0, 2), before[0]);
+        assert_eq!(revisions.of(2046, 2048), before[2046]);
+        for (at, revision) in before.into_iter().enumerate() {
+            assert!(revisions.of(at, at + 1) >= revision);
+        }
+        let compacted = revisions.of(1024, 1025);
+        revisions.change(1024, 1);
+        assert!(revisions.of(1024, 1025) > compacted);
     }
 
     #[test]

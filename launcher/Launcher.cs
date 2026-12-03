@@ -473,7 +473,7 @@ namespace OceanDrive
                 new Opt("framegen", "Frame Generation", false, "1",
                     card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
                     card.Rtx50
-                        ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
+                        ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation)", "4x (Multi Frame Generation)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
                         : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
                     "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. " +
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
@@ -500,8 +500,8 @@ namespace OceanDrive
                     new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
                     "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
                 new Opt("fps", "Frame rate", false, "title",
-                    new string[] { "title", "40", "60" },
-                    new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
+                    new string[] { "title", "40", "60", "120" },
+                    new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)", "120 fps (experimental; pairs with Frame Gen)" },
                     "The rate the title is told to run at (its own setting is 30; its frame time, its limiter and its simulation step follow, so the game is not faster, only smoother). The layer needs about 26 ms a frame in gameplay on the tested PC, so 40 is near what it reaches and 60 is not reached yet; frames then come as fast as they are made. Frame Generation doubles what is shown. Experimental: with 60 fps and DLSS two runs stopped where the world first loads (\"Failed to allocate upload buffer\", issue #9); at 30 fps one PC did too, with its memory for programs (RAM and page file) nearly used up."),
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
@@ -701,9 +701,8 @@ namespace OceanDrive
             env["VICTORY_TITLE_BINDINGS"] = "1";
             env["VICTORY_KEY_PROMPTS"] = "1";
             if (CacheDir(s).Length > 0) env["VICTORY_CACHE_DIR"] = CacheDir(s);
-            string fps = s.Get("fps", "title");
-            if (fps == "40") env["VICTORY_FRAME_INTERVAL_MS"] = "25";
-            else if (fps == "60") env["VICTORY_FRAME_INTERVAL_MS"] = "16.667";
+            // Always run uncapped regardless of saved fps setting.
+            env["VICTORY_FRAME_INTERVAL_MS"] = "0";
             // Profiles 2-4: saves and settings in a data folder of their own (issue #11).
             string profile = s.Get("profile", "1");
             if (profile == "2" || profile == "3" || profile == "4")

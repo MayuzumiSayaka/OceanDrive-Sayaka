@@ -405,6 +405,11 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Raw IR guard of the VALU instruction currently being lowered (None with DPP).
+    cur_guard: Option<Option<Bool>>,
+    /// Cached `(in_lo, in_hi)` half-occupancy predicates per `(cur_ir, raw_guard)`
+    /// for `v_readfirstlane_b32` without `exchange_pairs`.
+    first_lane_has: Option<(usize, Option<Bool>, V, V)>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2116,6 +2121,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            cur_guard: None,
+            first_lane_has: None,
         }
     }
 
@@ -8700,7 +8707,9 @@ impl<'a> Lower<'a> {
             };
             self.src0 = Some(x);
         }
+        self.cur_guard = v.dpp.is_none().then(|| self.x.st.guards[b][i]);
         let r = self.valu_op(inst, guard);
+        self.cur_guard = None;
         self.src0 = None;
         r
     }
@@ -9787,21 +9796,37 @@ impl<'a> Lower<'a> {
                         let (lo, _) = self.exchange_halves(c, mine)?;
                         lo
                     } else {
-                        let i32t = self.s.t.i32;
-                        let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        // (console waves meeting on their own: both in one meeting)
-                        let ((lo_has, hi_has), (lo, hi)) = if self.pairs.is_some() {
-                            let both = self.exchange_pairs(&[has, mine]);
-                            (both[0], both[1])
+                        let ((in_lo, in_hi), (lo, hi)) = if self.pairs.is_none()
+                            && let Some(raw_guard) = self.cur_guard
+                            && let Some((ir, g, in_lo, in_hi)) = self.first_lane_has
+                            && ir == self.cur_ir
+                            && g == raw_guard
+                        {
+                            ((in_lo, in_hi), self.exchange_halves(c, mine)?)
                         } else {
-                            let has = self.exchange_halves(c, has)?;
+                            let i32t = self.s.t.i32;
+                            let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
+                            // (console waves meeting on their own: both in one meeting)
+                            let ((lo_has, hi_has), (lo, hi)) = if self.pairs.is_some() {
+                                let both = self.exchange_pairs(&[has, mine]);
+                                (both[0], both[1])
+                            } else {
+                                let has = self.exchange_halves(c, has)?;
+                                let c = self.cur;
+                                (has, self.exchange_halves(c, mine)?)
+                            };
                             let c = self.cur;
-                            (has, self.exchange_halves(c, mine)?)
+                            let z = self.s.m.i32(0);
+                            let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
+                            let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
+                            if self.pairs.is_none()
+                                && let Some(raw_guard) = self.cur_guard
+                            {
+                                self.first_lane_has = Some((self.cur_ir, raw_guard, in_lo, in_hi));
+                            }
+                            ((in_lo, in_hi), (lo, hi))
                         };
                         let c = self.cur;
-                        let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
-                        let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
                         // neither half has a lane in EXEC: the console reads lane 0
                         let hi = self.s.m.select(c, in_hi, hi, lo);
                         self.s.m.select(c, in_lo, lo, hi)

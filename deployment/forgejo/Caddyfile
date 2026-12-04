@@ -14,6 +14,17 @@
         root * /srv/ocean-drive
         file_server
     }
+    handle /favicon.ico {
+        rewrite * /assets/ocean-drive/favicon.ico
+        root * /srv/ocean-drive
+        file_server
+    }
+    @forgejo_brand path /assets/img/logo.svg /assets/img/logo.png /assets/img/favicon.svg /assets/img/favicon.png /assets/img/avatar_default.png
+    handle @forgejo_brand {
+        rewrite * /assets/ocean-drive/logo.png
+        root * /srv/ocean-drive
+        file_server
+    }
     handle /download {
         header Cache-Control "no-store"
         reverse_proxy 127.0.0.1:8081

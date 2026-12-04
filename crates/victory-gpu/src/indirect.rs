@@ -598,6 +598,7 @@ fn record_validated_clamp(
         }
         if let Some(hl) = host_list {
             hl.push_barriers(&second[skip..]);
+            hl.flush_barriers();
         } else {
             l.ResourceBarrier(&second[skip..]);
         }

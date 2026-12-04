@@ -1395,6 +1395,55 @@ mod tests {
         assert_ne!(first.recording_id(), second.recording_id());
     }
 
+    #[test]
+    fn async_compute_queue_executes_and_syncs() {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let Some(host) = super::host() else { return };
+        if host.compute_queue.is_none() {
+            return;
+        }
+        let direct = host.new_list().unwrap();
+        let compute = host.new_compute_list().unwrap();
+        assert!(!direct.is_compute());
+        assert!(compute.is_compute());
+        direct.close();
+        compute.close();
+        let d_cmd = direct.list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>().unwrap();
+        let c_cmd = compute.list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>().unwrap();
+
+        let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let cv1 = host.compute_submitted.fetch_add(1, Ordering::AcqRel) + 1;
+        host.execute_on_queues(&[Some(c_cmd.clone())], &[true], &[], *submitted, Some(cv1), 0).unwrap();
+
+        *submitted += 1;
+        let df = *submitted;
+        let cv2 = host.compute_submitted.fetch_add(1, Ordering::AcqRel) + 1;
+        host.execute_on_queues(
+            &[Some(d_cmd), Some(c_cmd)],
+            &[false, true],
+            &[],
+            df,
+            Some(cv2),
+            cv1,
+        )
+        .unwrap();
+
+        // SAFETY: host fences and event belong to `host` and `submitted` lock is held.
+        unsafe {
+            host.fence.SetEventOnCompletion(df, host.event).unwrap();
+            assert_eq!(WaitForSingleObject(host.event, INFINITE), windows::Win32::Foundation::WAIT_OBJECT_0);
+            let cf = host.compute_fence.as_ref().unwrap();
+            cf.SetEventOnCompletion(cv2, host.event).unwrap();
+            assert_eq!(WaitForSingleObject(host.event, INFINITE), windows::Win32::Foundation::WAIT_OBJECT_0);
+        }
+        drop(submitted);
+        direct.reset();
+        compute.reset();
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]

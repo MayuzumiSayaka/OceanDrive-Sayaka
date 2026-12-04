@@ -536,7 +536,7 @@ namespace OceanDrive
             "VICTORY_TEXSPK_PASS_MS=8", "VICTORY_PASSES_HOT=1",
             // Submissions prepared while the one before is sent, the write watch asked beside the first steps,
             // card steps' slots on the sender (v0.8.2; measured with DLSS Balanced and 60 fps on an RTX 4070 SUPER).
-            "VICTORY_SUBMIT_SPLIT=1", "VICTORY_ASK_FIRST=1", "VICTORY_OFF_LINE=1",
+            "VICTORY_SUBMIT_SPLIT=1", "VICTORY_ASK_FIRST=1", "VICTORY_OFF_LINE=1", "OCEAN_ASYNC_COMPUTE=1",
             // Write faults open guarded blocks without the guards' lock (issue #8): the title's threads
             // waited 13-17 ms a frame for it; frame time 2-3 % lower (runs mem5/mem6).
             "VICTORY_FAULT_UNLOCKED=1",

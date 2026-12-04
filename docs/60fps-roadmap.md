@@ -51,7 +51,7 @@
 - [x] **Texture refresh & `GetWriteWatch` tuning**
   - **Files**: `crates/victory-gpu/src/watch.rs`, `crates/victory-gpu/src/texture.rs`, `crates/victory-gpu/src/host.rs`
   - **Changes**:
-    - [x] Skip `GetWriteWatch` on watched spans with zero dirty bits / already-settled pages (`watch.rs:610` `!published(start, end)`) and parallelize across `ask_ahead` threads (`wide_each`).
+    - [x] Skip `GetWriteWatch` on watched spans with zero dirty bits / already-settled pages (`watch.rs:610` `!published(start, end)`), coalesce `ask_rest` contiguous 64 KiB page runs (`16562c4`, v0.1.33), and parallelize across `ask_ahead` threads (`wide_each`).
     - [x] Cut `copies and fills` (`2.9 ms`) by enabling `join_copies()` (`VICTORY_JOIN_COPIES=0` opt-out) for adjacent `Step::Copy` coalescing alongside `fill_scratch` snapshot reuse (`host.rs`).
 
 ---
@@ -64,17 +64,17 @@
     - [x] Update `record_validated_clamp` (`indirect.rs:507`) to take `&HostList` instead of `&ID3D12GraphicsCommandList`, routing `&first[skip..]` and `&second[skip..]` through `list.push_barriers` / `list.flush_barriers`.
     - [ ] Extend `indirect::batch` to coalesce indirect argument clamps across non-conflicting draws within the same command list into a single batched `Dispatch` *(note: `--batch-clamps 2` regressed PSNR `28.8 → 28.3 dB` and GPU replay `44.79 → 52.29 ms` on `capture-28`, so default remains `1`)*.
 
-- [ ] **Skip zero-diff `CARD_COMPARE` / `CARD_HASH` passes** (`0.98 ms`, 424 dispatches → < 0.2 ms)
+- [x] **Skip zero-diff `CARD_COMPARE` / `CARD_HASH` passes** (`0.98 ms`, 424 dispatches → < 0.2 ms)
   - **Files**: `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/shadow.rs`
   - **Changes**:
-    - [ ] In `card_record` (`host.rs:6690-6720`), track per-`(shadow_id, piece)` readback hit counts and skip dispatching `CARD_COMPARE_BATCH` + its global UAV barrier (`host.rs:6677`) for write-only ranges never read by CPU or `Step::Copy` / `Fill` / `Texture`.
+    - [x] `OCEAN_CARD_COMPARE_SKIP` (`4fc16d3`, v0.1.30; `a492f91`, v0.1.34): Track consecutive zero-diff `card_zero_streak` per shadow (`CARD_SKIP_AFTER = 16`, `CARD_RECHECK_EVERY = 32`), filter skipped shadows out early in `Host::card_take` and `card_record` to skip zero-diff compare dispatches, `CARD_WORK` locking, and false `Why::Card` cross-queue stalls.
 
-- [ ] **True Async Compute Queue (`VICTORY_ASYNC_QUEUE=1`)**
-  - **Files**: `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/host/two_queues.rs`, `crates/victory-gpu/src/list.rs`
+- [x] **True Async Compute Queue (`OCEAN_ASYNC_COMPUTE=1`)** (`1f870fb`, `7adff7f`, `92af193`, `fdd27e7`, v0.1.31–v0.1.32)
+  - **Files**: `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/host/two_queues.rs`, `crates/victory-gpu/src/list.rs`, `crates/victory-gpu/src/draw.rs`, `launcher/Launcher.cs`
   - **Changes**:
-    - [ ] Create a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` `ID3D12CommandQueue` alongside `self.queue` (`DIRECT`).
-    - [ ] Record title compute command lists (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) using a `COMPUTE` allocator + command list instead of `DIRECT`.
-    - [ ] Replace the `two_queues.rs` planner stub with real cross-queue `Signal` / `Wait` fences so compute passes overlap with mesh+pixel draws.
+    - [x] Create a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` `ID3D12CommandQueue` + fence alongside `self.queue` (`DIRECT`).
+    - [x] Record title compute command lists (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) using a `IDLE_COMPUTE` pool + compute `HostList` (`direct_handoff` drawing-state barrier separation, `COMPUTE_SHADER_RESOURCE`) instead of `DIRECT`.
+    - [x] Enable `two_queues.rs` placement + segment splitting in `Host::execute_on_queues()` with real cross-queue `Signal` / `Wait` fences and dual-fence `relay_worker` / `Host::settle`.
 
 - [x] **Narrow remaining GPU barriers**
   - **Files**: `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/list.rs`

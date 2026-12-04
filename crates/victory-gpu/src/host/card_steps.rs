@@ -454,9 +454,15 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
-    let has_copy = does.iter().any(|d| matches!(d, Does::Copy { .. }));
+    let copy_indices: Vec<usize> = does
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| matches!(d, Does::Copy { .. }).then_some(i))
+        .collect();
+    let has_copy = !copy_indices.is_empty();
     let has_placed = does.iter().any(|d| matches!(d, Does::Placed { .. }));
     let mut taken = vec![false; does.len()];
+    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
     for (i, d) in does.iter().enumerate() {
@@ -473,7 +479,10 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
-            taken[i] = true;
+            if !taken[i] {
+                taken[i] = true;
+                taken_count += 1;
+            }
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
@@ -492,17 +501,29 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if !writes.is_empty() {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
         }
-        if !written.is_empty() || has_copy {
+        if !written.is_empty() {
             for (i, d) in does.iter().enumerate() {
                 // A fill that cannot be taken is looked at below.
                 if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
                     continue;
                 }
                 if let Some((r, w)) = reads_writes(d)
-                    && (touched(&written, r) || touched(&written, w) || touched(&read, w))
+                    && (touched(&written, r) || (w.0 < w.1 && (touched(&written, w) || touched(&read, w))))
+                {
+                    more.push(i);
+                }
+            }
+        } else if has_copy && !read.is_empty() {
+            for &i in &copy_indices {
+                if taken[i] {
+                    continue;
+                }
+                if let Some((_, w)) = reads_writes(&does[i])
+                    && w.0 < w.1
+                    && touched(&read, w)
                 {
                     more.push(i);
                 }

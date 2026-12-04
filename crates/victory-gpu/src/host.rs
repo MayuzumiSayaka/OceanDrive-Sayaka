@@ -44,6 +44,9 @@ pub(crate) struct Host {
     pub(crate) texture_upload_layouts: Mutex<crate::resource::DeviceUploadLayouts>,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
+    /// Optional async compute queue and fence when `OCEAN_ASYNC_COMPUTE=1`.
+    compute_queue: Option<ID3D12CommandQueue>,
+    compute_fence: Option<ID3D12Fence>,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
@@ -1254,6 +1257,25 @@ fn create() -> windows::core::Result<Host> {
             })?,
         };
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let (compute_queue, compute_fence) = if async_compute() {
+            let cq = device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            });
+            let cf = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE);
+            match (cq, cf) {
+                (Ok(q), Ok(f)) => {
+                    tracing::info!("host D3D12 async compute queue ready");
+                    (Some(q), Some(f))
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    tracing::warn!(error = %e, "host async compute queue unavailable; falling back to direct queue");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1278,6 +1300,8 @@ fn create() -> windows::core::Result<Host> {
             texture_upload_layouts: Mutex::default(),
             queue,
             fence,
+            compute_queue,
+            compute_fence,
             submitted: Mutex::new(0),
             event,
             rtvs,
@@ -1639,6 +1663,7 @@ struct PendingBarrier(D3D12_RESOURCE_BARRIER);
 unsafe impl Send for PendingBarrier {}
 
 pub(crate) struct HostList {
+    is_compute: bool,
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
@@ -1725,6 +1750,21 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+}
+
+/// Whether `Host::new` creates an async D3D12 `COMPUTE` queue alongside the
+/// direct queue (`OCEAN_ASYNC_COMPUTE=1`).
+pub(crate) fn async_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCEAN_ASYNC_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+impl HostList {
+    /// Returns true if this command list was created with `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+    #[inline]
+    pub(crate) fn is_compute(&self) -> bool {
+        self.is_compute
+    }
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -6109,13 +6149,22 @@ impl Host {
         })
     }
 
-    /// A new list, open for recording.
+    /// A new direct list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_typed(false)
+    }
+
+    /// A new compute list (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), open for recording.
+    pub(crate) fn new_compute_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_typed(true)
+    }
+
+    fn new_list_typed(&self, compute: bool) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list_typed(compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -6130,16 +6179,25 @@ impl Host {
         list
     }
 
-    /// An allocator and a closed list for a prelude.
+    /// An allocator and a closed direct list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        self.make_prelude_typed(false)
+    }
+
+    fn make_prelude_typed(&self, compute: bool) -> Option<Prelude> {
+        let list_ty = if compute {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        };
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    self.device.CreateCommandAllocator(list_ty)?;
                 let list: ID3D12GraphicsCommandList =
                     self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        .CreateCommandList(0, list_ty, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -6158,21 +6216,30 @@ impl Host {
     }
 
     fn make_list(&self) -> windows::core::Result<HostList> {
+        self.make_list_typed(false)
+    }
+
+    fn make_list_typed(&self, compute: bool) -> windows::core::Result<HostList> {
+        let list_ty = if compute {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        };
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = self
                 .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                .CreateCommandAllocator(list_ty)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                list_ty,
                 &allocator,
                 None,
             )?;
             let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
-                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude();
+                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude_typed(compute);
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -6199,6 +6266,7 @@ impl Host {
             }
             let epoch = next_epoch();
             Ok(HostList {
+                is_compute: compute,
                 allocator,
                 list,
                 list6,
@@ -9258,7 +9326,7 @@ impl HostList {
     /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]). Only
     /// after the list's last submission finished.
     pub(crate) fn give_prelude(&self) {
-        if !prelude_pool() {
+        if !prelude_pool() || self.is_compute {
             return;
         }
         let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
@@ -9782,8 +9850,8 @@ impl HostList {
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
-            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()));
+            let kept = if prelude_pool() && !self.is_compute { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            *held = kept.or_else(|| host().and_then(|h| h.make_prelude_typed(self.is_compute)));
         }
         let Some((allocator, list)) = held.as_ref() else {
             fail(format_args!("no host list for a state prelude"));

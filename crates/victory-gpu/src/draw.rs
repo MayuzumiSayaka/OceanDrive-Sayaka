@@ -147,6 +147,7 @@ pub(crate) struct IndexView {
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+const COMPUTE_SHADER_RESOURCE: u32 = 0x40;
 
 thread_local! {
     /// While a draw is prepared (`State::bind`, then its targets' states):
@@ -6626,12 +6627,13 @@ fn readable_texture(
     });
     list.twin_use(resource as This, false, false);
     // A depth target that the draw only tests can be read in both ways.
+    let srv = if list.is_compute() { COMPUTE_SHADER_RESOURCE } else { SHADER_RESOURCE };
     let (tested, _) = TESTED_DEPTH.get();
     let state = if tested != 0 && tested == resource {
         TESTED_DEPTH.set((tested, true));
-        DEPTH_READ | SHADER_RESOURCE
+        DEPTH_READ | srv
     } else {
-        SHADER_RESOURCE
+        srv
     };
     if let Some(copy) = &copy {
         crate::list::ensure_state_copy(list, copy, state);

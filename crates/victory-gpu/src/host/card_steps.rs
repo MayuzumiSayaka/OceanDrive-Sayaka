@@ -232,7 +232,7 @@ const MOST: usize = 16384;
 fn join_gap() -> usize {
     static GAP: OnceLock<usize> = OnceLock::new();
     *GAP.get_or_init(|| {
-        std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4096)
+        std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32768)
     })
 }
 

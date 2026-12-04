@@ -4621,6 +4621,12 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         .then(victory_gpu::title_memory_remapping);
     if changing.is_some() {
         victory_gpu::title_memory_freed(address as usize, size);
+        if victory_gpu::defer_private_free(address as usize, kind) {
+            victory_gpu::stream_retire::record_unmapped(address as usize, size);
+            drop(changing);
+            unsafe { windows_sys::Win32::Foundation::SetLastError(entered) };
+            return 1;
+        }
     }
     unsafe { windows_sys::Win32::Foundation::SetLastError(entered) };
     // SAFETY: the title's own arguments.

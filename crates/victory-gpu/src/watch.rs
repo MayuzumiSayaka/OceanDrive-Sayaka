@@ -2017,11 +2017,53 @@ static NATIVE_PRIVATE: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::ne
 pub fn title_memory_private_reserved(at: usize, len: usize) {
     let end = at.saturating_add(len).next_multiple_of(KERNEL_PAGE);
     NATIVE_PRIVATE.write().unwrap_or_else(|e| e.into_inner()).insert(at, end);
+    if end > at {
+        let mut live = PRIVATE_WATCHED.write().unwrap_or_else(|e| e.into_inner());
+        live.entry(at).or_insert_with(|| {
+            std::sync::Arc::new(PrivateWatched {
+                start: at,
+                bytes: end - at,
+                free_on_drop: std::sync::atomic::AtomicBool::new(true),
+            })
+        });
+    }
 }
 
 /// Retire that fact after successful release, under the mapping writer.
 pub fn title_memory_private_released(at: usize) {
     NATIVE_PRIVATE.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    if let Some(alloc) = PRIVATE_WATCHED.write().unwrap_or_else(|e| e.into_inner()).remove(&at) {
+        alloc.free_on_drop.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Defer releasing or decommitting a native private reservation while any GPU
+/// shared heap alias (`RawImport::Private`) still holds an `Arc<PrivateWatched>`.
+pub fn defer_private_free(address: usize, kind: u32) -> bool {
+    const MEM_DECOMMIT: u32 = 0x4000;
+    const MEM_RELEASE: u32 = 0x8000;
+    if kind & MEM_RELEASE != 0 {
+        let alloc = PRIVATE_WATCHED.write().unwrap_or_else(|e| e.into_inner()).remove(&address);
+        if let Some(alloc) = alloc {
+            if std::sync::Arc::strong_count(&alloc) > 1 {
+                drop(alloc);
+                title_memory_private_released(address);
+                return true;
+            }
+            alloc.free_on_drop.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        return false;
+    }
+    if kind & MEM_DECOMMIT != 0 {
+        let live = PRIVATE_WATCHED.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, alloc)) = live.range(..=address).next_back()
+            && address < alloc.start + alloc.bytes
+            && std::sync::Arc::strong_count(alloc) > 1
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn native_private(at: usize, len: usize) -> bool {
@@ -2036,10 +2078,14 @@ static PRIVATE_WATCHED: RwLock<BTreeMap<usize, std::sync::Arc<PrivateWatched>>> 
 pub(crate) struct PrivateWatched {
     pub(crate) start: usize,
     bytes: usize,
+    free_on_drop: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for PrivateWatched {
     fn drop(&mut self) {
+        if !self.free_on_drop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         title_memory_freed(self.start, self.bytes);
         // SAFETY: the base owns the entire private reservation.
@@ -2089,7 +2135,11 @@ pub fn allocate_private_watched(bytes: usize, alignment: usize) -> Option<std::p
     }.cast::<u8>())?;
     let start = ptr.as_ptr() as usize;
     title_memory_committed(start, bytes);
-    let allocation = std::sync::Arc::new(PrivateWatched { start, bytes });
+    let allocation = std::sync::Arc::new(PrivateWatched {
+        start,
+        bytes,
+        free_on_drop: std::sync::atomic::AtomicBool::new(true),
+    });
     PRIVATE_WATCHED.write().unwrap_or_else(|e| e.into_inner()).insert(start, allocation);
     Some(ptr)
 }

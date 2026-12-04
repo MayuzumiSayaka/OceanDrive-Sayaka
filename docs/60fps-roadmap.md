@@ -17,7 +17,7 @@
 - [x] **RAM: `OCEAN_STREAM_RETIRE`, `OCEAN_PARK_COMPACT_WASTE`, `OCEAN_WINDOW_BUFFER_END`** (`crates/victory-gpu/src/stream_retire.rs`, `resource.rs`, `pool.rs`, `shadow.rs`, `crates/victory-hle/src/modules/xmem.rs`).
 - [x] **Tooling**: Uncapped FPS in `launcher/Launcher.cs`, fixed `VICTORY_RECORD` `list_close` / `VirtualProtect` crash (`replay/record.rs`, `replay/hook.rs`), added `bench_dense_city_frame` & `bench_replay_submit_trace`.
 - [x] **Clean up unused warnings** in `crates/victory-gpu/src/host/refresh_trace.rs` (`record_card_record`, `record_step`) or remove temporary trace hooks before release.
-- [ ] **Commit & publish v0.1.22** to `oceanport.site`.
+- [x] **Commit & publish v0.1.22** to `oceanport.site`.
 
 ---
 

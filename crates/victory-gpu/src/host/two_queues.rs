@@ -261,19 +261,24 @@ impl Plan {
 /// it plans and says so.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_ASYNC_QUEUE").as_deref() {
-        Ok("plan") => {
-            tracing::info!("submissions are planned for a compute queue beside the direct queue (VICTORY_ASYNC_QUEUE=plan); everything runs as before");
-            true
+    *ON.get_or_init(|| {
+        if crate::host::async_compute() {
+            return true;
         }
-        Ok("1") => {
-            tracing::warn!(
-                "VICTORY_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
-                 direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the direct queue"
-            );
-            true
+        match std::env::var("VICTORY_ASYNC_QUEUE").as_deref() {
+            Ok("plan") => {
+                tracing::info!("submissions are planned for a compute queue beside the direct queue (VICTORY_ASYNC_QUEUE=plan); everything runs as before");
+                true
+            }
+            Ok("1") => {
+                tracing::warn!(
+                    "VICTORY_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
+                     direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the direct queue"
+                );
+                true
+            }
+            _ => false,
         }
-        _ => false,
     })
 }
 
@@ -393,7 +398,7 @@ const WAITS: usize = 12;
 
 /// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
 /// `card` and `steps` as there, `lists` its host lists, `finished` as there.
-pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
+pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) -> Placed {
     let title = probe.title.map(|t| t.0);
     let ask = Ask {
         number,
@@ -436,6 +441,7 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
             STATS[COMPUTE_WAITS].fetch_add(1, Relaxed);
         }
     }
+    placed
 }
 
 /// For the frame-rate line.

@@ -82,13 +82,7 @@ fn prompt_key(controls: &Controls, action: &str) -> Option<u8> {
         }).collect())
     });
     let Some(keys) = native else { return controls.prompt_key(action) };
-    // RT/LT are shared by the Xbox HUD. Prefer the vehicle binding for these sprites.
-    let name = match action {
-        "rt" => "drive_rt",
-        "lt" => "drive_lt",
-        _ => action,
-    };
-    keys.get(name).or_else(|| keys.get(action)).copied().filter(|&key| key != 0)
+    keys.get(action).copied().filter(|&key| key != 0)
 }
 
 fn cap() -> Contour {

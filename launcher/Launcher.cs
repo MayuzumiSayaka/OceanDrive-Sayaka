@@ -483,6 +483,10 @@ namespace OceanDrive
                     new string[] { "fullscreen", "borderless", "windowed" },
                     new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
                     "How the game's window is shown (the game sets it when it starts). Exclusive fullscreen is not available."),
+                new Opt("input", "Input", false, "kbm",
+                    new string[] { "kbm", "controller" },
+                    new string[] { "Keyboard & Mouse (native, no aim assist)", "Controller (Xbox / PlayStation)" },
+                    "Keyboard & Mouse: native RAGE keyboard bindings, raw mouse look without controller aim assist, and keyboard button prompts. Controller: native Xbox (XInput) and PlayStation (DualShock 4, DualSense, DualSense Edge) support with controller prompts."),
                 new Opt("vram", "VRAM limit", false, "auto",
                     new string[] { "auto", "6", "8", "10", "12", "16", "20", "24" },
                     new string[] { "Auto (what Windows gives; card: " + cardText + ")", "6 GB", "8 GB", "10 GB", "12 GB", "16 GB", "20 GB", "24 GB" },
@@ -691,11 +695,14 @@ namespace OceanDrive
             env["VICTORY_LAUNCHER_KEYS"] = "1";
             if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
             env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
-            env["VICTORY_PC_CONTROLS"] = "1";
-            ActionBindings.EnsureFile();
-            env["VICTORY_ACTION_KEYS_FILE"] = ActionBindings.FilePath;
-            env["VICTORY_TITLE_BINDINGS"] = "1";
-            env["VICTORY_KEY_PROMPTS"] = "1";
+            if (s.Get("input", "kbm") != "controller")
+            {
+                env["VICTORY_PC_CONTROLS"] = "1";
+                ActionBindings.EnsureFile();
+                env["VICTORY_ACTION_KEYS_FILE"] = ActionBindings.FilePath;
+                env["VICTORY_TITLE_BINDINGS"] = "1";
+                env["VICTORY_KEY_PROMPTS"] = "1";
+            }
             if (CacheDir(s).Length > 0) env["VICTORY_CACHE_DIR"] = CacheDir(s);
             // Always run uncapped regardless of saved fps setting.
             env["VICTORY_FRAME_INTERVAL_MS"] = "0";
@@ -1423,7 +1430,7 @@ namespace OceanDrive
             new Binding(0, "cover", "Take cover", 0x51, 0, "INPUT_COVER,INPUT_COVER_AIM,INPUT_CONTEXT_SECONDARY", "rb"),
             new Binding(0, "duck", "Crouch", 0x11, 0, "INPUT_DUCK,INPUT_VEH_DUCK"),
             new Binding(0, "reload", "Reload", 0x52, 0, "INPUT_RELOAD,INPUT_VEH_RELOAD"),
-            new Binding(0, "context", "Context action", 0x45, 0, "INPUT_CONTEXT,INPUT_TALK"),
+            new Binding(0, "context", "Context action", 0x45, 0, "INPUT_CONTEXT,INPUT_TALK", "right"),
             new Binding(0, "phone", "Phone", 0x26, 0, "INPUT_PHONE", "up"),
             new Binding(0, "look_behind", "Look behind", 0x48, 0, "INPUT_LOOK_BEHIND,INPUT_FOCUS_CAM_HOLD", "rs"),
             new Binding(3, "pause", "Pause", 0x1B, 0, "INPUT_FRONTEND_PAUSE | INPUT_MAP_MENU_CANCEL,INPUT_GAME_MENU_CANCEL,INPUT_FRONTEND_CANCEL,INPUT_FRONTEND_PAUSE", "menu"),
@@ -1441,11 +1448,11 @@ namespace OceanDrive
             new Binding(4, "phone_up", "Phone navigate up", 0x26, 0, ""),
             new Binding(4, "phone_down", "Phone navigate down", 0x28, 0, "", "down"),
             new Binding(4, "phone_left", "Phone navigate left", 0x25, 0, "", "left"),
-            new Binding(4, "phone_right", "Phone navigate right", 0x27, 0, "", "right"),
+            new Binding(4, "phone_right", "Phone navigate right", 0x27, 0, ""),
             new Binding(4, "sniper_zoom_in", "Sniper zoom in", 0x21, 0, "INPUT_SNIPER_ZOOM-,INPUT_SNIPER_ZOOM_IN_ONLY,INPUT_SNIPER_ZOOM_IN_SECONDARY"),
             new Binding(4, "sniper_zoom_out", "Sniper zoom out", 0x22, 0, "INPUT_SNIPER_ZOOM+,INPUT_SNIPER_ZOOM_OUT_ONLY,INPUT_SNIPER_ZOOM_OUT_SECONDARY"),
             new Binding(4, "reveal_hud", "Reveal HUD / expand radar", 0x5A, 0, "INPUT_REVEAL_HUD,INPUT_SELECT_RADAR_MODE"),
-            new Binding(4, "item_wheel", "Select item wheel", 0x56, 0, "INPUT_SELECT_ITEM_WHEEL"),
+            new Binding(4, "item_wheel", "Select item wheel", 0x51, 0x56, "INPUT_SELECT_ITEM_WHEEL,INPUT_SELECT_NEXT_WHEEL"),
             new Binding(4, "emote_wheel", "Open emote wheel", 0x47, 0, "INPUT_OPEN_EMOTE_WHEEL"),
             new Binding(4, "headlights", "Vehicle headlights", 0x4C, 0, "INPUT_VEH_HEADLIGHT,INPUT_VEH_HEADLIGHT_NEXT"),
         };
@@ -1522,7 +1529,7 @@ namespace OceanDrive
             }
         }
 
-        const string DefaultCatalog = "# default-catalog 6";
+        const string DefaultCatalog = "# default-catalog 7";
 
         public readonly int[] Keys = new int[Rows.Length * 2];
 
@@ -1547,7 +1554,8 @@ namespace OceanDrive
             ActionBindings set = new ActionBindings();
             bool upgradeProfile = Array.IndexOf(lines, DefaultCatalog) < 0;
             bool fromCatalogFive = Array.IndexOf(lines, "# default-catalog 5") >= 0;
-            bool upgradeLoot = upgradeProfile && !fromCatalogFive && Array.IndexOf(lines, "# default-catalog 3") < 0 && Array.IndexOf(lines, "# default-catalog 4") < 0;
+            bool fromCatalogSix = Array.IndexOf(lines, "# default-catalog 6") >= 0;
+            bool upgradeLoot = upgradeProfile && !fromCatalogFive && !fromCatalogSix && Array.IndexOf(lines, "# default-catalog 3") < 0 && Array.IndexOf(lines, "# default-catalog 4") < 0;
             foreach (string line in lines)
             {
                 if (!line.StartsWith("# bind ", StringComparison.Ordinal)) continue;
@@ -1560,8 +1568,9 @@ namespace OceanDrive
                 {
                     bool oldMelee = upgradeProfile && fromCatalogFive && parts[0] == "melee" && a == 0x58 && bkey == 0;
                     bool oldLoot = upgradeLoot && parts[0] == "INPUT_LOOT3" && a == 0x20 && bkey == 0;
-                    set.Keys[row * 2] = oldMelee || oldLoot ? Rows[row].Primary : a;
-                    set.Keys[row * 2 + 1] = oldMelee ? Rows[row].Secondary : bkey;
+                    bool oldItemWheel = upgradeProfile && (fromCatalogSix || fromCatalogFive) && parts[0] == "item_wheel" && a == 0x56 && bkey == 0;
+                    set.Keys[row * 2] = oldMelee || oldLoot || oldItemWheel ? Rows[row].Primary : a;
+                    set.Keys[row * 2 + 1] = oldMelee || oldItemWheel ? Rows[row].Secondary : bkey;
                 }
             }
             return set;

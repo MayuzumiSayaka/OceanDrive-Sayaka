@@ -780,49 +780,83 @@ impl State {
         }
         let keyboard = if actions {
             #[cfg(windows)]
-            let wheel = keys.iter().any(|key| victory_loader::action_keys::pad_wheel_key(key.virtual_key));
+            let native = victory_loader::action_keys::title_mod();
             #[cfg(not(windows))]
-            let wheel = false;
-            #[cfg(windows)]
-            let focus = keys.iter().any(|key| victory_loader::action_keys::pad_focus_key(key.virtual_key));
-            #[cfg(not(windows))]
-            let focus = false;
-            #[cfg(windows)]
-            victory_loader::action_keys::sample_host_keys(keys.iter().map(|key| key.virtual_key));
-            #[cfg(windows)]
-            let [accelerate, reverse, left, right] =
-                victory_loader::action_keys::vehicle_motion(keys.iter().map(|key| key.virtual_key));
-            #[cfg(not(windows))]
-            let [accelerate, reverse, left, right] = [false; 4];
-            #[cfg(windows)]
-            let dpad = keys.iter().fold(0, |buttons, key| {
-                let directions = victory_loader::action_keys::pad_phone_keys(key.virtual_key);
-                buttons | directions.into_iter().zip([UP, DOWN, LEFT, RIGHT])
-                    .filter_map(|(pressed, button)| pressed.then_some(button)).fold(0, |a,b| a | b)
-            });
-            #[cfg(not(windows))]
-            let dpad = 0;
-            #[cfg(windows)]
-            let [forward, back, walk_left, walk_right, fire, aim, melee, sprint, loot, jump] =
-                victory_loader::action_keys::foot_controls(keys.iter().map(|key| key.virtual_key));
-            #[cfg(not(windows))]
-            let [forward, back, walk_left, walk_right, fire, aim, melee, sprint, loot, jump] = [false; 10];
-            let digit = |key| f32::from(u8::from(key));
-            PadState {
-                buttons: (if confirm || jump { A } else { 0 })
-                    | (if wheel { LEFT_SHOULDER } else { 0 })
-                    | dpad
-                    | (if melee && !fire { X } else { 0 })
-                    | (if sprint { LEFT_STICK } else { 0 })
-                    | (if focus { RIGHT_STICK } else { 0 })
-                    | (if loot { Y } else { 0 }),
-                left_x: digit(right || walk_right) - digit(left || walk_left),
-                left_y: digit(forward) - digit(back),
-                right_trigger: digit(accelerate || fire),
-                left_trigger: digit(reverse || aim),
-                right_x: mouse.x,
-                right_y: mouse.y,
-                ..PadState::default()
+            let native = false;
+            if native {
+                #[cfg(windows)]
+                victory_loader::action_keys::sample_host_keys(keys.iter().map(|key| key.virtual_key));
+                #[cfg(windows)]
+                let wheel = keys.iter().any(|key| victory_loader::action_keys::pad_wheel_key(key.virtual_key));
+                #[cfg(not(windows))]
+                let wheel = false;
+                #[cfg(windows)]
+                let dpad = keys.iter().fold(0, |buttons, key| {
+                    let directions = victory_loader::action_keys::pad_phone_keys(key.virtual_key);
+                    buttons | directions.into_iter().zip([UP, DOWN, LEFT, RIGHT])
+                        .filter_map(|(pressed, button)| pressed.then_some(button)).fold(0, |a, b| a | b)
+                });
+                #[cfg(not(windows))]
+                let dpad = 0;
+                let held = |vk: u8| keys.iter().any(|key| key.virtual_key == vk);
+                let sprint = held(0xa0) || held(0xa1) || held(0x7f);
+                let digit = |down: bool| f32::from(u8::from(down));
+                PadState {
+                    buttons: (if confirm { A } else { 0 })
+                        | (if wheel { LEFT_SHOULDER } else { 0 })
+                        | dpad
+                        | (if held(b'E') { RIGHT } else { 0 })
+                        | (if sprint { LEFT_STICK } else { 0 }),
+                    left_x: digit(held(b'D')) - digit(held(b'A')),
+                    left_y: digit(held(b'W')) - digit(held(b'S')),
+                    right_x: digit(held(b'L')) - digit(held(b'J')),
+                    right_y: digit(held(b'I')) - digit(held(b'K')),
+                    ..PadState::default()
+                }
+            } else {
+                #[cfg(windows)]
+                let wheel = keys.iter().any(|key| victory_loader::action_keys::pad_wheel_key(key.virtual_key));
+                #[cfg(not(windows))]
+                let wheel = false;
+                #[cfg(windows)]
+                let focus = keys.iter().any(|key| victory_loader::action_keys::pad_focus_key(key.virtual_key));
+                #[cfg(not(windows))]
+                let focus = false;
+                #[cfg(windows)]
+                let [accelerate, reverse, left, right] =
+                    victory_loader::action_keys::vehicle_motion(keys.iter().map(|key| key.virtual_key));
+                #[cfg(not(windows))]
+                let [accelerate, reverse, left, right] = [false; 4];
+                #[cfg(windows)]
+                let dpad = keys.iter().fold(0, |buttons, key| {
+                    let directions = victory_loader::action_keys::pad_phone_keys(key.virtual_key);
+                    buttons | directions.into_iter().zip([UP, DOWN, LEFT, RIGHT])
+                        .filter_map(|(pressed, button)| pressed.then_some(button)).fold(0, |a,b| a | b)
+                });
+                #[cfg(not(windows))]
+                let dpad = 0;
+                #[cfg(windows)]
+                let [forward, back, walk_left, walk_right, fire, aim, melee, sprint, loot, jump] =
+                    victory_loader::action_keys::foot_controls(keys.iter().map(|key| key.virtual_key));
+                #[cfg(not(windows))]
+                let [forward, back, walk_left, walk_right, fire, aim, melee, sprint, loot, jump] = [false; 10];
+                let digit = |key| f32::from(u8::from(key));
+                PadState {
+                    buttons: (if confirm || jump { A } else { 0 })
+                        | (if wheel { LEFT_SHOULDER } else { 0 })
+                        | dpad
+                        | (if melee && !fire { X } else { 0 })
+                        | (if sprint { LEFT_STICK } else { 0 })
+                        | (if focus { RIGHT_STICK } else { 0 })
+                        | (if loot { Y } else { 0 }),
+                    left_x: digit(right || walk_right) - digit(left || walk_left),
+                    left_y: digit(forward) - digit(back),
+                    right_trigger: digit(accelerate || fire),
+                    left_trigger: digit(reverse || aim),
+                    right_x: mouse.x,
+                    right_y: mouse.y,
+                    ..PadState::default()
+                }
             }
         } else {
             fallback_with(&keys, mouse, c)
@@ -1657,6 +1691,7 @@ mod host {
             if super::script_input_only() || !focused() {
                 self.mouse.0 = 0.0;
                 self.mouse.1 = 0.0;
+                victory_loader::action_keys::sample_host_mouse(0, 0, c.sensitivity, c.invert_y);
                 return Mouse::default();
             }
             let buttons = [0x01_u8, 0x02, 0x04, 0x05, 0x06]
@@ -1665,7 +1700,12 @@ mod host {
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect();
             if !c.mouse {
+                victory_loader::action_keys::sample_host_mouse(0, 0, c.sensitivity, c.invert_y);
                 return Mouse { buttons, ..Default::default() };
+            }
+            if victory_loader::action_keys::title_mod() {
+                victory_loader::action_keys::sample_host_mouse(dx, dy, c.sensitivity, c.invert_y);
+                return Mouse { buttons, x: 0.0, y: 0.0 };
             }
             // Smoothed over about 25 ms: the title reads the pad once a frame.
             let a = (dt / 0.025).min(1.0);

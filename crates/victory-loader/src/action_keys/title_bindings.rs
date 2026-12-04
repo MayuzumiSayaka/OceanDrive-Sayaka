@@ -175,31 +175,35 @@ unsafe fn add_entry(base: usize, action: usize) -> (u32, Vec<u32>) {
     if records.is_null() {
         return (id, Vec::new());
     }
-    let descriptor = unsafe { allocate(8, std::mem::size_of::<Descriptor>()) }.cast::<Descriptor>();
-    if descriptor.is_null() {
+    let descriptors_buf =
+        unsafe { allocate(8, missing.len() * std::mem::size_of::<Descriptor>()) }
+            .cast::<Descriptor>();
+    if descriptors_buf.is_null() {
         let free = unsafe {
             std::mem::transmute::<usize, unsafe extern "system" fn(*mut u8)>(base + FREE)
         };
         unsafe { free(records.cast()) };
         return (id, Vec::new());
     }
+    let extra = [read(desc + 0x10) as u64, read(desc + 0x18) as u64];
     for (i, &(_, key, flags)) in missing.iter().enumerate() {
-        unsafe { records.add(i).write([key, 0xf000, flags]) };
-    }
-    unsafe {
-        descriptor.write(Descriptor {
-            records: NativeList {
-                capacity: missing.len() as u32,
-                count: missing.len() as u32,
-                items: records,
-            },
-            extra: [read(desc + 0x10) as u64, read(desc + 0x18) as u64],
-        });
+        unsafe {
+            let rec = records.add(i);
+            rec.write([key, 0xf000, flags]);
+            descriptors_buf.add(i).write(Descriptor {
+                records: NativeList {
+                    capacity: 1,
+                    count: 1,
+                    items: rec,
+                },
+                extra,
+            });
+        }
     }
     let descriptors = NativeList {
-        capacity: 1,
-        count: 1,
-        items: descriptor,
+        capacity: missing.len() as u32,
+        count: missing.len() as u32,
+        items: descriptors_buf,
     };
     let group = Group {
         owner,
@@ -222,7 +226,7 @@ unsafe fn add_entry(base: usize, action: usize) -> (u32, Vec<u32>) {
             std::mem::transmute::<usize, unsafe extern "system" fn(*mut u8)>(base + FREE)
         };
         unsafe {
-            free(descriptor.cast());
+            free(descriptors_buf.cast());
             free(records.cast());
         }
         return (id, Vec::new());

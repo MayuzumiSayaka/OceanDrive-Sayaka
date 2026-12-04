@@ -44,6 +44,10 @@ pub fn ready() -> bool {
     READY.load(Relaxed)
 }
 
+pub fn title_mod() -> bool {
+    TITLE_MOD.load(Relaxed)
+}
+
 /// The user selector reads the gamepad's A button directly. Use that path
 /// until the relay has seen an active movement binding in play.
 pub fn pad_confirm_key(vk: u8) -> bool {
@@ -724,8 +728,18 @@ impl State {
 // Native keys use separate RAGE sources for button and signed axis input.
 const AXIS_BASE: u32 = 0x100;
 const AXIS_COUNT: usize = 256;
+const MOUSE_AXIS_X: u32 = AXIS_BASE + AXIS_COUNT as u32;
+const MOUSE_AXIS_Y: u32 = MOUSE_AXIS_X + 1;
 const KEY_WORDS: usize = 4;
-const SOURCE_WORDS: usize = KEY_WORDS + AXIS_COUNT.div_ceil(64);
+const SOURCE_WORDS: usize = KEY_WORDS + (AXIS_COUNT + 2).div_ceil(64);
+const MOUSE_SCALE: f32 = 0.06;
+const MOUSE_DEADZONE: f32 = 0.18;
+
+static MOUSE_DELTA: [std::sync::atomic::AtomicI32; 2] = [
+    std::sync::atomic::AtomicI32::new(0),
+    std::sync::atomic::AtomicI32::new(0),
+];
+static MOUSE_CONFIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[derive(Clone, Copy, Default)]
 struct AxisBinds {
@@ -746,6 +760,16 @@ static NATIVE_AXES: OnceLock<Vec<AxisBinds>> = OnceLock::new();
 fn native_record(key: u8, action: Action, axes: &mut Vec<AxisBinds>) -> (u32, u32, u32) {
     let mut axis = action.sign.map(|sign| (action.id, sign));
     for (left, right, combined) in [
+        (
+            "INPUT_MOVE_LEFT_ONLY",
+            "INPUT_MOVE_RIGHT_ONLY",
+            "INPUT_MOVE_LR",
+        ),
+        (
+            "INPUT_MOVE_UP_ONLY",
+            "INPUT_MOVE_DOWN_ONLY",
+            "INPUT_MOVE_UD",
+        ),
         (
             "INPUT_VEH_CAR_TURN_LEFT_ONLY",
             "INPUT_VEH_CAR_TURN_RIGHT_ONLY",
@@ -820,6 +844,9 @@ struct HostKeys {
     delivered: [u64; KEY_WORDS],
     axes: [i8; AXIS_COUNT],
     delivered_axes: [i8; AXIS_COUNT],
+    mouse: [f32; 2],
+    delivered_mouse: [f32; 2],
+    mouse_at: Option<Instant>,
     pending: Vec<Event>,
 }
 
@@ -828,6 +855,9 @@ static HOST_KEYS: Mutex<HostKeys> = Mutex::new(HostKeys {
     delivered: [0; KEY_WORDS],
     axes: [0; AXIS_COUNT],
     delivered_axes: [0; AXIS_COUNT],
+    mouse: [0.0; 2],
+    delivered_mouse: [0.0; 2],
+    mouse_at: None,
     pending: Vec::new(),
 });
 
@@ -839,6 +869,7 @@ impl HostKeys {
             self.pending.clear();
             self.sampled = self.delivered;
             self.axes = self.delivered_axes;
+            self.mouse = self.delivered_mouse;
         }
         for (word, (before, after)) in self.sampled.into_iter().zip(next).enumerate() {
             let mut changed = before ^ after;
@@ -868,6 +899,43 @@ impl HostKeys {
         }
         self.axes = axes;
     }
+
+    fn queue_mouse(&mut self, next: [f32; 2]) {
+        if self.pending.len() >= 512 {
+            self.pending.clear();
+            self.sampled = self.delivered;
+            self.axes = self.delivered_axes;
+            self.mouse = self.delivered_mouse;
+        }
+        for (i, (&before, &after)) in self.mouse.iter().zip(&next).enumerate() {
+            if before != after {
+                self.pending.push(Event {
+                    source: (MOUSE_AXIS_X + i as u32) << 8,
+                    kind: 3,
+                    extra: 0,
+                    value: after,
+                });
+            }
+        }
+        self.mouse = next;
+    }
+}
+
+/// Accumulates raw host mouse deltas for delivery once per game frame
+/// in [`deliver_host_keys`], avoiding 8ms poll-thread zeroing between frames.
+pub fn sample_host_mouse(dx: i32, dy: i32, sensitivity: f32, invert_y: bool) {
+    if !TITLE_MOD.load(Relaxed) || !ready() {
+        return;
+    }
+    if dx != 0 {
+        MOUSE_DELTA[0].fetch_add(dx, Relaxed);
+    }
+    if dy != 0 {
+        MOUSE_DELTA[1].fetch_add(dy, Relaxed);
+    }
+    let sens_bits = (sensitivity.clamp(0.1, 10.0) * 100.0).round() as u32;
+    let packed = (sens_bits & 0x7fff_ffff) | (u32::from(invert_y) << 31);
+    MOUSE_CONFIG.store(packed, Relaxed);
 }
 
 /// Receives focused host readings, independently of the console keyboard's
@@ -913,11 +981,53 @@ pub fn deliver_host_keys() {
     };
     let events = {
         let mut host = HOST_KEYS.lock().unwrap_or_else(|p| p.into_inner());
+        let dx = MOUSE_DELTA[0].swap(0, Relaxed);
+        let dy = MOUSE_DELTA[1].swap(0, Relaxed);
+        if dx != 0 || dy != 0 {
+            let packed = MOUSE_CONFIG.load(Relaxed);
+            let sensitivity = if packed == 0 {
+                1.0
+            } else {
+                (packed & 0x7fff_ffff) as f32 / 100.0
+            };
+            let invert_y = (packed >> 31) != 0;
+            let map_delta = |delta: i32, invert: bool| -> f32 {
+                if delta == 0 {
+                    return 0.0;
+                }
+                let raw = (delta as f32 * MOUSE_SCALE * sensitivity) * if invert { -1.0 } else { 1.0 };
+                let mag = (MOUSE_DEADZONE + raw.abs() * (1.0 - MOUSE_DEADZONE)).min(1.0);
+                raw.signum() * mag
+            };
+            let next_mouse = [
+                if title_bindings::linked(MOUSE_AXIS_X) {
+                    map_delta(dx, false)
+                } else {
+                    0.0
+                },
+                if title_bindings::linked(MOUSE_AXIS_Y) {
+                    map_delta(dy, invert_y)
+                } else {
+                    0.0
+                },
+            ];
+            host.mouse_at = Some(Instant::now());
+            if host.mouse != next_mouse {
+                host.queue_mouse(next_mouse);
+            }
+        } else if host.mouse != [0.0; 2]
+            && host
+                .mouse_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(20))
+        {
+            host.queue_mouse([0.0; 2]);
+        }
         if host.pending.is_empty() {
             return;
         }
         host.delivered = host.sampled;
         host.delivered_axes = host.axes;
+        host.delivered_mouse = host.mouse;
         std::mem::take(&mut host.pending)
     };
     let buffer = {
@@ -972,35 +1082,30 @@ pub fn start(base: usize, file: PathBuf) -> std::io::Result<()> {
         let mut axes = Vec::new();
         for (key, binding) in bindings.iter().enumerate() {
             for action in binding.play.iter().chain(&binding.menu) {
-                if ![
-                    joaat("INPUT_OPEN_WHEEL_MENU"),
-                    joaat("INPUT_FOCUS_CAM"),
-                    joaat("INPUT_FOCUS_CAM_HOLD"),
-                    joaat("INPUT_LOOK_BEHIND"),
-                    joaat("INPUT_PHONE"),
-                    joaat("INPUT_REVEAL_HUD"),
-                    joaat("INPUT_SELECT_RADAR_MODE"),
-                    joaat("INPUT_MOVE_UD"),
-                    joaat("INPUT_MOVE_LR"),
-                    joaat("INPUT_MOVE_UP_ONLY"),
-                    joaat("INPUT_MOVE_DOWN_ONLY"),
-                    joaat("INPUT_MOVE_LEFT_ONLY"),
-                    joaat("INPUT_MOVE_RIGHT_ONLY"),
-                    joaat("INPUT_ATTACK"),
-                    joaat("INPUT_AIM"),
-                    joaat("INPUT_MELEE_ATTACK_LIGHT"),
-                    joaat("INPUT_MELEE_ATTACK"),
-                    joaat("INPUT_MELEE_GRAPPLE"),
-                    joaat("INPUT_SPRINT"),
-                    joaat("INPUT_JUMP"),
-                    joaat("INPUT_LOOT"),
-                    joaat("INPUT_LOOT2"),
-                ]
-                .contains(&action.id)
-                {
-                    records.push(native_record(key as u8, *action, &mut axes));
-                }
+                records.push(native_record(key as u8, *action, &mut axes));
             }
+        }
+        for action in [
+            "INPUT_LOOK_LR",
+            "INPUT_SCRIPT_RIGHT_AXIS_X",
+            "INPUT_MINIGAME_FISHING_RIGHT_AXIS_X",
+            "INPUT_FRONTEND_RIGHT_AXIS_X",
+            "INPUT_GAME_MENU_RIGHT_AXIS_X",
+            "INPUT_FRONTEND_MAP_ROTATE_LR",
+            "INPUT_CINEMATIC_CAM_LR",
+        ] {
+            records.push((joaat(action), MOUSE_AXIS_X, 2));
+        }
+        for action in [
+            "INPUT_LOOK_UD",
+            "INPUT_SCRIPT_RIGHT_AXIS_Y",
+            "INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y",
+            "INPUT_FRONTEND_RIGHT_AXIS_Y",
+            "INPUT_GAME_MENU_RIGHT_AXIS_Y",
+            "INPUT_FRONTEND_MAP_ROTATE_UD",
+            "INPUT_CINEMATIC_CAM_UD",
+        ] {
+            records.push((joaat(action), MOUSE_AXIS_Y, 2));
         }
         if axes.len() > AXIS_COUNT {
             return Err(std::io::Error::other("too many native input axes"));
@@ -1062,31 +1167,8 @@ pub fn start(base: usize, file: PathBuf) -> std::io::Result<()> {
             }
             if TITLE_MOD.load(Relaxed) {
                 READY.store(true, Relaxed);
-                tracing::info!("host keyboard transport ready for native RAGE sources");
-                let mut table = ActionTable {
-                    entries: Vec::new(),
-                };
-                loop {
-                    std::thread::sleep(Duration::from_millis(25));
-                    if !FOOT_KEYS_DOWN.load(Relaxed) && !NATIVE_IN_VEHICLE.load(Relaxed) {
-                        continue;
-                    }
-                    if ActionTable::read(base, &mut table.entries) {
-                        let context = table.context();
-                        NATIVE_IN_BOAT.store(context == Context::Boat, Relaxed);
-                        let vehicle = matches!(
-                            context,
-                            Context::Drive | Context::Boat | Context::Fly | Context::Bike
-                        );
-                        if NATIVE_IN_VEHICLE.swap(vehicle, Relaxed) != vehicle {
-                            tracing::info!(
-                                ?context,
-                                enabled = !vehicle,
-                                "stock on-foot controls"
-                            );
-                        }
-                    }
-                }
+                tracing::info!("host keyboard and mouse transport ready for native RAGE sources");
+                return;
             }
             // Subscriber node layout: object, callback, next, and reserved space.
             let node = Box::leak(Box::new([

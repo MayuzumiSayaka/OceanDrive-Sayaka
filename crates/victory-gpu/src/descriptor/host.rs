@@ -2517,6 +2517,11 @@ fn constant_host_and_holds() -> Option<(&'static crate::host::Host, bool)> {
     Some((host()?, holds))
 }
 
+fn direct_dynamic_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OCEAN_DIRECT_DYNAMIC_CBV").as_deref() != Ok("0"))
+}
+
 struct DynamicSlots {
     taken: Box<[u64]>,
     len: usize,
@@ -4672,12 +4677,24 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
-        // SAFETY: a slot of our heap; the memory is the caller's.
-        unsafe {
-            host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
-        };
-        self.put(index);
+        if direct_dynamic_cbv() && !self.sampler {
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            // SAFETY: a slot of our heap; the memory is the caller's and each dynamic slot is unique per draw.
+            unsafe {
+                host.device
+                    .CreateConstantBufferView(Some(&desc), self.cpu(index))
+            };
+        } else {
+            // SAFETY: a slot of our heap; the memory is the caller's.
+            unsafe {
+                host.device
+                    .CreateConstantBufferView(Some(&desc), self.at(index))
+            };
+            self.put(index);
+        }
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {

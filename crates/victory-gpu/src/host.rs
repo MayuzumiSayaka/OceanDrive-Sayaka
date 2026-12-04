@@ -4573,8 +4573,14 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    let before = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
+    if ranges.len() == before {
+        return;
+    }
+    if !ranges.windows(2).all(|w| w[0] <= w[1]) {
+        ranges.sort_unstable();
+    }
     let mut used: usize = 0;
     for i in 0..ranges.len() {
         let (from, to) = ranges[i];
@@ -7557,17 +7563,21 @@ impl Host {
         let _measured_after = crate::stall::begin(crate::stall::Phase::AfterSend);
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let mut new_reads = Vec::new();
+        join_ranges(&mut new_reads, sent.shared_reads.ranges());
+        let mut new_written = Vec::new();
+        join_ranges(
+            &mut new_written,
+            sent.back
+                .iter()
+                .flat_map(|(shadow, ranges)| shadow.write_aliases(ranges))
+                .chain(sent.texture_back_ranges.iter().copied()),
+        );
         let most = {
             let mut line = line();
             let Line { line: items, written, reads, lists: flying, target, .. } = &mut *line;
-            join_ranges(reads, sent.shared_reads.ranges());
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| shadow.write_aliases(ranges))
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_ranges(reads, new_reads);
+            join_ranges(written, new_written);
             *flying += order.len();
             *target = *submitted;
             items.push(Late::Run(Flight {

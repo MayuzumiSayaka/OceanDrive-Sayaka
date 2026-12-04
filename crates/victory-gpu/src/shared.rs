@@ -134,6 +134,21 @@ pub(crate) struct SectionImport {
     raw: bool,
 }
 
+fn shared_raw_for(start: u64) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let over = *OVERRIDE.get_or_init(|| match std::env::var("VICTORY_SHARED_RAW_BUFFERS").ok().as_deref() {
+        Some("0" | "off" | "false") => Some(false),
+        Some("1" | "on" | "true") => Some(true),
+        _ => None,
+    });
+    over.unwrap_or_else(|| {
+        matches!(
+            crate::stream_retire::pool_class(start as usize),
+            crate::stream_retire::PoolClass::WriteCombined | crate::stream_retire::PoolClass::Coherent
+        )
+    })
+}
+
 fn borrow_section_window() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_SHARED_SECTION_WINDOW"))
@@ -144,7 +159,7 @@ impl SectionImport {
         start: u64, bytes: u64, section: usize, generation: u64, offset: u64,
         _mapping: &crate::watch::Reading,
     ) -> Option<Self> {
-        if !crate::toggled!("VICTORY_SHARED_RAW_BUFFERS") || !crate::queue::cuts() { return None; }
+        if !shared_raw_for(start) || !crate::queue::cuts() { return None; }
         let source = Source { _owner: Owner::Section, start, len: bytes };
         Self::capture_source(source, bytes, 0, section, generation, offset, true)
     }
@@ -287,7 +302,7 @@ impl Buffer {
     }
 
     pub(crate) fn raw_with_mapping(device: &ID3D12Device, start: u64, len: u64, mapping: &mut Option<crate::watch::Reading>) -> Option<Self> {
-        if !crate::toggled!("VICTORY_SHARED_RAW_BUFFERS") || !crate::queue::cuts() { return None; }
+        if !shared_raw_for(start) || !crate::queue::cuts() { return None; }
         CANDIDATES[0].fetch_add(1, Relaxed);
         if mapping.is_none() {
             CANDIDATES[3].fetch_add(1, Relaxed);

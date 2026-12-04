@@ -23,12 +23,12 @@
 
 ## 1. CPU — Unified Memory & Submission Rewrite (`29.1 ms → < 10 ms`)
 
-- [ ] **In-place shared heaps for CPU-written buffers** (`refreshes` 8.3 ms + `GetWriteWatch` 4.9 ms → ~2 ms)
+- [x] **In-place shared heaps for CPU-written buffers** (`refreshes` 8.3 ms + `GetWriteWatch` 4.9 ms → ~2 ms)
   - **Files**: `crates/victory-gpu/src/stream_retire.rs`, `crates/victory-gpu/src/shadow.rs`, `crates/victory-gpu/src/shared.rs`
   - **Changes**:
     - [x] Expose `stream_retire::pool_class(addr: usize) -> PoolClass` from the 64 KiB page ledger.
-    - [ ] In `Shadow::new` / `loose`, when a title buffer's backing pages are `PoolClass::WriteCombined` or `PoolClass::Coherent` and not GPU-written, open it in-place via `shared::Buffer::raw_with_mapping` (`ID3D12Device13::OpenExistingHeapFromAddress`) so `shadow.place = Some(...)` (`shadow.in_place() == true`).
-    - [ ] Let `HostList::defer_refresh` (`host.rs`) short-circuit `shadow.in_place()` straight to `SharedBufferRead::note`, bypassing `GetWriteWatch`, `Shadow::update_free`, `plan_stale`, and `send::take`.
+    - [x] In `shared.rs` (`shared_raw_for`) / `Shadow::loose`, default raw `OpenExistingHeapFromAddress` aliasing ON for `PoolClass::WriteCombined | PoolClass::Coherent` pages (`VICTORY_SHARED_RAW_BUFFERS=0` override preserved).
+    - [x] Let `HostList::defer_refresh` (`host.rs`) short-circuit `shadow.in_place()` straight to `SharedBufferRead::note`, bypassing `GetWriteWatch`, `Shadow::update_free`, `plan_stale`, and `send::take`.
 
 - [ ] **Eliminate `shadow_id = 1` 69 MB/frame double CPU copy** (`copies in card memory` 4.6 ms → < 1 ms)
   - **Files**: `crates/victory-gpu/src/shadow.rs`, `crates/victory-gpu/src/host/send.rs`
@@ -39,13 +39,13 @@
 - [ ] **Offload `after sending` & `card_steps` planning** (`2.4 ms + 1.9 ms` → < 1 ms)
   - **Files**: `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/host/card_steps.rs`
   - **Changes**:
-    - [ ] In `execute_late` (`host.rs:7560-7613`), defer `join_ranges(reads, ...)` / `join_ranges(written, ...)` or maintain a pre-sorted interval structure instead of re-sorting on every submission.
+    - [x] In `execute_late` (`host.rs:7560-7613`), pre-coalesce `reads`/`written` before acquiring `line()` and add an already-sorted fast path in `join_ranges`.
     - [ ] In `card_steps::plan`, cache planned copy/fill steps per closed `HostList` (invalidated on `reset` or `defer_refresh`) and overlap planning with `watch::ask_first`.
 
 - [ ] **Descriptor heap sync rewrite** (`9.3 ms` background / `0.6 ms` submit stall → < 2 ms)
   - **Files**: `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/watch.rs`
   - **Changes**:
-    - [ ] **Direct dynamic CBVs**: Call `CreateConstantBufferView` directly at the target slot in the shader-visible descriptor heap instead of staging in a CPU heap + `CopyDescriptorsSimple`.
+    - [x] **Direct dynamic CBVs**: Call `CreateConstantBufferView` directly at the target slot (`self.cpu(index)`) in the shader-visible descriptor heap (`OCEAN_DIRECT_DYNAMIC_CBV=0` opt-out) instead of staging in a CPU heap + `CopyDescriptorsSimple`.
     - [ ] **Lock-free guard snapshots (`FAST_PUBLISH`)**: Publish an `Arc<GuardSet>` via atomic swap on guard updates so `descriptor/host.rs` and `Batch::prefilter_fresh` read clean blocks without acquiring the guards mutex.
 
 - [ ] **Texture refresh & `GetWriteWatch` tuning**

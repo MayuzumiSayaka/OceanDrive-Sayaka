@@ -33,6 +33,8 @@ static PHONE_KEYS: [AtomicU16; 6] = [const { AtomicU16::new(0) }; 6];
 static FOOT_KEYS: [AtomicU16; 11] = [const { AtomicU16::new(0) }; 11];
 static FOOT_ALT_MOVEMENT: [AtomicU16; 4] = [const { AtomicU16::new(0) }; 4];
 static FOOT_KEYS_DOWN: AtomicBool = AtomicBool::new(false);
+static CONTEXT_KEYS: AtomicU16 = AtomicU16::new(u16::from_le_bytes([b'E', 0]));
+static ENTER_KEYS: AtomicU16 = AtomicU16::new(u16::from_le_bytes([b'F', 0]));
 static NATIVE_IN_VEHICLE: AtomicBool = AtomicBool::new(false);
 static NATIVE_IN_BOAT: AtomicBool = AtomicBool::new(false);
 static VEHICLE_KEYS: [AtomicU16; 4] = [const { AtomicU16::new(0) }; 4];
@@ -77,6 +79,69 @@ pub fn pad_phone_keys(vk: u8) -> [bool; 4] {
         bound(2),
         bound(3),
     ]
+}
+
+/// Samples the user's configured bindings for the handful of console-only pad channels
+/// (wheel, focus/look-behind, sprint, loot/enter, context/unhook, fire, and left stick)
+/// while keeping mouse look and aiming 100% native on device 0 (no aim assist).
+pub fn native_pad_controls(keys: impl Iterator<Item = u8>) -> ([bool; 10], bool, bool, bool) {
+    let matches = |vk: u8, key: u8| {
+        vk != 0
+            && (vk == key
+                || matches!(
+                    (vk, key),
+                    (0x10, 0xa0 | 0xa1) | (0x11, 0xa2 | 0xa3) | (0x12, 0xa4 | 0xa5)
+                ))
+    };
+    let primary = FOOT_KEYS
+        .each_ref()
+        .map(|key| key.load(Relaxed).to_le_bytes());
+    let alternate = FOOT_ALT_MOVEMENT
+        .each_ref()
+        .map(|key| key.load(Relaxed).to_le_bytes());
+    let enter = ENTER_KEYS.load(Relaxed).to_le_bytes();
+    let context = CONTEXT_KEYS.load(Relaxed).to_le_bytes();
+    let wheel_pair = WHEEL_KEYS.load(Relaxed).to_le_bytes();
+    let focus_pairs = FOCUS_KEYS.each_ref().map(|k| k.load(Relaxed).to_le_bytes());
+
+    let mut held = [false; 11];
+    let mut enter_down = false;
+    let mut context_down = false;
+    let mut wheel_down = false;
+    let mut focus_down = false;
+
+    for key in keys {
+        for (pressed, pair) in held.iter_mut().zip(primary) {
+            *pressed |= pair.into_iter().any(|vk| matches(vk, key));
+        }
+        for (pressed, pair) in held.iter_mut().zip(alternate) {
+            *pressed |= pair.into_iter().any(|vk| matches(vk, key));
+        }
+        enter_down |= enter.into_iter().any(|vk| matches(vk, key));
+        context_down |= context.into_iter().any(|vk| matches(vk, key));
+        wheel_down |= wheel_pair.into_iter().any(|vk| matches(vk, key));
+        focus_down |= focus_pairs
+            .iter()
+            .any(|pair| pair.into_iter().any(|vk| matches(*vk, key)));
+    }
+    let [forward, back, left, right, fire, aim, melee, sprint, loot, loot2, jump] = held;
+    (
+        [
+            forward,
+            back,
+            left,
+            right,
+            fire,
+            aim,
+            melee,
+            sprint,
+            loot || loot2 || enter_down,
+            jump,
+        ],
+        wheel_down,
+        focus_down,
+        context_down,
+    )
 }
 
 /// Sample the original stick, trigger and button controls used on foot.
@@ -148,6 +213,8 @@ fn read_pad_keys(text: &str) {
         ("INPUT_LOOT", [b'F', 0], &FOOT_KEYS[8]),
         ("INPUT_LOOT2", [b'F', 0], &FOOT_KEYS[9]),
         ("jump", [0x20, 0], &FOOT_KEYS[10]),
+        ("enter", [b'F', 0], &ENTER_KEYS),
+        ("context", [b'E', 0], &CONTEXT_KEYS),
         ("INPUT_MOVE_UD-", [0, 0], &FOOT_ALT_MOVEMENT[0]),
         ("INPUT_MOVE_UD+", [0, 0], &FOOT_ALT_MOVEMENT[1]),
         ("INPUT_MOVE_LR-", [0, 0], &FOOT_ALT_MOVEMENT[2]),
@@ -732,8 +799,8 @@ const MOUSE_AXIS_X: u32 = AXIS_BASE + AXIS_COUNT as u32;
 const MOUSE_AXIS_Y: u32 = MOUSE_AXIS_X + 1;
 const KEY_WORDS: usize = 4;
 const SOURCE_WORDS: usize = KEY_WORDS + (AXIS_COUNT + 2).div_ceil(64);
-const MOUSE_SCALE: f32 = 0.06;
-const MOUSE_DEADZONE: f32 = 0.18;
+const MOUSE_SCALE: f32 = 0.045;
+const MOUSE_DEADZONE: f32 = 0.0;
 
 static MOUSE_DELTA: [std::sync::atomic::AtomicI32; 2] = [
     std::sync::atomic::AtomicI32::new(0),
@@ -1018,7 +1085,7 @@ pub fn deliver_host_keys() {
         } else if host.mouse != [0.0; 2]
             && host
                 .mouse_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_millis(20))
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(2))
         {
             host.queue_mouse([0.0; 2]);
         }
@@ -1207,4 +1274,63 @@ pub fn start(base: usize, file: PathBuf) -> std::io::Result<()> {
             }
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_pad_controls_respects_rebinds_and_mouse_codes() {
+        read_pad_keys(
+            "# bind forward 5A 00\n\
+             # bind back 53 00\n\
+             # bind left 51 00\n\
+             # bind right 44 00\n\
+             # bind fire 01 43\n\
+             # bind sprint 10 05\n\
+             # bind enter 46 00\n\
+             # bind context 45 00\n\
+             # bind jump 20 00\n\
+             # bind wheel 04 09\n\
+             # bind look_behind 48 00\n",
+        );
+
+        let ([forward, back, left, right, fire, _aim, _melee, sprint, loot, jump], wheel, focus, context) =
+            native_pad_controls([b'Z', b'Q', 0x7c, 0xa0, b'F', b'E', 0x20, 0x09, b'H'].into_iter());
+        assert!(forward && !back && left && !right);
+        assert!(fire && sprint && loot && jump && wheel && focus && context);
+
+        // Mouse 4 (0x05 -> 0x7f) triggers sprint, Middle Mouse (0x04 -> 0x7e) triggers wheel.
+        let ([_, _, _, _, _, _, _, sprint_m4, _, _], wheel_mmb, _, _) =
+            native_pad_controls([0x7f, 0x7e].into_iter());
+        assert!(sprint_m4 && wheel_mmb);
+    }
+
+    #[test]
+    fn native_record_combines_move_only_actions_into_axes() {
+        let mut axes = Vec::new();
+        let up = native_record(
+            b'W',
+            Action {
+                context: Some(Context::Foot),
+                id: joaat("INPUT_MOVE_UP_ONLY"),
+                sign: None,
+            },
+            &mut axes,
+        );
+        let down = native_record(
+            b'S',
+            Action {
+                context: Some(Context::Foot),
+                id: joaat("INPUT_MOVE_DOWN_ONLY"),
+                sign: None,
+            },
+            &mut axes,
+        );
+        assert_eq!(up.0, joaat("INPUT_MOVE_UD"));
+        assert_eq!(down.0, joaat("INPUT_MOVE_UD"));
+        assert_eq!(up.1, down.1);
+        assert_eq!(up.2, 2);
+    }
 }

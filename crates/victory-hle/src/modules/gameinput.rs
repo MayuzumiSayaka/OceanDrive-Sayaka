@@ -787,9 +787,11 @@ impl State {
                 #[cfg(windows)]
                 victory_loader::action_keys::sample_host_keys(keys.iter().map(|key| key.virtual_key));
                 #[cfg(windows)]
-                let wheel = keys.iter().any(|key| victory_loader::action_keys::pad_wheel_key(key.virtual_key));
+                let ([forward, back, walk_left, walk_right, fire, _aim, _melee, sprint, loot, jump], wheel, focus, context) =
+                    victory_loader::action_keys::native_pad_controls(keys.iter().map(|key| key.virtual_key));
                 #[cfg(not(windows))]
-                let wheel = false;
+                let ([forward, back, walk_left, walk_right, fire, _aim, _melee, sprint, loot, jump], wheel, focus, context) =
+                    ([false; 10], false, false, false);
                 #[cfg(windows)]
                 let dpad = keys.iter().fold(0, |buttons, key| {
                     let directions = victory_loader::action_keys::pad_phone_keys(key.virtual_key);
@@ -799,18 +801,20 @@ impl State {
                 #[cfg(not(windows))]
                 let dpad = 0;
                 let held = |vk: u8| keys.iter().any(|key| key.virtual_key == vk);
-                let sprint = held(0xa0) || held(0xa1) || held(0x7f);
                 let digit = |down: bool| f32::from(u8::from(down));
                 PadState {
-                    buttons: (if confirm { A } else { 0 })
+                    buttons: (if confirm || jump { A } else { 0 })
                         | (if wheel { LEFT_SHOULDER } else { 0 })
                         | dpad
-                        | (if held(b'E') { RIGHT } else { 0 })
-                        | (if sprint { LEFT_STICK } else { 0 }),
-                    left_x: digit(held(b'D')) - digit(held(b'A')),
-                    left_y: digit(held(b'W')) - digit(held(b'S')),
-                    right_x: digit(held(b'L')) - digit(held(b'J')),
-                    right_y: digit(held(b'I')) - digit(held(b'K')),
+                        | (if context { RIGHT } else { 0 })
+                        | (if loot { Y } else { 0 })
+                        | (if sprint { LEFT_STICK } else { 0 })
+                        | (if focus { RIGHT_STICK } else { 0 }),
+                    left_x: digit(walk_right) - digit(walk_left),
+                    left_y: digit(forward) - digit(back),
+                    right_x: if wheel { mouse.x } else { digit(held(b'L')) - digit(held(b'J')) },
+                    right_y: if wheel { mouse.y } else { digit(held(b'I')) - digit(held(b'K')) },
+                    right_trigger: digit(fire),
                     ..PadState::default()
                 }
             } else {
@@ -1705,7 +1709,6 @@ mod host {
             }
             if victory_loader::action_keys::title_mod() {
                 victory_loader::action_keys::sample_host_mouse(dx, dy, c.sensitivity, c.invert_y);
-                return Mouse { buttons, x: 0.0, y: 0.0 };
             }
             // Smoothed over about 25 ms: the title reads the pad once a frame.
             let a = (dt / 0.025).min(1.0);

@@ -206,6 +206,17 @@ fn note_unmapped(base: usize, len: usize) {
     q.push_back((from, to));
 }
 
+/// Looks up the recorded `PoolClass` for `addr`'s 64 KiB page in the post-success
+/// ledger, returning `PoolClass::Unknown` when disabled or unrecorded.
+pub fn pool_class(addr: usize) -> PoolClass {
+    if !enabled() || addr == 0 {
+        return PoolClass::Unknown;
+    }
+    let page = addr / STREAM_PAGE;
+    let g = ledger().read().unwrap_or_else(|e| e.into_inner());
+    g.pages.get(&page).map_or(PoolClass::Unknown, |e| e.class)
+}
+
 /// Returns `true` only if **no** 64 KiB page covering `[addr, addr + bytes)` is
 /// currently live in the post-success mapping ledger. Explicitly preserves
 /// partially unmapped multi-page resources.

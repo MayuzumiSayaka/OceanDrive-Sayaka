@@ -470,7 +470,7 @@ pub(crate) fn bound(
     let bytes = layout.bytes(records, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     let before = list.indirect_state(&dst);
-    record_validated_clamp(c, &list.list, (&dst, before), budget, src, count,
+    record_validated_clamp(c, Some(list), &list.list, (&dst, before), budget, src, count,
         (layout.kind, layout.stride, records), ahead, bytes).then(|| {
         list.indirect_readable(&dst);
         dst
@@ -500,12 +500,13 @@ fn record_clamp_as(
     // SAFETY: live buffers supplied by the harness.
     let src = (unsafe { src.0.GetGPUVirtualAddress() }, src.1);
     let count = count.map(|(buf, off)| (unsafe { buf.GetGPUVirtualAddress() }, off));
-    record_validated_clamp(c, l, dst, budget, src, count, spec, ahead, bytes)
+    record_validated_clamp(c, None, l, dst, budget, src, count, spec, ahead, bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn record_validated_clamp(
     c: &Clamp,
+    host_list: Option<&crate::host::HostList>,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
@@ -579,7 +580,12 @@ fn record_validated_clamp(
     let skip = usize::from(!waits);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        if let Some(hl) = host_list {
+            hl.push_barriers(&first[skip..]);
+            hl.flush_barriers();
+        } else {
+            l.ResourceBarrier(&first[skip..]);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -590,7 +596,11 @@ fn record_validated_clamp(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        if let Some(hl) = host_list {
+            hl.push_barriers(&second[skip..]);
+        } else {
+            l.ResourceBarrier(&second[skip..]);
+        }
     }
     true
 }

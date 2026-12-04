@@ -205,40 +205,6 @@ pub(super) fn record_mapped_card(size: u64, written: bool, elapsed_us: u64) {
     }
 }
 
-pub(super) fn record_card_record(
-    dirty_copies: usize,
-    total_ranges: usize,
-    total_bytes: u64,
-    compared_ranges: usize,
-    elapsed_us: u64,
-) {
-    if !is_recording() {
-        return;
-    }
-    let mut guard = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(rec) = guard.as_mut() {
-        let _ = writeln!(
-            rec.file,
-            "{{\"kind\":\"card_record\",\"copies\":{},\"ranges\":{},\"bytes\":{},\"compared\":{},\"us\":{}}}",
-            dirty_copies, total_ranges, total_bytes, compared_ranges, elapsed_us
-        );
-    }
-}
-
-pub(super) fn record_step(op: &str, a: usize, b: usize, len: usize, elapsed_us: u64) {
-    if !is_recording() {
-        return;
-    }
-    let mut guard = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(rec) = guard.as_mut() {
-        let _ = writeln!(
-            rec.file,
-            "{{\"kind\":\"step\",\"op\":\"{}\",\"a\":{},\"b\":{},\"len\":{},\"us\":{}}}",
-            op, a, b, len, elapsed_us
-        );
-    }
-}
-
 fn finish() {
     let mut guard = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mut rec) = guard.take() {

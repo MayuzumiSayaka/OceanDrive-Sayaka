@@ -1621,6 +1621,23 @@ mod tests {
 const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
+/// Whether consecutive `ResourceBarrier` calls on a [`HostList`] with no GPU
+/// work between them are batched into a single `ResourceBarrier` call
+/// (`OCEAN_MERGE_BARRIERS`, on unless `0`).
+fn merge_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCEAN_MERGE_BARRIERS").is_none_or(|v| v != "0"))
+}
+
+/// Borrowed `D3D12_RESOURCE_BARRIER` queued on a [`HostList`] until the next
+/// GPU command or `Close`. Resources are kept alive by `HostList` until reset.
+#[repr(transparent)]
+struct PendingBarrier(D3D12_RESOURCE_BARRIER);
+
+// SAFETY: `HostList` is recorded by one thread at a time and all referenced
+// D3D12 resources are retained on `HostList` until `reset()`.
+unsafe impl Send for PendingBarrier {}
+
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
@@ -1645,6 +1662,10 @@ pub(crate) struct HostList {
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
+    /// Consecutive barriers queued until the next draw/dispatch/copy/clear/close
+    /// (`OCEAN_MERGE_BARRIERS`).
+    pending_barriers: Mutex<Vec<PendingBarrier>>,
+    has_pending_barriers: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -6153,6 +6174,8 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
+                pending_barriers: Mutex::new(Vec::new()),
+                has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -8961,7 +8984,69 @@ impl HostList {
         times
     }
 
+    /// Queues `barriers` to be emitted as a single `ResourceBarrier` call before
+    /// the next GPU command or `Close` (`OCEAN_MERGE_BARRIERS`).
+    pub(crate) fn push_barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        if barriers.is_empty() {
+            return;
+        }
+        if !merge_barriers() {
+            // SAFETY: caller guarantees open list and live resources.
+            unsafe { self.list.ResourceBarrier(barriers) };
+            return;
+        }
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        for b in barriers {
+            let is_global_uav = b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
+                && unsafe { (*b.Anonymous.UAV).pResource.is_none() };
+            if is_global_uav
+                && pending.last().is_some_and(|last| {
+                    last.0.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
+                        && unsafe { (*last.0.Anonymous.UAV).pResource.is_none() }
+                })
+            {
+                continue;
+            }
+            // SAFETY: `D3D12_RESOURCE_BARRIER` is a POD struct with ManuallyDrop resource refs.
+            let copy = unsafe { std::ptr::read(b) };
+            pending.push(PendingBarrier(copy));
+        }
+        if !pending.is_empty() {
+            self.has_pending_barriers.store(true, Ordering::Release);
+        }
+    }
+
+    /// Emits any queued barriers in a single `ResourceBarrier` call.
+    /// Fast path is a single Acquire load when no barriers are queued.
+    #[inline]
+    pub(crate) fn flush_barriers(&self) {
+        if !self.has_pending_barriers.load(Ordering::Acquire) {
+            return;
+        }
+        self.flush_barriers_slow();
+    }
+
+    #[cold]
+    fn flush_barriers_slow(&self) {
+        if !self.has_pending_barriers.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.is_empty() {
+            // SAFETY: `PendingBarrier` is `#[repr(transparent)]` over `D3D12_RESOURCE_BARRIER`.
+            let slice = unsafe {
+                std::slice::from_raw_parts(
+                    pending.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                    pending.len(),
+                )
+            };
+            unsafe { self.list.ResourceBarrier(slice) };
+            pending.clear();
+        }
+    }
+
     pub(crate) fn close(&self) {
+        self.flush_barriers();
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
@@ -9099,6 +9184,9 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        if self.has_pending_barriers.swap(false, Ordering::AcqRel) {
+            self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         let epoch = next_epoch();
@@ -9287,8 +9375,7 @@ impl HostList {
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATES(wanted as i32),
             );
-            // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            self.push_barriers(&[barrier]);
         }
     }
 
@@ -10253,9 +10340,7 @@ impl HostList {
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
             .collect();
         if !barriers.is_empty() {
-            // SAFETY: an open list and live buffers this recording left in
-            // `INDIRECT_ARGUMENT`.
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            self.push_barriers(&barriers);
         }
     }
 
@@ -10278,9 +10363,7 @@ impl HostList {
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             D3D12_RESOURCE_STATE_COMMON,
         );
-        // SAFETY: an open list and a live buffer this recording left in
-        // `INDIRECT_ARGUMENT`.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        self.push_barriers(&[barrier]);
     }
 
     /// The state the list's indirect scratch buffer `scratch` is in at this
@@ -12194,41 +12277,93 @@ impl Batch {
         let all = spans.len();
         let mut stale = Vec::new();
         if batched && all >= 8 {
-            let mut small = [None; Self::SERIAL_REFRESH_LIMIT];
-            let mut large;
-            let fresh = if all <= small.len() { &mut small[..all] } else {
-                large = vec![None; all];
-                large.as_mut_slice()
-            };
-            let (mut batches, mut hits) = (0, 0);
-            for (ranges, accepted) in spans.chunks(128).zip(fresh.chunks_mut(128)) {
-                let Some(journal) = crate::watch::try_freshness() else { continue };
-                batches += 1;
-                for ((shadow, from, to), accepted) in ranges.iter().zip(accepted) {
-                    *accepted = shadow.fresh_in_journal(*from, *to - *from, &journal, true);
-                    hits += u64::from(*accepted == Some(true));
+            if all > 512 && wide_refresh() {
+                let taken = std::sync::Arc::new(std::mem::take(spans));
+                let results = std::sync::Arc::new(
+                    (0..all)
+                        .map(|_| std::sync::atomic::AtomicU8::new(0))
+                        .collect::<Vec<_>>(),
+                );
+                let batches = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let hits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let taken_w = taken.clone();
+                let results_w = results.clone();
+                let batches_w = batches.clone();
+                let hits_w = hits.clone();
+                crate::shadow::wide_each(all.div_ceil(256), move |chunk_idx| {
+                    let Some(journal) = crate::watch::try_freshness() else { return };
+                    batches_w.fetch_add(1, Ordering::Relaxed);
+                    let start = chunk_idx * 256;
+                    let end = (start + 256).min(taken_w.len());
+                    let mut local_hits = 0u64;
+                    for i in start..end {
+                        let (shadow, from, to) = &taken_w[i];
+                        let code = match shadow.fresh_in_journal(*from, *to - *from, &journal, true) {
+                            None => 0,
+                            Some(false) => 1,
+                            Some(true) => {
+                                local_hits += 1;
+                                2
+                            }
+                        };
+                        results_w[i].store(code, Ordering::Relaxed);
+                    }
+                    if local_hits != 0 {
+                        hits_w.fetch_add(local_hits, Ordering::Relaxed);
+                    }
+                });
+                *spans = std::sync::Arc::try_unwrap(taken).unwrap_or_else(|a| (*a).clone());
+                JOURNAL_BATCH_STATS[0].fetch_add(batches.load(Ordering::Relaxed), Ordering::Relaxed);
+                JOURNAL_BATCH_STATS[1].fetch_add(hits.load(Ordering::Relaxed), Ordering::Relaxed);
+                let (mut next, mut kept) = (0, 0);
+                spans.retain(|_| {
+                    let code = results[next].load(Ordering::Relaxed);
+                    next += 1;
+                    if code == 2 {
+                        return false;
+                    }
+                    if code == 1 {
+                        if stale.is_empty() { stale.resize(all.div_ceil(64), 0); }
+                        stale[kept / 64] |= 1 << (kept % 64);
+                    }
+                    kept += 1;
+                    true
+                });
+            } else {
+                let mut small = [None; 512];
+                let mut large;
+                let fresh = if all <= small.len() { &mut small[..all] } else {
+                    large = vec![None; all];
+                    large.as_mut_slice()
+                };
+                let (mut batches, mut hits) = (0, 0);
+                for (ranges, accepted) in spans.chunks(128).zip(fresh.chunks_mut(128)) {
+                    let Some(journal) = crate::watch::try_freshness() else { continue };
+                    batches += 1;
+                    for ((shadow, from, to), accepted) in ranges.iter().zip(accepted) {
+                        *accepted = shadow.fresh_in_journal(*from, *to - *from, &journal, true);
+                        hits += u64::from(*accepted == Some(true));
+                    }
                 }
+                JOURNAL_BATCH_STATS[0].fetch_add(batches, Ordering::Relaxed);
+                JOURNAL_BATCH_STATS[1].fetch_add(hits, Ordering::Relaxed);
+                let (mut next, mut kept) = (0, 0);
+                spans.retain(|(shadow, from, to)| {
+                    let known = fresh[next];
+                    next += 1;
+                    if known.unwrap_or_else(|| all <= Self::SERIAL_REFRESH_LIMIT
+                        && shadow.nothing_new(*from, *to - *from))
+                    {
+                        return false;
+                    }
+                    if all > Self::SERIAL_REFRESH_LIMIT && known == Some(false) {
+                        if stale.is_empty() { stale.resize(all.div_ceil(64), 0); }
+                        stale[kept / 64] |= 1 << (kept % 64);
+                    }
+                    kept += 1;
+                    true
+                });
             }
-            JOURNAL_BATCH_STATS[0].fetch_add(batches, Ordering::Relaxed);
-            JOURNAL_BATCH_STATS[1].fetch_add(hits, Ordering::Relaxed);
-            let (mut next, mut kept) = (0, 0);
-            spans.retain(|(shadow, from, to)| {
-                let known = fresh[next];
-                next += 1;
-                // Large flushes retain unknown ranges for parallel updates.
-                // Only a complete journal proof removes work here.
-                if known.unwrap_or_else(|| all <= Self::SERIAL_REFRESH_LIMIT
-                    && shadow.nothing_new(*from, *to - *from))
-                {
-                    return false;
-                }
-                if all > Self::SERIAL_REFRESH_LIMIT && known == Some(false) {
-                    if stale.is_empty() { stale.resize(all.div_ceil(64), 0); }
-                    stale[kept / 64] |= 1 << (kept % 64);
-                }
-                kept += 1;
-                true
-            });
         } else {
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
         }
@@ -12283,9 +12418,13 @@ impl Batch {
         split: Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)>,
         stale: Vec<u64>,
     ) {
-        // Keep smaller flushes distributed one range at a time. Big ones
-        // are mostly unchanged, so take several checks per scheduling turn.
-        let grain = if spans.len() > 256 && (check_unchanged || refresh_admission()) { 16 } else { 1 };
+        // Keep smaller flushes distributed finely; larger flushes are mostly
+        // unchanged, so batch checks per worker turn to cut scheduling and lock overhead.
+        let grain = if check_unchanged || refresh_admission() {
+            if spans.len() > 256 { 16 } else if spans.len() > 32 { 8 } else { 1 }
+        } else {
+            1
+        };
         let batch_journal = grain > 1 && check_unchanged && journal_batches();
         #[cfg(feature = "diagnostics")]
         let partial = batch_journal && crate::ab::pick("VICTORY_JOURNAL_PARTIAL").unwrap_or(true);
@@ -13250,7 +13389,7 @@ impl Batch {
         } else { Vec::new() };
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = if refreshes.len() > 1 {
+        let ahead = if !crate::watch::once() && refreshes.len() > 1 {
             let started = std::time::Instant::now();
             let asked = crate::watch::ask_ahead(refreshes.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);

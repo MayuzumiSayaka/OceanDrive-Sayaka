@@ -89,6 +89,27 @@ fn readable(at: usize, most: usize) -> usize {
     end.min(at + most) - at
 }
 
+unsafe fn write_vtable_ptr(this: *mut c_void, val: usize) -> bool {
+    use windows_sys::Win32::System::Memory::*;
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQuery(this, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    const WRITE: u32 = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if n != 0 && (info.Protect & WRITE) != 0 {
+        unsafe { this.cast::<usize>().write(val) };
+        return true;
+    }
+    let mut old = 0u32;
+    if unsafe { VirtualProtect(this, size_of::<usize>(), PAGE_EXECUTE_READWRITE, &mut old) } != 0 {
+        unsafe {
+            this.cast::<usize>().write(val);
+            VirtualProtect(this, size_of::<usize>(), old, &mut old);
+        }
+        return true;
+    }
+    tracing::warn!(address = format_args!("{this:p}"), "replay hook: skipping non-writable COM object");
+    false
+}
+
 /// Gives the object a table of its own, changed by `patch`. `state` is what
 /// [`state`] answers; it must live for good. False if the object has one
 /// already (then nothing changes).
@@ -125,9 +146,10 @@ pub(super) unsafe fn install(
     }
     patch(&mut new.table);
     let new: &'static Shim = Box::leak(new);
+    if !unsafe { write_vtable_ptr(this, new.table.as_ptr() as usize) } {
+        return false;
+    }
     made.insert(new.table.as_ptr() as usize);
-    // SAFETY: the object's first word, its table's address.
-    unsafe { this.cast::<*const usize>().write(new.table.as_ptr()) };
     true
 }
 
@@ -171,7 +193,7 @@ pub(super) unsafe fn again(
             .sub(std::mem::offset_of!(Shim, table))
             .cast::<Shim>();
         if (*shim).orig as usize == now {
-            this.cast::<usize>().write(before);
+            write_vtable_ptr(this, before);
         } else {
             install(this, (*shim).state, patch);
         }

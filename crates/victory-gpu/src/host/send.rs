@@ -509,12 +509,12 @@ thread_local! {
 pub(super) static LAYOUT_CACHE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 4096;
+const RUNS_AT_A_TIME: usize = 1024;
 
 /// Target byte size per parallel copy task into upload memory.
 const COPY_TASK_BYTES: usize = 128 << 10;
 /// Minimum total long-run copy bytes to parallelize when there is no scatter work.
-const PARALLEL_COPY_MIN_BYTES: u64 = 256 << 10;
+const PARALLEL_COPY_MIN_BYTES: u64 = 64 << 10;
 /// Minimum copy length to bypass L3 cache with non-temporal AVX2 streaming
 /// stores when writing into CPU-cached (`VICTORY_SEND_WB=1`) upload memory.
 const STREAM_COPY_MIN_BYTES: usize = 4096;

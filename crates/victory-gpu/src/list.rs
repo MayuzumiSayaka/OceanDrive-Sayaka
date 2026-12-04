@@ -924,7 +924,7 @@ fn prepared_barriers(this: This, barriers: impl ExactSizeIterator<Item = Barrier
         const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
         // SAFETY: matching layout, borrowed pointers, open list and live resources.
         let host = unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), host.len()) };
-        unsafe { list.list.ResourceBarrier(host) };
+        list.push_barriers(host);
     }
 }
 
@@ -957,8 +957,33 @@ fn ensure_transition(
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before, after)) = transition {
         let barrier = crate::host::transition(texture, State(before as i32), State(after as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        list.push_barriers(&[barrier]);
+    }
+}
+
+/// Batches two texture state transitions into a single `ResourceBarrier` call
+/// when both resources need a transition (e.g. `CopyResource`, `ResolveSubresource`).
+#[cfg(windows)]
+fn ensure_state_pair(
+    list: &crate::host::HostList,
+    a: &std::sync::Arc<crate::resource::HostTexture>,
+    state_a: u32,
+    b: &std::sync::Arc<crate::resource::HostTexture>,
+    state_b: u32,
+) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    let ta = list.transition_copy(a, state_a);
+    let tb = list.transition_copy(b, state_b);
+    match (ta, tb) {
+        (Some((ra, ba, aa)), Some((rb, bb, ab))) => {
+            let barriers = [
+                crate::host::transition(ra, State(ba as i32), State(aa as i32)),
+                crate::host::transition(rb, State(bb as i32), State(ab as i32)),
+            ];
+            list.push_barriers(&barriers);
+        }
+        (Some(t), None) | (None, Some(t)) => ensure_transition(list, Some(t)),
+        (None, None) => {}
     }
 }
 
@@ -1117,11 +1142,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
-            ensure_state_copy(list, &dst_copy, COPY_DEST);
-            ensure_state_copy(list, &src_copy, COPY_SOURCE);
+            ensure_state_pair(list, &dst_copy, COPY_DEST, &src_copy, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
+            list.flush_barriers();
             unsafe { list.list.CopyResource(to, from) };
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
@@ -1413,10 +1438,11 @@ fn copy_prepared_texture_region(this: This, [x, y, z]: [u32; 3], copy: PreparedT
             // destination subresource for this copy, then restore the uniform
             // state before any other command can use the texture.
             if same_texture {
-                list.list.ResourceBarrier(&[crate::host::transition_subresource(
+                list.push_barriers(&[crate::host::transition_subresource(
                     to, dst_subresource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
                 )]);
             }
+            list.flush_barriers();
             list.list.CopyTextureRegion(
                 (&raw const to_location).cast(),
                 x,
@@ -1426,7 +1452,7 @@ fn copy_prepared_texture_region(this: This, [x, y, z]: [u32; 3], copy: PreparedT
                 host_box,
             );
             if same_texture {
-                list.list.ResourceBarrier(&[crate::host::transition_subresource(
+                list.push_barriers(&[crate::host::transition_subresource(
                     to, dst_subresource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
             }
@@ -1544,8 +1570,7 @@ extern "system" fn resolve(
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, &dst_copy, Some(dst_sub));
-        ensure_state_copy(list, &dst_copy, RESOLVE_DEST);
-        ensure_state_copy(list, &src_copy, RESOLVE_SOURCE);
+        ensure_state_pair(list, &dst_copy, RESOLVE_DEST, &src_copy, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
@@ -1553,6 +1578,7 @@ extern "system" fn resolve(
         unsafe {
             let (a, b) = (dst_copy.upload_desc(), src_copy.upload_desc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
+            list.flush_barriers();
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
@@ -1636,12 +1662,13 @@ fn prepared_clear_rtv(
     unsafe {
         if let Some((_, before, after)) = list.transition(record.resource, RENDER_TARGET) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-            list.list.ResourceBarrier(&[crate::host::transition(
+            list.push_barriers(&[crate::host::transition(
                 texture,
                 State(before as i32),
                 State(after as i32),
             )]);
         }
+        list.flush_barriers();
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
 }
@@ -1692,6 +1719,7 @@ fn prepared_clear_dsv(
     }
     let dsv = host.dsv(texture, record.depth_desc(format).as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
+    list.flush_barriers();
     unsafe { list.list.ClearDepthStencilView(dsv, flags, depth, stencil, rects) };
 }
 
@@ -1849,8 +1877,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            list.push_barriers(&[barrier]);
         });
     }
     let _ = (this, flags, control, address, size);
@@ -2488,7 +2515,7 @@ fn emit_group_wait(this: This, words: &[u64]) {
     const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
     // SAFETY: matching layout, list ownership of every named buffer.
     let host = unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), len.max(1)) };
-    unsafe { list.list.ResourceBarrier(host) };
+    list.push_barriers(host);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2743,6 +2770,7 @@ mod tests {
                 let list = host_list(title).unwrap();
                 shadow.refresh(list, at as u64, 64);
                 // This GPU read models a draw's access to the shared bytes.
+                list.flush_barriers();
                 unsafe { list.list.CopyBufferRegion(&out, (index * 64) as u64, &shadow.buffer, shadow.offset(at as u64), 64) };
             }
             assert_eq!(close(title), S_OK);

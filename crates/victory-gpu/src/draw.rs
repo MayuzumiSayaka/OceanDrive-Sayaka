@@ -4286,6 +4286,7 @@ impl State {
             }
         }
         // SAFETY: an open list with everything set.
+        list.flush_barriers();
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -4880,6 +4881,7 @@ impl State {
                 once!(x, "a mesh dispatch of more groups than the host takes: cut");
             }
             // SAFETY: an open list with everything set.
+            list.flush_barriers();
             unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
             self.drew(Some(p));
             self.mesh_scissor(list, false);
@@ -5398,6 +5400,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            list.flush_barriers();
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -5589,6 +5592,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
+            list.flush_barriers();
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -6033,6 +6037,7 @@ impl State {
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies and any padded signature are kept alive by the list.
                 unsafe {
+                    list.flush_barriers();
                     list.list.ExecuteIndirect(
                         &signature.windows,
                         max,

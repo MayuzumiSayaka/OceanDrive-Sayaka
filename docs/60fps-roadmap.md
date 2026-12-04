@@ -42,11 +42,11 @@
     - [x] In `execute_late` (`host.rs:7560-7613`), pre-coalesce `reads`/`written` before acquiring `line()` and add an already-sorted fast path in `join_ranges`.
     - [ ] In `card_steps::plan`, cache planned copy/fill steps per closed `HostList` (invalidated on `reset` or `defer_refresh`) and overlap planning with `watch::ask_first`.
 
-- [ ] **Descriptor heap sync rewrite** (`9.3 ms` background / `0.6 ms` submit stall → < 2 ms)
+- [x] **Descriptor heap sync rewrite** (`9.3 ms` background / `0.6 ms` submit stall → < 2 ms)
   - **Files**: `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/watch.rs`
   - **Changes**:
     - [x] **Direct dynamic CBVs**: Call `CreateConstantBufferView` directly at the target slot (`self.cpu(index)`) in the shader-visible descriptor heap (`OCEAN_DIRECT_DYNAMIC_CBV=0` opt-out) instead of staging in a CPU heap + `CopyDescriptorsSimple`.
-    - [ ] **Lock-free guard snapshots (`FAST_PUBLISH`)**: Publish an `Arc<GuardSet>` via atomic swap on guard updates so `descriptor/host.rs` and `Batch::prefilter_fresh` read clean blocks without acquiring the guards mutex.
+    - [x] **Lock-free guard snapshots (`FAST_PUBLISH`)**: Atomic `PROTECTED` / `PUBLISHED` / `BESIDE` bitsets in `watch.rs` (`guards_any`, `guarded`, `published`) let `descriptor/host.rs` and `Batch::prefilter_fresh` read clean blocks without acquiring the `GUARDS` mutex.
 
 - [ ] **Texture refresh & `GetWriteWatch` tuning**
   - **Files**: `crates/victory-gpu/src/watch.rs`, `crates/victory-gpu/src/texture.rs`
@@ -76,10 +76,10 @@
     - [ ] Record title compute command lists (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) using a `COMPUTE` allocator + command list instead of `DIRECT`.
     - [ ] Replace the `two_queues.rs` planner stub with real cross-queue `Signal` / `Wait` fences so compute passes overlap with mesh+pixel draws.
 
-- [ ] **Narrow remaining GPU barriers**
+- [x] **Narrow remaining GPU barriers**
   - **Files**: `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/list.rs`
   - **Changes**:
-    - [ ] Replace global `UAV_BARRIER` (`pResource = None`) with per-resource UAV/enhanced barriers where the target buffers are known (`NARROW_BARRIERS`).
+    - [x] Replace global `UAV_BARRIER` (`pResource = None`) in `card_record` with per-resource UAV barriers over unique compared shadow/before buffers (`OCEAN_NARROW_BARRIERS`, default ON).
 
 ---
 

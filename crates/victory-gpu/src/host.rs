@@ -3098,6 +3098,14 @@ fn card_batch() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BATCH").is_none_or(|v| v != "0"))
 }
 
+/// Whether `card_record` narrows its initial UAV barrier from a global (`None`)
+/// pipeline flush to the specific carded shadow/before buffers being compared
+/// (`OCEAN_NARROW_BARRIERS=0` to revert to the global UAV barrier).
+fn narrow_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCEAN_NARROW_BARRIERS").is_none_or(|v| v != "0"))
+}
+
 /// Dispatches `count` pre-written `[piece, out_at_bytes]` entries starting at
 /// job index `first_job` via [`CARD_COMPARE_BATCH`]. Returns the number of
 /// `Dispatch` calls emitted.
@@ -6703,15 +6711,47 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                    if narrow_barriers() {
+                        let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
+                        let mut push_uav = |res: &ID3D12Resource| {
+                            let raw = res.as_raw();
+                            if !seen.contains(&raw) {
+                                seen.push(raw);
+                                uav_barriers.push(D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                            pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                                        }),
+                                    },
+                                });
+                            }
+                        };
+                        for r in plan.ranges.iter().filter(|r| r.compared && r.span.pieces > 0) {
+                            push_uav(&r.shadow.buffer);
+                            if let Some((_, Some(before), _)) = r.shadow.card_sides() {
+                                push_uav(before);
+                            }
+                        }
+                    }
+                    if uav_barriers.is_empty() {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        }]);
+                    } else {
+                        list.ResourceBarrier(&uav_barriers);
+                        for b in &mut uav_barriers {
+                            drop(std::mem::ManuallyDrop::take(&mut (*b.Anonymous.UAV).pResource));
+                        }
+                    }
                     let differs_gpu = work.differs.0.GetGPUVirtualAddress();
                     if card_batch() {
                         // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`

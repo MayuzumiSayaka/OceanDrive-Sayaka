@@ -249,6 +249,74 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            self.dedup_barriers();
+        }
+    }
+
+    fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
+        let Op::Call(f, args) = &self.insts[inst_idx as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name == "dx.op.barrier"
+            && let Some(&mode) = args.get(1)
+            && let Some((_, bits)) = self.int_k(mode)
+        {
+            return Some(bits as u32);
+        }
+        None
+    }
+
+    /// Drops redundant back-to-back `dx.op.barrier` calls within a block when no
+    /// memory read or write stands between them and one barrier's fence flags cover the other.
+    fn dedup_barriers(&mut self) {
+        let effects = self.effects();
+        for b in 0..self.blocks.len() {
+            if self.blocks[b].body.len() < 2 {
+                continue;
+            }
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut keep = vec![true; body.len()];
+            let mut last: Option<(usize, u32)> = None;
+            let mut changed = false;
+            for (pos, &inst_idx) in body.iter().enumerate() {
+                if let Some(mode) = self.barrier_mode(inst_idx) {
+                    if let Some((prev_pos, prev_mode)) = last {
+                        if (prev_mode & mode) == mode {
+                            keep[pos] = false;
+                            changed = true;
+                        } else if (prev_mode & mode) == prev_mode {
+                            keep[prev_pos] = false;
+                            last = Some((pos, mode));
+                            changed = true;
+                        } else {
+                            last = Some((pos, mode));
+                        }
+                    } else {
+                        last = Some((pos, mode));
+                    }
+                } else {
+                    let sync_break = match &self.insts[inst_idx as usize].op {
+                        Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                        Op::Call(f, _) => {
+                            self.funcs[*f as usize].name == "dx.op.barrier"
+                                || matches!(effects[*f as usize], Effect::Reads | Effect::Writes)
+                        }
+                        _ => false,
+                    };
+                    if sync_break {
+                        last = None;
+                    }
+                }
+            }
+            if changed {
+                let mut k = 0;
+                body.retain(|_| {
+                    let r = keep[k];
+                    k += 1;
+                    r
+                });
+            }
+            self.blocks[b].body = body;
         }
     }
 
@@ -2296,6 +2364,36 @@ mod tests {
         }
         g.k.m.terminate(g.cur, Term::Ret);
         g.k.m
+    }
+
+    #[test]
+    fn redundant_barriers_collapse_unless_separated_by_memory_ops() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let void = k.m.void();
+        let fty = k.m.func_ty(void, vec![i32t, i32t]);
+        k.m.ptr(fty);
+        let barrier = k
+            .m
+            .function("dx.op.barrier", fty, Some(Attr::NoDuplicate), false);
+        let op80 = k.m.i32(80);
+        let m9 = k.m.i32(9);
+        let m1 = k.m.i32(1);
+        let zero = k.m.i32(0);
+        k.m.call(k.b, barrier, vec![op80, m1]);
+        k.m.call(k.b, barrier, vec![op80, m9]);
+        k.m.call(k.b, barrier, vec![op80, m9]);
+        k.m.call(k.b, k.writes, vec![zero, zero]);
+        k.m.call(k.b, barrier, vec![op80, m9]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(DEAD);
+        let barriers: Vec<u32> = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter_map(|&idx| k.m.barrier_mode(idx))
+            .collect();
+        assert_eq!(barriers, vec![9, 9]);
+        k.m.write();
     }
 
     #[test]

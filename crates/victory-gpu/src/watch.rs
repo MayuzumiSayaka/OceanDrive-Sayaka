@@ -1001,26 +1001,42 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut ahead = journal().ahead.clone();
     // The ranges it asks about: those `ask_ahead` left, held until the
     // answers are in the journal.
-    let alone: Vec<(usize, usize)> = ranges
+    let mut alone: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|&&(start, end)| start < end && !published(start, end))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| !ahead.covers(first, last))
         .collect();
+    alone.sort_unstable();
     let _held = Askings::hold_or_all(merged(alone.clone()));
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (run 76: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    // (Those held, and no others: a range's bits found since are no reason
-    // to ask about a range not held.)
+    // Group overlapping or adjacent 64 KiB page spans so a single `GetWriteWatch`
+    // call covers the contiguous run, keeping per-subrange fallback if the run
+    // crosses separate `VirtualAlloc` allocations.
+    let mut runs: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(alone.len());
+    for (idx, &(first, last)) in alone.iter().enumerate() {
+        match runs.last_mut() {
+            Some((_, run_last, _, end_idx)) if first <= *run_last => {
+                *run_last = (*run_last).max(last);
+                *end_idx = idx + 1;
+            }
+            _ => runs.push((first, last, idx, idx + 1)),
+        }
+    }
     let mut written = Vec::new();
-    for (first, last) in alone {
-        if !ahead.covers(first, last)
-            && kernel_written_into(first, last, &mut written, WatchQuery::Remainder)
-        {
-            ahead.insert(first, last);
+    for (run_first, run_last, start_idx, end_idx) in runs {
+        if ahead.covers(run_first, run_last) {
+            continue;
+        }
+        if kernel_written_into(run_first, run_last, &mut written, WatchQuery::Remainder) {
+            ahead.insert(run_first, run_last);
+        } else if end_idx - start_idx > 1 {
+            for &(first, last) in &alone[start_idx..end_idx] {
+                if !ahead.covers(first, last)
+                    && kernel_written_into(first, last, &mut written, WatchQuery::Remainder)
+                {
+                    ahead.insert(first, last);
+                }
+            }
         }
     }
     note_hot(&written);

@@ -6558,7 +6558,7 @@ impl Host {
         let collecting = crate::stall::begin(crate::stall::Phase::CardCollect);
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let mut declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<crate::picked::Range> = if picked.looked.is_empty() {
             Vec::new()
@@ -6566,6 +6566,9 @@ impl Host {
             let declared_ids: std::collections::HashSet<_> = declared.iter().map(|(shadow, _)| shadow.id()).collect();
             picked.looked.iter().filter(|range| !declared_ids.contains(&range.0.id())).cloned().collect()
         };
+        if card_compare_skip() {
+            declared.retain(|(shadow, _)| !shadow.card_compare_should_skip());
+        }
         let sent_as = match order {
             Some(order) => {
                 *order += 1;
@@ -6823,11 +6826,7 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
-        let skip_compare = card_compare_skip();
         for (shadow, ranges) in &declared {
-            if skip_compare && shadow.card_compare_should_skip() {
-                continue;
-            }
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();

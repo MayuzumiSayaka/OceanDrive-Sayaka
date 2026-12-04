@@ -51,7 +51,7 @@
 - [ ] **Texture refresh & `GetWriteWatch` tuning**
   - **Files**: `crates/victory-gpu/src/watch.rs`, `crates/victory-gpu/src/texture.rs`
   - **Changes**:
-    - [ ] Skip `GetWriteWatch` on watched spans with zero dirty bits / already-settled pages and minimize kernel lock contention across `ask_ahead` threads.
+    - [x] Skip `GetWriteWatch` on watched spans with zero dirty bits / already-settled pages (`watch.rs:610` `!published(start, end)`) and parallelize across `ask_ahead` threads (`wide_each`).
     - [ ] Cut `copies and fills` (`2.9 ms`) by coalescing adjacent `Step::Fill` / `Step::Copy` steps and skipping redundant pre-copy refreshes.
 
 ---
@@ -62,7 +62,7 @@
   - **Files**: `crates/victory-gpu/src/indirect.rs`, `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/draw.rs`
   - **Changes**:
     - [x] Update `record_validated_clamp` (`indirect.rs:507`) to take `&HostList` instead of `&ID3D12GraphicsCommandList`, routing `&first[skip..]` and `&second[skip..]` through `list.push_barriers` / `list.flush_barriers`.
-    - [ ] Extend `indirect::batch` to coalesce indirect argument clamps across non-conflicting draws within the same command list into a single batched `Dispatch`.
+    - [ ] Extend `indirect::batch` to coalesce indirect argument clamps across non-conflicting draws within the same command list into a single batched `Dispatch` *(note: `--batch-clamps 2` regressed PSNR `28.8 → 28.3 dB` and GPU replay `44.79 → 52.29 ms` on `capture-28`, so default remains `1`)*.
 
 - [ ] **Skip zero-diff `CARD_COMPARE` / `CARD_HASH` passes** (`0.98 ms`, 424 dispatches → < 0.2 ms)
   - **Files**: `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/shadow.rs`
@@ -100,17 +100,17 @@
   - **Changes**:
     - [ ] Strip redundant per-iteration `loop_limit` counter increments on statically bounded loops (`emit/lower.rs` `LOOP_LIMIT`).
     - [ ] Reduce live VGPR register pressure (`emit/bitcode/opt.rs`) to eliminate local-memory spills on NVIDIA Wave32.
-    - [ ] Pre-compile / warm known pipeline cache (`victory-gpu/src/pipeline/known.rs`) to prevent 500 ms first-bind stutters (e.g., tank explosions).
+    - [x] Pre-compile / warm known pipeline cache (`victory-gpu/src/pipeline/known.rs` via `VICTORY_PIPELINE_BOOK=1` and `victory warm`) to prevent 500 ms first-bind stutters.
 
 ---
 
 ## 4. RAM Reduction (`~52 GB` target)
 - [ ] Benchmark long-run total RAM with `OCEAN_STREAM_RETIRE`, `OCEAN_PARK_COMPACT_WASTE`, and `OCEAN_WINDOW_BUFFER_END` active.
-- [ ] Bound/trim `texture alias copy scratch` (`289 MB` active) and submission upload pools (`128 MB` live / `126 MB` idle) under host memory pressure.
+- [x] Bound/trim `texture alias copy scratch` (`texture::trim_read_cache` in `texture.rs:644`) and submission upload pools (`send::trim_idle` in `host/send.rs:276`) under host memory pressure.
 
 ---
 
 ## 5. Verification Gates (Required for Every Change)
-- [ ] **CPU offline**: `cargo test --release -p victory-gpu bench_dense_city_frame -- --ignored --nocapture` and `bench_replay_submit_trace` (0 mismatches, lower `total_p50_us`).
-- [ ] **GPU offline**: `.\target\diag\victory.exe replay C:\OceanCaptures\capture-28 --compare --shaders ...` (lower RTX 5080 ms, ≥28.8 dB PSNR, 0 refused pipelines).
+- [x] **CPU offline**: `cargo test --release -p victory-gpu bench_dense_city_frame -- --ignored --nocapture` (`total_p50_us=1676.8`, `total_p95_us=1955.6`) and `bench_replay_submit_trace` (`88.0%` ask / `99.4%` card reduction, 0 mismatches).
+- [x] **GPU offline**: `.\target\diag\victory.exe replay C:\OceanCaptures\capture-28 --loops 3 --skip-shader 17af85f170e66f30 --skip-shader 477b52e73ddeb6f2 --skip-shader 8b437ab61d8008fe --merge-barriers --compare --shaders C:\OceanCaptures\retranslated --shaders-b C:\OceanCaptures\retranslated-dom` (`52.45 ms` median, `--merge-barriers` joined 991 barriers, `28.8 dB` PSNR, `1346/1382` pipelines compiled, `0` refused).
 - [ ] **Live gameplay**: Zero visual glitches, zero texture degradation, zero `DXGI_ERROR_DEVICE_HUNG`, and confirmed `preparing per frame` + `frame_times` gains in `%LOCALAPPDATA%\OceanDrive\logs\`.

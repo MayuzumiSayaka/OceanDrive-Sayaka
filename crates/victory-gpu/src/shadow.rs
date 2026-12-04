@@ -907,9 +907,9 @@ impl SentRuns {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 /// Maximum gap (in bytes) bridged when coalescing CPU-to-card upload ranges
-/// for a buffer with no in-flight GPU writes. Bridges tiny struct/element
-/// gaps without touching GPU-written regions.
-const CARD_UPLOAD_COALESCE_GAP: usize = 512;
+/// for a buffer with no in-flight GPU writes. Bridges up to one 4 KiB page gap
+/// to cut `CopyBufferRegion` call count without touching GPU-written regions.
+const CARD_UPLOAD_COALESCE_GAP: usize = 4096;
 
 fn coalesce_card_ranges(ranges: &mut Vec<(usize, usize)>, max_gap: usize) {
     if ranges.len() <= 1 {
@@ -928,6 +928,43 @@ fn coalesce_card_ranges(ranges: &mut Vec<(usize, usize)>, max_gap: usize) {
     ranges.truncate(write + 1);
 }
 
+/// Coalesces adjacent dirty ranges with gaps `<= max_gap` while never bridging
+/// across any interval in `avoid` (sorted, non-overlapping in-flight GPU writes).
+pub(crate) fn coalesce_card_ranges_avoiding(
+    ranges: &mut Vec<(usize, usize)>,
+    max_gap: usize,
+    avoid: &[(usize, usize)],
+) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    if avoid.is_empty() {
+        coalesce_card_ranges(ranges, max_gap);
+        return;
+    }
+    let mut write = 0;
+    let mut avoid_idx = 0;
+    for read in 1..ranges.len() {
+        let (from, to) = ranges[read];
+        let prev_end = ranges[write].1;
+        if from <= prev_end.saturating_add(max_gap) {
+            // Advance `avoid_idx` past intervals ending at or before `prev_end`.
+            while avoid_idx < avoid.len() && avoid[avoid_idx].1 <= prev_end {
+                avoid_idx += 1;
+            }
+            // Safe to bridge `[prev_end, from)` iff no `avoid` interval overlaps it.
+            let blocked = avoid_idx < avoid.len() && avoid[avoid_idx].0 < from;
+            if !blocked {
+                ranges[write].1 = prev_end.max(to);
+                continue;
+            }
+        }
+        write += 1;
+        ranges[write] = (from, to);
+    }
+    ranges.truncate(write + 1);
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
@@ -938,9 +975,30 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let Some(shadow) = weak.upgrade() else {
             continue;
         };
-        let can_coalesce = !shadow.card_has_before()
-            || (!shadow.has_pending.load(Ordering::Acquire)
-                && shadow.flights.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty());
+        let (can_coalesce, avoid) = if !shadow.card_has_before() {
+            (true, Vec::new())
+        } else if shadow.has_pending.load(Ordering::Acquire) {
+            (false, Vec::new())
+        } else {
+            let flights = shadow.flights.lock().unwrap_or_else(|e| e.into_inner());
+            if flights.0.is_empty() {
+                (true, Vec::new())
+            } else {
+                let base = shadow.span().0 as usize;
+                let mut intervals: Vec<(usize, usize)> = flights
+                    .0
+                    .keys()
+                    .filter_map(|&(a, b)| {
+                        let lo = a.saturating_sub(base);
+                        let hi = b.saturating_sub(base);
+                        (lo < hi).then_some((lo, hi))
+                    })
+                    .collect();
+                intervals.sort_unstable_by_key(|&(a, _)| a);
+                coalesce_card_ranges(&mut intervals, 0);
+                (true, intervals)
+            }
+        };
         let ranges = shadow
             .card
             .as_ref()
@@ -949,7 +1007,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let mut ranges = dirty.take_joined();
                 if can_coalesce && ranges.len() > 1 {
-                    coalesce_card_ranges(&mut ranges, CARD_UPLOAD_COALESCE_GAP);
+                    coalesce_card_ranges_avoiding(&mut ranges, CARD_UPLOAD_COALESCE_GAP, &avoid);
                 }
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -7560,9 +7618,24 @@ impl Drop for LooseBuild {
     }
 }
 
+/// Whether an unsized window ends at its title buffer's end instead of
+/// reaching to the full 4 MiB cell (`OCEAN_WINDOW_BUFFER_END`, on unless `0`).
+fn window_buffer_end() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCEAN_WINDOW_BUFFER_END").is_none_or(|v| v != "0"))
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let mut named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    if unsized_ask && window_buffer_end()
+        && let Some((buf_start, buf_bytes)) = in_buffer(address, 1)
+    {
+        let buf_end = buf_start.saturating_add(buf_bytes);
+        let capped_end = buf_end.max(end).min(named.0.saturating_add(named.1));
+        let capped_len = capped_end.saturating_sub(named.0).max(1).next_multiple_of(64 << 10).min(named.1);
+        named.1 = capped_len;
+    }
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)

@@ -573,6 +573,19 @@ pub(crate) fn texture_room() -> u64 {
     pool.blocks.iter().flatten().filter(|block| !block.draining).map(|block| block.free.1).sum()
 }
 
+/// Returns `(held_bytes, free_bytes)` across all live texture pool blocks.
+pub(crate) fn texture_waste() -> (u64, u64) {
+    let pool = lock(&TEXTURES);
+    let size = pool.size();
+    let mut held = 0u64;
+    let mut free = 0u64;
+    for block in pool.blocks.iter().flatten() {
+        held += size;
+        free += block.free.1;
+    }
+    (held, free)
+}
+
 /// For the frame-rate line: the texture blocks in the card's memory and what
 /// lies free in them ([`texture_block`], [`pack`]).
 pub(crate) fn log() {

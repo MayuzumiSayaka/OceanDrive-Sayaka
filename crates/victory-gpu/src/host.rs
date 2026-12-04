@@ -2445,11 +2445,13 @@ impl Drop for Counted {
 }
 
 /// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping, and its cached GPU virtual address.
+/// mapping, its cached GPU virtual address, and whether it lies in CPU-mapped
+/// card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
+    card: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2483,6 +2485,9 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
+/// Cap for CPU-mapped card-memory (`GPU_UPLOAD`) spare scratch chunks so list
+/// scratch gets full VRAM bandwidth without starving texture VRAM headroom.
+const SPARE_CARD_MOST: u64 = 192 << 20;
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2578,8 +2583,75 @@ impl<T> Spare<T> {
     }
 }
 
-/// Scratch chunks no list holds.
+/// Scratch chunks no list holds: host upload memory, then CPU-mapped card
+/// memory (`GPU_UPLOAD`, `OCEAN_SCRATCH_CARD`).
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+static SPARE_CARD: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+/// Kept bytes in [`SPARE_CARD`] (card VRAM, not host RAM), tracked separately
+/// so BAR scratch does not count against the host-RAM spare limit.
+static SPARE_CARD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether pooled [`HostList`] scratch chunks (`<= SCRATCH_CHUNK`, write-only
+/// on CPU, read repeatedly by shaders) use CPU-mapped card memory
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR). Off by default (write-back
+/// `L0` host scratch is faster on 3D V-Cache CPUs and avoids per-chunk
+/// `MakeResident` stalls); set `OCEAN_SCRATCH_CARD=1` to enable on discrete
+/// NVIDIA GPUs with ≥12 GiB VRAM, or `=force` on any resizable-BAR adapter.
+pub(crate) fn scratch_card(host: &Host) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var_os("OCEAN_SCRATCH_CARD") {
+            Some(v) if v == "1" => {
+                crate::indirect::vendor(&host.device) == Some(0x10DE)
+                    && host.mapped_card_memory()
+                    && host.video_memory().is_some_and(|v| v[0] >= 12 << 30)
+            }
+            Some(v) if v == "force" => host.mapped_card_memory(),
+            _ => false,
+        };
+        if on {
+            let budget_mb = host.video_memory().map_or(0, |v| v[0] >> 20);
+            tracing::info!(
+                budget_mb,
+                cap_mb = SPARE_CARD_MOST >> 20,
+                "list scratch in CPU-mapped card memory (OCEAN_SCRATCH_CARD)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `HostList::defer_refresh` skips a refresh whose `[address, address + len)`
+/// is already covered by earlier refreshes of the same copy within the same write
+/// interval (`OCEAN_REFRESH_WITHIN`, on unless `0`).
+fn refresh_within() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCEAN_REFRESH_WITHIN").is_none_or(|v| v != "0"))
+}
+
+/// Checks whether `[start, end)` is already contained in a sorted, non-overlapping
+/// span list; if not, inserts and merges it and returns `false`.
+fn refresh_within_covers_or_insert(spans: &mut Vec<(usize, usize)>, start: usize, end: usize) -> bool {
+    let idx = spans.partition_point(|&(a, _)| a <= start);
+    if idx > 0 && spans[idx - 1].1 >= end {
+        return true;
+    }
+    let mut lo = start;
+    let mut hi = end;
+    let mut merge_from = idx;
+    if idx > 0 && spans[idx - 1].1 >= lo {
+        merge_from = idx - 1;
+        lo = spans[merge_from].0;
+        hi = hi.max(spans[merge_from].1);
+    }
+    let mut merge_to = idx;
+    while merge_to < spans.len() && spans[merge_to].0 <= hi {
+        hi = hi.max(spans[merge_to].1);
+        merge_to += 1;
+    }
+    spans.splice(merge_from..merge_to, std::iter::once((lo, hi)));
+    false
+}
 
 /// Whether [`HostList`] scratch chunks use CPU write-back (`L0`) memory
 /// instead of write-combined upload memory (on by default;
@@ -2594,6 +2666,36 @@ fn scratch_wb() -> bool {
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    take_chunk_kind(host, size, false)
+}
+
+/// [`take_chunk`], from the CPU-mapped card-memory pool ([`SPARE_CARD`]) when
+/// `card_ok` is set, falling back to host upload memory if BAR allocation fails.
+fn take_chunk_kind(host: &Host, size: u64, card_ok: bool) -> Option<Chunk> {
+    if card_ok {
+        if scratch_pool()
+            && let Some(chunk) = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        {
+            SPARE_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            return Some(chunk);
+        }
+        if let Some((buffer, data)) = host.mapped_card_buffer(size, false) {
+            name(&buffer, || "list card scratch".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            ALIVE[1].fetch_add(1, Ordering::Relaxed);
+            ALIVE[2].fetch_add(size, Ordering::Relaxed);
+            return Some(Chunk {
+                buffer,
+                data: data as usize,
+                gpu,
+                card: true,
+            });
+        }
+    }
     if scratch_pool()
         && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
@@ -2616,6 +2718,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
+        card: false,
     })
 }
 
@@ -2627,9 +2730,14 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         return;
     }
     let mut freed = Vec::new();
+    let mut card_chunks = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
+            if chunk.card {
+                card_chunks.push((chunk, size));
+                continue;
+            }
             let back = if scratch_pool() {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
@@ -2653,20 +2761,57 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
+    if !card_chunks.is_empty() {
+        let mut spare = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in card_chunks {
+            let back = if scratch_pool() {
+                spare.give(chunk, size, SPARE_CARD_MOST)
+            } else {
+                Some(chunk)
+            };
+            match back {
+                None => {
+                    SPARE_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
+                }
+                Some(chunk) => {
+                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                    freed.push(chunk);
+                }
+            }
+        }
+    }
     // Freed outside the lock.
     drop(freed);
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
+    let mut freed: Vec<(Chunk, u64)> = Vec::new();
+    let mut card_freed = 0u64;
+    {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
+        if !spare.kept.is_empty() {
+            spare.bytes = 0;
+            freed.append(&mut spare.kept);
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
-    };
+    }
+    {
+        let mut spare = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner());
+        if !spare.kept.is_empty() {
+            card_freed = spare.bytes;
+            spare.bytes = 0;
+            freed.append(&mut spare.kept);
+        }
+    }
+    if freed.is_empty() {
+        return;
+    }
+    if card_freed > 0 {
+        SPARE_CARD_BYTES.fetch_sub(card_freed, Ordering::Relaxed);
+    }
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
@@ -3234,6 +3379,9 @@ struct Deferred {
     copy_join_fenced: bool,
     /// (Host copy, address, bytes) and its last covered write interval.
     refreshed: RecordedRanges<(usize, usize, usize), ()>,
+    /// Merged covered `[start, end)` refresh intervals per host copy within
+    /// the current write interval (`OCEAN_REFRESH_WITHIN`, on unless `0`).
+    refreshed_spans: std::collections::HashMap<usize, (usize, Vec<(usize, usize)>), std::hash::BuildHasherDefault<AddressHash>>,
     /// Recent reads of alternating buffers, such as vertex and index buffers.
     recent_refresh: [RefreshHint; REFRESH_HINTS],
     /// (Host copy, address, bytes) and the last interval that declared the write.
@@ -4813,13 +4961,29 @@ fn joins_asked() -> (usize, usize) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Move`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Move(..)))) {
-        return false;
+    let mut next_copies = Vec::new();
+    for list in next {
+        for step in &list.deferred().copies {
+            match step {
+                Step::Move(..) => return false,
+                &Step::Copy(dst, _, len) if len != 0 => next_copies.push((dst, dst.saturating_add(len))),
+                _ => {}
+            }
+        }
     }
+    let ahead_lists: Vec<&'a HostList> = ahead.collect();
     let mut written = Vec::new();
     let mut seen = std::collections::HashSet::<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
-    for list in ahead {
+    for &list in &ahead_lists {
         let deferred = list.deferred();
+        if !next_copies.is_empty() && !deferred.shared_buffers.is_empty() {
+            for read in deferred.shared_buffers.values() {
+                let (from, to) = read.range;
+                if next_copies.iter().any(|&(a, b)| a < to && from < b) {
+                    return false;
+                }
+            }
+        }
         // The overlap check needs the address ranges. Copy ownership is only needed for copy-back.
         for step in &deferred.copies {
             if let Step::GpuWrite(_, from, len) = step && seen.insert((*from, *len)) {
@@ -4829,9 +4993,18 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
     }
+    if !next_copies.is_empty() {
+        let mut next_joined = Vec::new();
+        join_ranges(&mut next_joined, next_copies);
+        if blocked_by(&next_joined, &ahead_lists, false).is_some() {
+            return false;
+        }
+    }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    let ok = blocked_by(&joined, next, false).is_none();
+    refresh_trace::record_joinable(ahead_lists.len(), next.len(), ok);
+    ok
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -5512,6 +5685,7 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod two_queues;
+mod refresh_trace;
 pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -6191,7 +6365,9 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        let t_dirty = std::time::Instant::now();
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        refresh_trace::record_card_dirty(sent_as, t_dirty.elapsed().as_micros() as u64, &dirty);
         gathering.end();
         drop(collecting);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
@@ -7963,6 +8139,7 @@ impl Host {
                 // does not hold is asked: the ranges of the list of steps
                 // done on the card, which was made after it.
                 Some(first) => {
+                    let t_ask = refresh_trace::is_recording().then(std::time::Instant::now);
                     first.wait();
                     ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
                     if waited_for_flights || settled_for_sweep {
@@ -7971,8 +8148,17 @@ impl Host {
                     } else if crate::watch::ask_more(&batch.ranges) {
                         ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    if let Some(t) = t_ask {
+                        refresh_trace::record_ask_once(&batch.ranges, t.elapsed().as_micros() as u64);
+                    }
                 }
-                None => crate::watch::ask_once(&batch.ranges),
+                None => {
+                    let t_ask = refresh_trace::is_recording().then(std::time::Instant::now);
+                    crate::watch::ask_once(&batch.ranges);
+                    if let Some(t) = t_ask {
+                        refresh_trace::record_ask_once(&batch.ranges, t.elapsed().as_micros() as u64);
+                    }
+                }
             }
             // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
             // the refreshes then find it published.
@@ -9713,6 +9899,18 @@ impl HostList {
             deferred.recent_refresh[slot] = RefreshHint { copy, from: address, len, interval: scope };
             return;
         }
+        if len > 0 && refresh_within() {
+            let entry = deferred.refreshed_spans.entry(copy).or_insert_with(|| (scope, Vec::new()));
+            if entry.0 != scope {
+                entry.0 = scope;
+                entry.1.clear();
+            }
+            if refresh_within_covers_or_insert(&mut entry.1, address, end) {
+                deferred.refreshed.insert(key, (scope, ()));
+                deferred.recent_refresh[slot] = RefreshHint { copy, from: address, len, interval: scope };
+                return;
+            }
+        }
         deferred.refreshed.insert(key, (scope, ()));
         deferred.recent_refresh[slot] = RefreshHint { copy, from: address, len, interval: scope };
         deferred.refresh_plan = None;
@@ -9861,7 +10059,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let chunk = take_chunk_kind(host, size, scratch_card(host))?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -12983,6 +13181,7 @@ impl Batch {
             return;
         }
         let (began, all) = (std::time::Instant::now(), refreshes.len());
+        let trace_snap = refresh_trace::capture_before(refreshes);
         let _flush = crate::timeline::span("refreshes of copies");
         if !split.is_empty() {
             let mut grouped = Vec::new();
@@ -12998,7 +13197,11 @@ impl Batch {
             Self::flush_disjoint(grouped);
         }
         Self::flush_all(refreshes);
-        SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let elapsed_ns = began.elapsed().as_nanos() as u64;
+        if let Some(snap) = trace_snap {
+            refresh_trace::record_after(snap, elapsed_ns / 1000);
+        }
+        SPLIT[6].fetch_add(elapsed_ns, Ordering::Relaxed);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
     }
@@ -14984,8 +15187,12 @@ impl Host {
         if !self.mapped_card_memory() {
             return None;
         }
+        let t_mapped = refresh_trace::is_recording().then(std::time::Instant::now);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        if let Some(t) = t_mapped {
+            refresh_trace::record_mapped_card(size, written, t.elapsed().as_micros() as u64);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
             ..Default::default()

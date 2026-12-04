@@ -296,6 +296,15 @@ fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) 
             bytes >> 20
         );
     }
+    if at != 0 && size != 0 && (kind & MEM_COMMIT) != 0 {
+        let class = victory_gpu::stream_retire::PoolClass::from_gdkx(flags as u32, protect);
+        victory_gpu::stream_retire::record_mapped(
+            at,
+            size,
+            class,
+            victory_gpu::stream_retire::next_alloc_id(),
+        );
+    }
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -3008,10 +3017,17 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 shown_mut().note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                victory_gpu::stream_retire::record_mapped(
+                    op.at,
+                    PAGE,
+                    victory_gpu::stream_retire::PoolClass::GpuPrimary,
+                    victory_gpu::stream_retire::next_alloc_id(),
+                );
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
                 physical.holes.insert(op.at, PAGE);
+                victory_gpu::stream_retire::record_unmapped(op.at, PAGE);
             }
             _ => ok &= done,
         }
@@ -3159,6 +3175,12 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    victory_gpu::stream_retire::record_mapped(
+        base,
+        len,
+        victory_gpu::stream_retire::PoolClass::GpuPrimary,
+        victory_gpu::stream_retire::next_alloc_id(),
+    );
     physical.views.insert(base, (len, slice));
     true
 }
@@ -3352,8 +3374,15 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
-        if gone != 0 && at >= base && at + size <= end {
-            physical.holes.insert(at, size);
+        if gone != 0 {
+            let un_from = at.max(base);
+            let un_to = (at + size).min(end);
+            if un_to > un_from {
+                victory_gpu::stream_retire::record_unmapped(un_from, un_to - un_from);
+            }
+            if at >= base && at + size <= end {
+                physical.holes.insert(at, size);
+            }
         }
         if at < base {
             map(physical, at, base - at, slice.clone());
@@ -3705,6 +3734,12 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     shown_mut().note(base, len, &slice);
     victory_gpu::title_memory_remapped(base, len);
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    victory_gpu::stream_retire::record_mapped(
+        base,
+        len,
+        victory_gpu::stream_retire::PoolClass::GpuPrimary,
+        victory_gpu::stream_retire::next_alloc_id(),
+    );
     if slice.section.first_deferred(slice.index, slice.index + len / PAGE).is_some() {
         let index = slice.index;
         let storage = Arc::downgrade(&slice.section.storage);
@@ -4591,6 +4626,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // SAFETY: the title's own arguments.
     let result = unsafe { VirtualFree(address, size, kind) };
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    if result != 0 && changing.is_some() {
+        victory_gpu::stream_retire::record_unmapped(address as usize, size);
+    }
     if result != 0 && kind & MEM_RELEASE != 0 && changing.is_some() {
         victory_gpu::title_memory_private_released(address as usize);
     }

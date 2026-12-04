@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -147,6 +147,10 @@ pub(crate) struct Shadow {
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
+    /// Consecutive card-compare submissions on this shadow that returned zero
+    /// differing pieces; once at `CARD_SKIP_AFTER`, subsequent submissions skip
+    /// GPU compare except periodic re-checks every `CARD_RECHECK_EVERY`.
+    card_zero_streak: AtomicU32,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -4441,6 +4445,7 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            card_zero_streak: AtomicU32::new(0),
             window: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
@@ -5935,6 +5940,33 @@ impl Shadow {
     #[inline]
     pub(crate) fn card_has_before(&self) -> bool {
         self.card.as_ref().is_some_and(|c| c.before.get().is_some())
+    }
+
+    const CARD_SKIP_AFTER: u32 = 16;
+    const CARD_RECHECK_EVERY: u32 = 32;
+
+    /// Returns true if card compare passes for declared GPU writes on this
+    /// shadow can be skipped because it has repeatedly produced zero diffs,
+    /// leaving a periodic re-check every `CARD_RECHECK_EVERY` skips.
+    #[inline]
+    pub(crate) fn card_compare_should_skip(&self) -> bool {
+        if self.card_zero_streak.load(Ordering::Relaxed) < Self::CARD_SKIP_AFTER {
+            return false;
+        }
+        let prev = self.card_zero_streak.fetch_add(1, Ordering::Relaxed);
+        prev >= Self::CARD_SKIP_AFTER && (prev - Self::CARD_SKIP_AFTER) % Self::CARD_RECHECK_EVERY != 0
+    }
+
+    /// Updates this shadow's zero-diff streak from a completed card compare.
+    #[inline]
+    pub(crate) fn card_note_diff(&self, had_diff: bool) {
+        if had_diff {
+            self.card_zero_streak.store(0, Ordering::Relaxed);
+        } else {
+            let _ = self.card_zero_streak.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+                (s < Self::CARD_SKIP_AFTER).then_some(s + 1)
+            });
+        }
     }
 
     /// Lock-free cached GPU virtual address of this card copy's `before`

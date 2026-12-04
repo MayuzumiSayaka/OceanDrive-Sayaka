@@ -3106,6 +3106,26 @@ fn narrow_barriers() -> bool {
     *ON.get_or_init(|| std::env::var_os("OCEAN_NARROW_BARRIERS").is_none_or(|v| v != "0"))
 }
 
+/// Whether declared carded buffers that repeatedly return zero GPU write diffs
+/// skip redundant compare passes between periodic re-checks (`OCEAN_CARD_COMPARE_SKIP=0`
+/// to compare every submission).
+fn card_compare_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OCEAN_CARD_COMPARE_SKIP").is_none_or(|v| v != "0"))
+}
+
+fn note_card_compare(
+    notes: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, bool)>,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    had_diff: bool,
+) {
+    if let Some((_, had)) = notes.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+        *had |= had_diff;
+    } else {
+        notes.push((shadow.clone(), had_diff));
+    }
+}
+
 /// Dispatches `count` pre-written `[piece, out_at_bytes]` entries starting at
 /// job index `first_job` via [`CARD_COMPARE_BATCH`]. Returns the number of
 /// `Dispatch` calls emitted.
@@ -6651,7 +6671,11 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
+        let skip_compare = card_compare_skip();
         for (shadow, ranges) in &declared {
+            if skip_compare && shadow.card_compare_should_skip() {
+                continue;
+            }
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -7003,6 +7027,7 @@ impl Host {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
+            let mut compare_notes: Vec<(std::sync::Arc<crate::shadow::Shadow>, bool)> = Vec::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
@@ -7019,6 +7044,10 @@ impl Host {
                     .collect();
                 let fetched = flagged_pieces(&flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
+                    if r.compared {
+                        let diff = (0..r.span.pieces).any(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+                        note_card_compare(&mut compare_notes, &r.shadow, diff);
+                    }
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
@@ -7047,6 +7076,9 @@ impl Host {
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
+            }
+            for (shadow, had_diff) in compare_notes {
+                shadow.card_note_diff(had_diff);
             }
         }
         if land::on() {
@@ -7422,10 +7454,15 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        let mut compare_notes: Vec<(std::sync::Arc<crate::shadow::Shadow>, bool)> = Vec::new();
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+            let mut range_diff = false;
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
                     continue;
+                }
+                if r.compared {
+                    range_diff = true;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
@@ -7433,7 +7470,13 @@ impl Host {
                     total += (hi - lo) as u64;
                 }
             }
+            if r.compared {
+                note_card_compare(&mut compare_notes, &r.shadow, range_diff);
+            }
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+        }
+        for (shadow, had_diff) in compare_notes {
+            shadow.card_note_diff(had_diff);
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {

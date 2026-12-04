@@ -40,7 +40,8 @@
   - **Files**: `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/host/card_steps.rs`
   - **Changes**:
     - [x] In `execute_late` (`host.rs:7560-7613`), pre-coalesce `reads`/`written` before acquiring `line()` and add an already-sorted fast path in `join_ranges`.
-    - [ ] In `card_steps::plan`, cache planned copy/fill steps per closed `HostList` (invalidated on `reset` or `defer_refresh`) and overlap planning with `watch::ask_first`.
+    - [x] In `card_steps::plan` (`c196ea0`, v0.1.35), track `taken_count` directly and scan only `copy_indices` when `written` is empty instead of scanning all `Does::Fill` steps per round.
+    - [ ] Cache planned copy/fill steps per closed `HostList` (invalidated on `reset` or `defer_refresh`) and overlap planning with `watch::ask_first`.
 
 - [x] **Descriptor heap sync rewrite** (`9.3 ms` background / `0.6 ms` submit stall → < 2 ms)
   - **Files**: `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/watch.rs`
@@ -58,7 +59,7 @@
 
 ## 2. GPU — D3D12 Command Stream & Sync (`~45 ms → < 16 ms` on RTX 5080)
 
-- [ ] **Batch indirect argument clamps & merge clamp barriers** (`1.89 ms`, 205 dispatches → < 0.3 ms)
+- [ ] **Batch indirect argument clamps & merge clamp barriers** (`--skip-clamps` measured **-5.67 ms** on `capture-28`: `42.24 → 36.57 ms` across 205 passes)
   - **Files**: `crates/victory-gpu/src/indirect.rs`, `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/draw.rs`
   - **Changes**:
     - [x] Update `record_validated_clamp` (`indirect.rs:507`) to take `&HostList` instead of `&ID3D12GraphicsCommandList`, routing `&first[skip..]` and `&second[skip..]` through `list.push_barriers` / `list.flush_barriers`.
@@ -101,6 +102,7 @@
     - [ ] Strip redundant per-iteration `loop_limit` counter increments on statically bounded loops (`emit/lower.rs` `LOOP_LIMIT`).
     - [ ] Reduce live VGPR register pressure (`emit/bitcode/opt.rs`) to eliminate local-memory spills on NVIDIA Wave32.
     - [x] Pre-compile / warm known pipeline cache (`victory-gpu/src/pipeline/known.rs` via `VICTORY_PIPELINE_BOOK=1` and `victory warm`) to prevent 500 ms first-bind stutters.
+    - [x] Cache Wave64-in-Wave32 `first_lane_has` half-occupancy predicates per `(cur_ir, raw_guard)` in `v_readfirstlane_b32` (`0ea8124`, v0.1.36: **`42.24 → 41.39 ms`** on `capture-28`, `28.8 dB` PSNR).
 
 ---
 

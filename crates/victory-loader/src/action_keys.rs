@@ -799,8 +799,8 @@ const MOUSE_AXIS_X: u32 = AXIS_BASE + AXIS_COUNT as u32;
 const MOUSE_AXIS_Y: u32 = MOUSE_AXIS_X + 1;
 const KEY_WORDS: usize = 4;
 const SOURCE_WORDS: usize = KEY_WORDS + (AXIS_COUNT + 2).div_ceil(64);
-const MOUSE_SCALE: f32 = 0.045;
-const MOUSE_DEADZONE: f32 = 0.0;
+const MOUSE_SCALE: f32 = 0.08;
+const MOUSE_DEADZONE: f32 = 0.16;
 
 static MOUSE_DELTA: [std::sync::atomic::AtomicI32; 2] = [
     std::sync::atomic::AtomicI32::new(0),

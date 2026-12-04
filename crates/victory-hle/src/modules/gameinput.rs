@@ -320,6 +320,13 @@ static MOUSE_MOVED: [std::sync::atomic::AtomicI32; 2] = [const { std::sync::atom
 pub(crate) fn mouse_moved(dx: i32, dy: i32) {
     MOUSE_MOVED[0].fetch_add(dx, Ordering::Relaxed);
     MOUSE_MOVED[1].fetch_add(dy, Ordering::Relaxed);
+    #[cfg(windows)]
+    if victory_loader::action_keys::title_mod() {
+        let c = controls();
+        if c.mouse {
+            victory_loader::action_keys::sample_host_mouse(dx, dy, c.sensitivity, c.invert_y);
+        }
+    }
 }
 
 /// Mouse velocity (counts a second, smoothed over about 25 ms) to a stick:
@@ -1704,11 +1711,7 @@ mod host {
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect();
             if !c.mouse {
-                victory_loader::action_keys::sample_host_mouse(0, 0, c.sensitivity, c.invert_y);
                 return Mouse { buttons, ..Default::default() };
-            }
-            if victory_loader::action_keys::title_mod() {
-                victory_loader::action_keys::sample_host_mouse(dx, dy, c.sensitivity, c.invert_y);
             }
             // Smoothed over about 25 ms: the title reads the pad once a frame.
             let a = (dt / 0.025).min(1.0);

@@ -48,11 +48,11 @@
     - [x] **Direct dynamic CBVs**: Call `CreateConstantBufferView` directly at the target slot (`self.cpu(index)`) in the shader-visible descriptor heap (`OCEAN_DIRECT_DYNAMIC_CBV=0` opt-out) instead of staging in a CPU heap + `CopyDescriptorsSimple`.
     - [x] **Lock-free guard snapshots (`FAST_PUBLISH`)**: Atomic `PROTECTED` / `PUBLISHED` / `BESIDE` bitsets in `watch.rs` (`guards_any`, `guarded`, `published`) let `descriptor/host.rs` and `Batch::prefilter_fresh` read clean blocks without acquiring the `GUARDS` mutex.
 
-- [ ] **Texture refresh & `GetWriteWatch` tuning**
-  - **Files**: `crates/victory-gpu/src/watch.rs`, `crates/victory-gpu/src/texture.rs`
+- [x] **Texture refresh & `GetWriteWatch` tuning**
+  - **Files**: `crates/victory-gpu/src/watch.rs`, `crates/victory-gpu/src/texture.rs`, `crates/victory-gpu/src/host.rs`
   - **Changes**:
     - [x] Skip `GetWriteWatch` on watched spans with zero dirty bits / already-settled pages (`watch.rs:610` `!published(start, end)`) and parallelize across `ask_ahead` threads (`wide_each`).
-    - [ ] Cut `copies and fills` (`2.9 ms`) by coalescing adjacent `Step::Fill` / `Step::Copy` steps and skipping redundant pre-copy refreshes.
+    - [x] Cut `copies and fills` (`2.9 ms`) by enabling `join_copies()` (`VICTORY_JOIN_COPIES=0` opt-out) for adjacent `Step::Copy` coalescing alongside `fill_scratch` snapshot reuse (`host.rs`).
 
 ---
 

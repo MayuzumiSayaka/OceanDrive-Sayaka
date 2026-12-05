@@ -13268,22 +13268,24 @@ impl Batch {
     }
 
     /// Admit a complete buffer-only wave after its write/remap asking. A
-    /// partial classification cannot suppress jobs across an unknown producer:
-    /// leave the entire original wave intact in that case.
+    /// partial classification still prunes confirmed-fresh ranges so worker
+    /// dispatch only visits remaining uncertain or dirty entries.
     fn admit_refreshes(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> bool {
         REFRESH_ADMISSION_STATS[0].fetch_add(1, Ordering::Relaxed);
         REFRESH_ADMISSION_STATS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let mut fresh = vec![0u64; spans.len().div_ceil(64)];
-        let (mut index, mut omitted) = (0, 0);
+        let (mut index, mut omitted, mut all_classified) = (0, 0u64, true);
         for ranges in spans.chunks(16) {
             let Some(journal) = crate::watch::try_freshness() else {
-                REFRESH_ADMISSION_STATS[3].fetch_add(1, Ordering::Relaxed);
-                return false;
+                all_classified = false;
+                index += ranges.len();
+                continue;
             };
             for (shadow, from, to) in ranges {
                 let Some(current) = shadow.fresh_in_journal(*from, *to - *from, &journal, true) else {
-                    REFRESH_ADMISSION_STATS[3].fetch_add(1, Ordering::Relaxed);
-                    return false;
+                    all_classified = false;
+                    index += 1;
+                    continue;
                 };
                 if current {
                     fresh[index / 64] |= 1 << (index % 64);
@@ -13300,9 +13302,12 @@ impl Batch {
                 keep
             });
         }
+        if !all_classified {
+            REFRESH_ADMISSION_STATS[3].fetch_add(1, Ordering::Relaxed);
+        }
         REFRESH_ADMISSION_STATS[2].fetch_add(omitted, Ordering::Relaxed);
         FLUSHES[2].fetch_add(omitted, Ordering::Relaxed);
-        true
+        all_classified
     }
 
     /// Schedules batches of inexpensive range checks. Actual copies still
@@ -14007,15 +14012,32 @@ impl Batch {
         let mut split_spans = Vec::new();
         self.front = true;
         self.ahead.reserve(cap);
+        let journal = (crate::watch::light() && journal_prefilter() && cap >= 8)
+            .then(crate::watch::try_freshness)
+            .flatten();
+        let mut fast_fresh = 0u64;
         for (index, ranges) in self.front_spans.due() {
             let shadow = &self.spans[index].0;
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             self.ahead.insert(key, ranges.clone());
             if let &[(from, to)] = ranges.pieces() {
+                if let Some(j) = &journal
+                    && shadow.fresh_in_journal(from, to - from, j, true) == Some(true)
+                {
+                    fast_fresh += 1;
+                    continue;
+                }
                 spans.push((shadow.clone(), from, to));
             } else {
                 split_spans.push((shadow.clone(), ranges.clone()));
             }
+        }
+        let filtered_here = journal.is_some();
+        drop(journal);
+        if fast_fresh != 0 {
+            FLUSHES[2].fetch_add(fast_fresh, Ordering::Relaxed);
+            JOURNAL_BATCH_STATS[0].fetch_add(1, Ordering::Relaxed);
+            JOURNAL_BATCH_STATS[1].fetch_add(fast_fresh, Ordering::Relaxed);
         }
         let split_count = split_spans.iter().map(|(_, ranges)| ranges.pieces().len()).sum::<usize>();
         if split_count != 0 {
@@ -14023,7 +14045,7 @@ impl Batch {
             ANNOUNCE.call_once(|| tracing::info!("disjoint buffer refreshes scheduled ahead of Windows submission"));
         }
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add((spans.len() + split_count) as u64, Ordering::Relaxed);
+        FLUSHES[1].fetch_add((fast_fresh as usize + spans.len() + split_count) as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         for (_, ranges) in &split_spans {
             let ranges = ranges.pieces();
@@ -14036,7 +14058,9 @@ impl Batch {
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
         let mut spans = spans;
-        let stale = if spans.len() <= Self::SERIAL_REFRESH_LIMIT || prefilter_large() && journal_prefilter() {
+        let stale = if !filtered_here
+            && (spans.len() <= Self::SERIAL_REFRESH_LIMIT || prefilter_large() && journal_prefilter())
+        {
             Self::prefilter_fresh(&mut spans, journal_prefilter())
         } else { Vec::new() };
         let many = spans.len() > Self::SERIAL_REFRESH_LIMIT;

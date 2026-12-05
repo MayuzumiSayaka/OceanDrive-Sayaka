@@ -61,10 +61,17 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+const DIRTY_FILTER_BUCKETS: usize = 1 << 14;
+static PAGE_WRITE_SEQ: [std::sync::atomic::AtomicU64; DIRTY_FILTER_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; DIRTY_FILTER_BUCKETS];
+static DIRTY_RESET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        PAGE_WRITE_SEQ[page & (DIRTY_FILTER_BUCKETS - 1)]
+            .fetch_max(now, std::sync::atomic::Ordering::Release);
         let before = self.written.insert(page, now).unwrap_or(0);
         self.written_fast.insert(page, now);
         if parts == WHOLE || !parts_on() {
@@ -1135,6 +1142,7 @@ pub(crate) fn wrote_unknown() {
     };
     let mut j = journal_mut();
     let now = next_asking();
+    DIRTY_RESET_SEQ.fetch_max(now, std::sync::atomic::Ordering::Release);
     j.ahead_asked = now;
     j.ahead.clear();
     for page in pages {
@@ -1346,6 +1354,23 @@ pub(crate) fn try_freshness() -> Option<Freshness> {
 impl Freshness {
     pub(crate) fn parts_current(&self, start: usize, end: usize, taken: u64) -> bool {
         range_parts_current(&self.0, start, end, taken)
+    }
+
+    /// Lock-free O(1) one-sided check that no write touched `[first, last)` after
+    /// `clean_seq` and the range is covered by the current ahead asking or published.
+    pub(crate) fn fast_clean(&self, first: usize, last: usize, clean_seq: u64) -> bool {
+        if clean_seq == 0
+            || clean_seq <= DIRTY_RESET_SEQ.load(std::sync::atomic::Ordering::Acquire)
+            || last.saturating_sub(first) > 16
+            || (!self.0.ahead.covers(first, last) && !published(first * PAGE, last * PAGE))
+        {
+            return false;
+        }
+        (first..last).all(|p| {
+            PAGE_WRITE_SEQ[p & (DIRTY_FILTER_BUCKETS - 1)]
+                .load(std::sync::atomic::Ordering::Acquire)
+                <= clean_seq
+        })
     }
 
     /// Proves freshness from copied pages or a known partial copy. The

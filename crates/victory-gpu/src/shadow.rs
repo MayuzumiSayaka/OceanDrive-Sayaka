@@ -131,6 +131,11 @@ pub(crate) struct Shadow {
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
+    /// Lock-free O(1) clean range cache invalidated on shadow/page writes.
+    fast_ver: AtomicU64,
+    fast_seq: AtomicU64,
+    fast_from: std::sync::atomic::AtomicUsize,
+    fast_to: std::sync::atomic::AtomicUsize,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never), plus two ranges taken whole.
     copied: RwLock<Copied>,
@@ -4526,6 +4531,10 @@ impl Shadow {
             gpu,
             start,
             len,
+            fast_ver: AtomicU64::new(0),
+            fast_seq: AtomicU64::new(0),
+            fast_from: Default::default(),
+            fast_to: Default::default(),
             copied: RwLock::new(Copied::new(pages as usize)),
             watched: AtomicU8::new(if shared { NOT_WATCHED } else { 0 }),
             pending: Mutex::default(),
@@ -4666,11 +4675,13 @@ impl Shadow {
             }
             if !pending.contains(&range) { pending.push(range); }
             self.has_pending.store(true, Ordering::Release);
+            self.invalidate_fast_clean();
             return;
         }
         if self.place.is_some() {
             return;
         }
+        self.invalidate_fast_clean();
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
@@ -5174,6 +5185,7 @@ impl Shadow {
         if busy.is_empty() {
             return false;
         }
+        self.invalidate_fast_clean();
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
             note_stale(0);
             return true;
@@ -5497,6 +5509,22 @@ impl Shadow {
         {
             return None;
         }
+        let v1 = self.fast_ver.load(Ordering::Acquire);
+        if v1 != 0 && v1 & 1 == 0 {
+            let seq = self.fast_seq.load(Ordering::Acquire);
+            let ff = self.fast_from.load(Ordering::Relaxed);
+            let ft = self.fast_to.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if seq != 0
+                && ff <= from
+                && to <= ft
+                && self.fast_ver.load(Ordering::Relaxed) == v1
+                && journal.fast_clean(from / PAGE, to.div_ceil(PAGE), seq)
+            {
+                Self::note_unchanged(true, to - from);
+                return Some(true);
+            }
+        }
         let Ok(copied) = self.copied.try_read() else {
             return None;
         };
@@ -5545,13 +5573,20 @@ impl Shadow {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = self.watched.load(Ordering::Relaxed) == GUARDED || crate::watch::guarded(from, to);
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                Some(self.plan_stale(from, to, now, written))
+                Some((self.plan_stale(from, to, now, written), now))
             });
-            if let Some(runs) = planned {
+            if let Some((runs, now)) = planned {
                 if watched == RETRY_BACKING {
                     forget_waiting(self.start as usize, self.id);
                 }
+                let had_runs = !runs.is_empty();
                 let copied = self.take_all(runs);
+                if had_runs && crate::watch::light() && !self.has_pending.load(Ordering::Acquire) {
+                    let guard = self.copied.write().unwrap_or_else(|e| e.into_inner());
+                    if guard.ranged[0] == (from, to, now) && !self.has_pending.load(Ordering::Acquire) {
+                        self.publish_fast_clean(from, to, now);
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -5572,6 +5607,21 @@ impl Shadow {
         to - from
     }
 
+    fn invalidate_fast_clean(&self) {
+        self.fast_seq.store(0, Ordering::Release);
+    }
+
+    /// Must be called under `self.copied.write()`.
+    fn publish_fast_clean(&self, from: usize, to: usize, now: u64) {
+        let v = self.fast_ver.load(Ordering::Relaxed);
+        let odd = (v + 1) | 1;
+        self.fast_ver.store(odd, Ordering::Release);
+        self.fast_from.store(from, Ordering::Relaxed);
+        self.fast_to.store(to, Ordering::Relaxed);
+        self.fast_seq.store(now, Ordering::Relaxed);
+        self.fast_ver.store(odd + 1, Ordering::Release);
+    }
+
     /// Computes stale sub-runs of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this asking) and
     /// marks whole taken pages up to date. Runs are returned so `WRITTEN` and
@@ -5580,6 +5630,7 @@ impl Shadow {
         thread_local! {
             static PARTS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        self.invalidate_fast_clean();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let base = start / PAGE;
         let mut copied = self.copied.write().unwrap_or_else(|e| e.into_inner());
@@ -5641,6 +5692,9 @@ impl Shadow {
             copied.ranged[0] = (from, to, now);
             if to - from >= copied.ranged[1].1 - copied.ranged[1].0 {
                 copied.ranged[1] = (from, to, now);
+            }
+            if runs.is_empty() && !self.has_pending.load(Ordering::Acquire) {
+                self.publish_fast_clean(from, to, now);
             }
         }
         drop(copied);
@@ -5914,6 +5968,7 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        self.invalidate_fast_clean();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -5992,6 +6047,7 @@ impl Shadow {
         if from >= to || self.place.is_some() {
             return;
         }
+        self.invalidate_fast_clean();
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {

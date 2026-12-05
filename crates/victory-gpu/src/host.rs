@@ -1749,6 +1749,12 @@ pub(crate) struct HostList {
     /// Direct handoff prelude used by a compute `HostList` when a texture
     /// starts in a drawing state that requires a `DIRECT` queue barrier.
     direct_handoff: Mutex<Option<Prelude>>,
+    /// Direct post-pass prelude used by a compute `HostList` to copy/convert
+    /// written depth-texture colour twins back into their depth textures.
+    direct_post: Mutex<Option<Prelude>>,
+    /// Depth textures whose colour twins this compute list wrote, deferred
+    /// from `twins_to_depth` at close time so they run on `DIRECT` at submit.
+    direct_post_twins: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1835,8 +1841,10 @@ static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
-        if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
-            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        for slot in [&mut self.prelude, &mut self.direct_handoff, &mut self.direct_post] {
+            if slot.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+                PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -6363,6 +6371,8 @@ impl Host {
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 direct_handoff: Mutex::new(None),
+                direct_post: Mutex::new(None),
+                direct_post_twins: Mutex::new(Vec::new()),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -7907,6 +7917,26 @@ impl Host {
     /// Executes `lists` split at `cuts` and `is_compute` queue-type boundaries,
     /// inserting cross-queue `Wait`/`Signal` dependencies where queues switch or
     /// `cross_wait` orders prior work from the other queue.
+    fn queue_segment_counts(is_compute: &[bool], cuts: &[usize]) -> (u64, u64) {
+        let mut direct = 0u64;
+        let mut compute = 0u64;
+        let mut start = 0usize;
+        while start < is_compute.len() {
+            let seg_compute = is_compute[start];
+            let mut end = start + 1;
+            while end < is_compute.len() && is_compute[end] == seg_compute && !cuts.contains(&end) {
+                end += 1;
+            }
+            if seg_compute {
+                compute += 1;
+            } else {
+                direct += 1;
+            }
+            start = end;
+        }
+        (direct, compute)
+    }
+
     fn execute_on_queues(
         &self,
         lists: &[Option<ID3D12CommandList>],
@@ -7941,6 +7971,7 @@ impl Host {
         }
         let (cq, cf) = compute.expect("checked above");
         let cv = compute_fence.expect("checked above");
+        let (mut direct_remaining, mut compute_remaining) = Self::queue_segment_counts(is_compute, cuts);
         let mut last_direct_sig = if is_compute[0] { cross_wait } else { 0 };
         let mut last_compute_sig = if !is_compute[0] { cross_wait } else { 0 };
         let mut start = 0;
@@ -7953,21 +7984,25 @@ impl Host {
             // SAFETY: closed lists matching their queue's type; fences ordered per submission.
             unsafe {
                 if seg_compute {
+                    compute_remaining -= 1;
+                    let sig = cv - compute_remaining;
                     if last_direct_sig > 0 {
                         cq.Wait(&self.fence, last_direct_sig)?;
                         last_direct_sig = 0;
                     }
                     cq.ExecuteCommandLists(&lists[start..end]);
-                    cq.Signal(cf, cv)?;
-                    last_compute_sig = cv;
+                    cq.Signal(cf, sig)?;
+                    last_compute_sig = sig;
                 } else {
+                    direct_remaining -= 1;
+                    let sig = direct_fence - direct_remaining;
                     if last_compute_sig > 0 {
                         self.queue.Wait(cf, last_compute_sig)?;
                         last_compute_sig = 0;
                     }
                     self.queue.ExecuteCommandLists(&lists[start..end]);
-                    self.queue.Signal(&self.fence, direct_fence)?;
-                    last_direct_sig = direct_fence;
+                    self.queue.Signal(&self.fence, sig)?;
+                    last_direct_sig = sig;
                 }
             }
             start = end;
@@ -8579,6 +8614,10 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
             list_is_compute.push(list.is_compute());
+            if let Some(post) = list.post_twins() {
+                lists.push(Some(post));
+                list_is_compute.push(false);
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -8647,15 +8686,25 @@ impl Host {
         if publish {
             // Its fence value now, under the lock: what is sent later, by
             // any thread, signals a higher one.
-            let compute_fence = has_compute.then(|| self.compute_submitted.fetch_add(1, Ordering::AcqRel) + 1);
-            if has_direct {
-                *submitted += 1;
-            }
+            let prev_direct = *submitted;
+            let prev_compute = self.compute_submitted.load(Ordering::Acquire);
+            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let (d_segs, c_segs) = if has_compute {
+                Self::queue_segment_counts(&list_is_compute, &cuts)
+            } else {
+                (u64::from(has_direct), 0)
+            };
+            #[cfg(feature = "diagnostics")]
+            let d_reserve = d_segs.max(u64::from(has_direct)) + if has_compute { 2 } else { 0 };
+            #[cfg(not(feature = "diagnostics"))]
+            let d_reserve = d_segs.max(u64::from(has_direct));
+            let compute_fence = has_compute.then(|| self.compute_submitted.fetch_add(c_segs, Ordering::AcqRel) + c_segs);
+            *submitted += d_reserve;
             let cross_wait = if placed.is_some_and(|p| p.wait.is_some()) {
                 if list_is_compute.first().copied() == Some(true) {
-                    if has_direct { *submitted - 1 } else { *submitted }
+                    prev_direct
                 } else {
-                    self.compute_submitted.load(Ordering::Acquire)
+                    prev_compute
                 }
             } else {
                 0
@@ -8726,18 +8775,6 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
-            let compute_fence = has_compute.then(|| self.compute_submitted.fetch_add(1, Ordering::AcqRel) + 1);
-            if has_direct {
-                *submitted += 1;
-            }
-            #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                list_is_compute.insert(0, false);
-                list_is_compute.push(false);
-                firsts.iter_mut().for_each(|first| *first += 1);
-            }
             let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // `VICTORY_SPLIT_SUBMIT`: the same cut at every Nth run's first
             // list as in order, so one call does not name a whole
@@ -8748,11 +8785,32 @@ impl Host {
                 cuts.sort_unstable();
                 cuts.dedup();
             }
+            let prev_direct = *submitted;
+            let prev_compute = self.compute_submitted.load(Ordering::Acquire);
+            let (d_segs, c_segs) = if has_compute {
+                Self::queue_segment_counts(&list_is_compute, &cuts)
+            } else {
+                (u64::from(has_direct), 0)
+            };
+            #[cfg(feature = "diagnostics")]
+            let d_reserve = d_segs.max(u64::from(has_direct)) + if has_compute { 2 } else { 0 };
+            #[cfg(not(feature = "diagnostics"))]
+            let d_reserve = d_segs.max(u64::from(has_direct));
+            let compute_fence = has_compute.then(|| self.compute_submitted.fetch_add(c_segs, Ordering::AcqRel) + c_segs);
+            *submitted += d_reserve;
+            #[cfg(feature = "diagnostics")]
+            if let Some([front, behind]) = self.span_lists() {
+                lists.insert(0, Some(front));
+                lists.push(Some(behind));
+                list_is_compute.insert(0, false);
+                list_is_compute.push(false);
+                firsts.iter_mut().for_each(|first| *first += 1);
+            }
             let cross_wait = if placed.is_some_and(|p| p.wait.is_some()) {
                 if list_is_compute.first().copied() == Some(true) {
-                    if has_direct { *submitted - 1 } else { *submitted }
+                    prev_direct
                 } else {
-                    self.compute_submitted.load(Ordering::Acquire)
+                    prev_compute
                 }
             } else {
                 0
@@ -8827,16 +8885,19 @@ impl Host {
         for (i, &(g_start, g_end)) in group_ranges.iter().enumerate() {
             let group = &lists[g_start..g_end];
             let group_compute = &list_is_compute[g_start..g_end];
+            let g_cuts = if group.len() == lists.len() { &cuts[..] } else { &[] };
             let g_has_compute = self.compute_queue.is_some() && group_compute.iter().any(|&c| c);
             let g_has_direct = !g_has_compute || group_compute.iter().any(|&c| !c);
-            let cv = g_has_compute.then(|| self.compute_submitted.fetch_add(1, Ordering::AcqRel) + 1);
-            if g_has_direct {
-                *submitted += 1;
-            }
+            let (d_segs, c_segs) = if g_has_compute {
+                Self::queue_segment_counts(group_compute, g_cuts)
+            } else {
+                (u64::from(g_has_direct), 0)
+            };
+            let cv = g_has_compute.then(|| self.compute_submitted.fetch_add(c_segs, Ordering::AcqRel) + c_segs);
+            *submitted += d_segs.max(u64::from(g_has_direct));
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let g_cuts = if group.len() == lists.len() { &cuts[..] } else { &[] };
                 let sent_res = self.execute_on_queues(group, group_compute, g_cuts, *submitted, cv, 0);
                 self.card_sent();
                 let waited = sent_res.and_then(|()| {
@@ -9457,6 +9518,7 @@ impl HostList {
             REFRESH_PLAN_STATS[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             deferred.refresh_plan = Some(plan);
         }
+        self.flush_barriers();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -9572,6 +9634,9 @@ impl HostList {
         if let Some(handoff) = self.direct_handoff.lock().unwrap_or_else(|e| e.into_inner()).take() {
             Self::return_direct_prelude(handoff);
         }
+        if let Some(post) = self.direct_post.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Self::return_direct_prelude(post);
+        }
         if self.is_compute {
             return;
         }
@@ -9604,6 +9669,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.direct_post_twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -9926,6 +9992,10 @@ impl HostList {
             })
             .collect();
         drop(twins);
+        if self.is_compute {
+            *self.direct_post_twins.lock().unwrap_or_else(|e| e.into_inner()) = written;
+            return;
+        }
         for (depth, twin, copy) in &written {
             if *copy {
                 self.twin_copy(depth, twin, false);
@@ -9935,6 +10005,89 @@ impl HostList {
             self.pass_plane(depth, twin);
             self.settle(depth, SHADER_RESOURCE);
         }
+    }
+
+    /// For a compute `HostList`: records a `DIRECT` post-pass list carrying
+    /// the deferred `twins_to_depth` copy, plane pass, and final
+    /// `SHADER_RESOURCE` settle that cannot run on a compute queue.
+    fn post_twins(&self) -> Option<ID3D12CommandList> {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const DEPTH_WRITE: u32 = 0x10;
+        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        let written = self.direct_post_twins.lock().unwrap_or_else(|e| e.into_inner());
+        if written.is_empty() {
+            return None;
+        }
+        let mut held = self.direct_post.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            *held = kept.or_else(|| host().and_then(|h| h.make_prelude_typed(false)));
+        }
+        let Some((allocator, list)) = held.as_ref() else {
+            fail(format_args!("no host list for a direct post-pass prelude"));
+        };
+        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        // SAFETY: the post-pass list is not executing; referenced resources are live.
+        let recorded = unsafe {
+            allocator.Reset().and_then(|()| {
+                list.Reset(allocator, None)?;
+                let mut pre = Vec::new();
+                for (depth, twin, copy) in &*written {
+                    if *copy {
+                        let prev_src = twin.colour.state.swap(COPY_SOURCE, Ordering::Relaxed);
+                        if prev_src != COPY_SOURCE {
+                            pre.push(transition(&twin.colour.texture, host_state(prev_src), host_state(COPY_SOURCE)));
+                        }
+                        let dst_state = legal_for(depth.flags(), COPY_DEST);
+                        let prev_dst = depth.state.swap(dst_state, Ordering::Relaxed);
+                        if prev_dst != dst_state {
+                            pre.push(transition(&depth.texture, host_state(prev_dst), host_state(dst_state)));
+                        }
+                        if !pre.is_empty() {
+                            list.ResourceBarrier(&pre);
+                            pre.clear();
+                        }
+                        record_twin_copy(list, &depth.texture, twin, false);
+                        twin.colour.state.store(UNORDERED_ACCESS, Ordering::Relaxed);
+                        let end = [transition(&twin.colour.texture, host_state(COPY_SOURCE), host_state(UNORDERED_ACCESS))];
+                        list.ResourceBarrier(&end);
+                    }
+                    if let Some(plane) = &twin.plane {
+                        let depth_write = legal_for(depth.flags(), DEPTH_WRITE);
+                        let prev_depth = depth.state.swap(depth_write, Ordering::Relaxed);
+                        if prev_depth != depth_write {
+                            pre.push(transition(&depth.texture, host_state(prev_depth), host_state(depth_write)));
+                        }
+                        let prev_plane = plane.state.swap(PIXEL_SHADER_RESOURCE, Ordering::Relaxed);
+                        if prev_plane != PIXEL_SHADER_RESOURCE {
+                            pre.push(transition(&plane.texture, host_state(prev_plane), host_state(PIXEL_SHADER_RESOURCE)));
+                        }
+                        if !pre.is_empty() {
+                            list.ResourceBarrier(&pre);
+                            pre.clear();
+                        }
+                        record_plane_pass(list, &depth.texture, &plane.texture);
+                        plane.state.store(UNORDERED_ACCESS, Ordering::Relaxed);
+                        let end = [transition(&plane.texture, host_state(PIXEL_SHADER_RESOURCE), host_state(UNORDERED_ACCESS))];
+                        list.ResourceBarrier(&end);
+                    }
+                    let final_state = legal_for(depth.flags(), SHADER_RESOURCE);
+                    let prev_depth = depth.state.swap(final_state, Ordering::Relaxed);
+                    if prev_depth != final_state {
+                        let end = [transition(&depth.texture, host_state(prev_depth), host_state(final_state))];
+                        list.ResourceBarrier(&end);
+                    }
+                }
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a direct twin post-pass did not record ({e})"));
+        }
+        Some(list.cast().unwrap_or_else(|e| fail(format_args!("could not submit a direct twin post-pass ({e})"))))
     }
 
     /// A draw or dispatch being prepared writes title texture `resource`
@@ -10014,6 +10167,9 @@ impl HostList {
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
+        let sync_in_handoff = self.is_compute && !syncs.is_empty();
+        let mut sync_to_copy = Vec::new();
+        let mut sync_from_copy = Vec::new();
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
         let mut copying = std::collections::HashMap::new();
@@ -10028,17 +10184,19 @@ impl HostList {
                 let real = texture.state.load(Ordering::Relaxed);
                 copying.insert(key, state);
                 if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
-                            &texture.texture,
-                            host_state(state),
-                            host_state(real),
-                        ));
+                    let enter = transition(&texture.texture, host_state(real), host_state(state));
+                    let leave = (!states.contains_key(&key))
+                        .then(|| transition(&texture.texture, host_state(state), host_state(real)));
+                    if sync_in_handoff {
+                        sync_to_copy.push(enter);
+                        if let Some(leave) = leave {
+                            sync_from_copy.push(leave);
+                        }
+                    } else {
+                        to_copy.push(enter);
+                        if let Some(leave) = leave {
+                            barriers.push(leave);
+                        }
                     }
                 }
             }
@@ -10098,7 +10256,7 @@ impl HostList {
                 }
             }
         }
-        let handoff = if handoff_barriers.is_empty() {
+        let handoff = if handoff_barriers.is_empty() && !sync_in_handoff {
             None
         } else {
             let mut held = self.direct_handoff.lock().unwrap_or_else(|e| e.into_inner());
@@ -10113,7 +10271,20 @@ impl HostList {
             let recorded = unsafe {
                 allocator.Reset().and_then(|()| {
                     list.Reset(allocator, None)?;
-                    list.ResourceBarrier(&handoff_barriers);
+                    if !sync_to_copy.is_empty() {
+                        list.ResourceBarrier(&sync_to_copy);
+                    }
+                    if sync_in_handoff {
+                        for (depth, twin, colour) in &syncs {
+                            record_twin_copy(list, &depth.texture, twin, *colour);
+                        }
+                    }
+                    if !sync_from_copy.is_empty() {
+                        list.ResourceBarrier(&sync_from_copy);
+                    }
+                    if !handoff_barriers.is_empty() {
+                        list.ResourceBarrier(&handoff_barriers);
+                    }
                     list.Close()
                 })
             };
@@ -10122,7 +10293,7 @@ impl HostList {
             }
             Some(list.cast().unwrap_or_else(|e| fail(format_args!("could not submit a direct handoff prelude ({e})"))))
         };
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && (syncs.is_empty() || sync_in_handoff) && uploads.is_empty() {
             return (handoff, None);
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -10144,8 +10315,10 @@ impl HostList {
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
+                if !sync_in_handoff {
+                    for (depth, twin, colour) in &syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
                 }
                 for (upload, _) in uploads {
                     upload.record(list);

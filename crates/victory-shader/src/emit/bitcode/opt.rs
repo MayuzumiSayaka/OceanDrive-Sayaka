@@ -796,6 +796,7 @@ impl Module {
                     (Bin::And, Some(m), _) if m == all => Some(b),
                     (Bin::And, _, Some(m)) | (Bin::And, Some(m), _) if bits == 32 => {
                         let (inner, kv) = if kb.is_some() { (a, b) } else { (b, a) };
+                        let m32 = m as u32;
                         if let V::Inst(li) = inner
                             && let Op::Bin(Bin::LShr, sv, lshr_kv) = self.insts[li as usize].op
                             && let Some((32, k_sh)) = self.int_k(lshr_kv)
@@ -804,19 +805,50 @@ impl Module {
                             && let V::Inst(si) = sv
                             && let Op::Bin(Bin::Shl, x, shl_kv) = self.insts[si as usize].op
                             && self.int_k(shl_kv) == Some((32, k_sh))
-                            && ((m as u32) >> (32 - k_sh)) == 0
+                            && (m32 >> (32 - k_sh)) == 0
                         {
                             self.insts[i as usize].op = Op::Bin(Bin::And, x, kv);
                             *changed = true;
                             None
-                        } else if (m as u32) < u32::MAX
-                            && (m as u32 + 1).is_power_of_two()
-                            && self.u32_upper_bound(inner, 4) <= m as u32
-                        {
-                            Some(inner)
+                        } else if m32 < u32::MAX && (m32 + 1).is_power_of_two() {
+                            if self.u32_upper_bound(inner, 4) <= m32 {
+                                Some(inner)
+                            } else if let V::Inst(ai) = inner
+                                && let Op::Bin(Bin::Add, x, y) = self.insts[ai as usize].op
+                            {
+                                let p_bits = (m32 + 1).trailing_zeros();
+                                let rem = if self.low_zero_bits(x) >= p_bits {
+                                    Some(y)
+                                } else if self.low_zero_bits(y) >= p_bits {
+                                    Some(x)
+                                } else {
+                                    None
+                                };
+                                if let Some(other) = rem {
+                                    if self.u32_upper_bound(other, 4) <= m32 {
+                                        Some(other)
+                                    } else {
+                                        self.insts[i as usize].op = Op::Bin(Bin::And, other, kv);
+                                        *changed = true;
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
+                    }
+                    (Bin::URem, _, Some(kb))
+                        if bits == 32 && kb != 0 && (kb as u32).is_power_of_two() =>
+                    {
+                        let m = self.k(ty, 32, kb - 1);
+                        self.insts[i as usize].op = Op::Bin(Bin::And, a, m);
+                        *changed = true;
+                        None
                     }
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
@@ -971,6 +1003,58 @@ impl Module {
                 {
                     return Some(x);
                 }
+                if matches!(p, pred::EQ | pred::NE) {
+                    for (cand, other) in [(a, b), (b, a)] {
+                        if self.int_k(other) == Some((32, 0))
+                            && let V::Inst(ci) = cand
+                            && let Op::Call(f, args) = &self.insts[ci as usize].op
+                            && self.funcs[*f as usize].name == "dx.op.binary.i32"
+                            && let [op_v, x, k_v] = args.as_slice()
+                            && self.int_k(*op_v) == Some((32, 40))
+                            && (self.int_k(*k_v).is_some_and(|(kb, kv)| kb == 32 && kv != 0)
+                                || self.int_k(*x).is_some_and(|(kb, kv)| kb == 32 && kv != 0))
+                        {
+                            let val = if self.int_k(*k_v).is_some_and(|(kb, kv)| kb == 32 && kv != 0) {
+                                *x
+                            } else {
+                                *k_v
+                            };
+                            self.insts[i as usize].op = Op::Cmp(p, val, other);
+                            *changed = true;
+                            return None;
+                        }
+                        if let Some((bits_k, k)) = self.int_k(other)
+                            && let V::Inst(si) = cand
+                            && let Op::Select(c, t, f) = self.insts[si as usize].op
+                            && let (Some((bits_t, kt)), Some((bits_f, kf))) = (self.int_k(t), self.int_k(f))
+                            && bits_t == bits_k
+                            && bits_f == bits_k
+                            && self.int_bits(self.type_of(c)) == Some(1)
+                        {
+                            if k == kt && k != kf {
+                                if p == pred::EQ {
+                                    return Some(c);
+                                }
+                                let bt = self.bool(true);
+                                self.insts[i as usize].op = Op::Bin(Bin::Xor, c, bt);
+                                *changed = true;
+                                return None;
+                            }
+                            if k == kf && k != kt {
+                                if p == pred::NE {
+                                    return Some(c);
+                                }
+                                let bt = self.bool(true);
+                                self.insts[i as usize].op = Op::Bin(Bin::Xor, c, bt);
+                                *changed = true;
+                                return None;
+                            }
+                            if k != kt && k != kf {
+                                return Some(self.bool(p == pred::NE));
+                            }
+                        }
+                    }
+                }
                 None
             }
             Op::Select(c, mut t, mut f) => {
@@ -995,11 +1079,29 @@ impl Module {
                 if t == f {
                     return Some(t);
                 }
-                if self.int_bits(ty) == Some(1)
-                    && self.int_k(t).is_some_and(|k| k.1 == 1)
-                    && self.int_k(f).is_some_and(|k| k.1 == 0)
-                {
-                    return Some(c);
+                if self.int_bits(ty) == Some(1) && self.int_bits(self.type_of(c)) == Some(1) {
+                    let kt = self.int_k(t).map(|k| k.1);
+                    let kf = self.int_k(f).map(|k| k.1);
+                    match (kt, kf) {
+                        (Some(1), Some(0)) => return Some(c),
+                        (Some(0), Some(1)) => {
+                            let bt = self.bool(true);
+                            self.insts[i as usize].op = Op::Bin(Bin::Xor, c, bt);
+                            *changed = true;
+                            return None;
+                        }
+                        (Some(1), _) => {
+                            self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
+                            *changed = true;
+                            return None;
+                        }
+                        (_, Some(0)) => {
+                            self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
+                            *changed = true;
+                            return None;
+                        }
+                        _ => {}
+                    }
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
@@ -1609,6 +1711,9 @@ impl Module {
     }
 
     fn low_zero_bits(&self, v: V) -> u32 {
+        if let Some((32, k)) = self.int_k(v) {
+            return (k as u32).trailing_zeros();
+        }
         let V::Inst(id) = v else {
             return 0;
         };
@@ -6042,5 +6147,77 @@ mod tests {
         assert_eq!(fmad_count, 0, "constant FMad should fold");
         assert!(heap_calls >= 1);
         assert_eq!(heap_nu_true, 0, "wave-uniform heap handle should clear nonUniformIndex");
+    }
+
+    #[test]
+    fn folds_urem_pow2_add_low_mask_umin_cmp0_and_bool_selects() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let kneg1 = m.k(i32t, 32, u64::from(u32::MAX));
+        let kneg32 = m.k(i32t, 32, u64::from((-32i32) as u32));
+        let k32 = m.i32(32);
+        let k4096 = m.i32(4096);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let lane = m.emit_dx_op(entry, "waveGetLaneIndex", Attr::ReadNone, i32t, 111, &[]);
+        // ((tid & -32) + (lane & 31)) % 32 -> (lane & 31)
+        let aligned = m.bin(entry, Bin::And, tid, kneg32);
+        let k31 = m.k(i32t, 32, 31);
+        let lane_bound = m.bin(entry, Bin::And, lane, k31);
+        let sum = m.bin(entry, Bin::Add, aligned, lane_bound);
+        let urem = m.bin(entry, Bin::URem, sum, k32);
+
+        // cmp ne (UMin(tid, 4096)), 0 inside known != 0 branch -> folds
+        let not_zero = m.cmp(entry, pred::EQ, tid, k0);
+        let nz_blk = m.new_block();
+        let join = m.new_block();
+        m.terminate(entry, Term::CondBr(not_zero, join, nz_blk));
+
+        let umin_z = m.emit_dx_op(nz_blk, "binary.i32", Attr::ReadNone, i32t, 40, &[tid, k4096]);
+        let cmp_umin = m.cmp(nz_blk, pred::NE, umin_z, k0);
+        // select(c, -1, 0) == -1 -> c, plus select(c, false, true), select(c, true, x), select(c, x, false)
+        let extra_c = m.cmp(nz_blk, pred::IULT, tid, k32);
+        let neg_or_zero = m.select(nz_blk, cmp_umin, kneg1, k0);
+        let is_neg = m.cmp(nz_blk, pred::EQ, neg_or_zero, kneg1);
+        let inv = m.select(nz_blk, is_neg, bfalse, btrue);
+        let or_x = m.select(nz_blk, inv, btrue, extra_c);
+        let and_x = m.select(nz_blk, or_x, extra_c, bfalse);
+        let sel_z = m.cast(nz_blk, Cast::ZExt, and_x, i32t);
+        m.terminate(nz_blk, Term::Br(join));
+
+        let phi_b = m.phi(join, i1t);
+        m.set_phi(phi_b, vec![(btrue, entry), (and_x, nz_blk)]);
+        let phi_res = m.phi(join, i32t);
+        m.set_phi(phi_res, vec![(k0, entry), (sel_z, nz_blk)]);
+        let out = m.bin(join, Bin::Add, urem, phi_res);
+        let _w = m.call(join, writes, vec![out, k0]);
+        m.terminate(join, Term::Ret);
+
+        m.optimise(ALL);
+
+        let reached = m.reached();
+        for (bi, blk) in m.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            for &id in &blk.body {
+                assert!(
+                    !matches!(m.insts[id as usize].op, Op::Bin(Bin::URem, _, _)),
+                    "URem pow2 should lower to And"
+                );
+                if matches!(m.insts[id as usize].op, Op::Select(..)) {
+                    panic!("i1 selects and cmp_umin select should all simplify away");
+                }
+            }
+        }
     }
 }

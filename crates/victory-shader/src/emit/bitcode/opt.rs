@@ -111,6 +111,7 @@ enum Key {
 /// it, and each block's children in the dominator tree.
 struct Tree {
     order: Vec<usize>,
+    idom: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
@@ -245,6 +246,9 @@ impl Module {
                 }
                 if passes & WIDE != 0 {
                     changed |= self.coalesce_raw_loads();
+                }
+                if passes & REUSE != 0 {
+                    changed |= self.hoist_loop_invariant();
                 }
                 if !changed {
                     break;
@@ -431,6 +435,7 @@ impl Module {
         }
         Tree {
             order,
+            idom,
             children,
             preds,
         }
@@ -1587,6 +1592,169 @@ impl Module {
         self.drop_unused_tables();
     }
 
+    fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+        loop {
+            if b == a {
+                return true;
+            }
+            let p = idom[b];
+            if p == b || p == usize::MAX {
+                return false;
+            }
+            b = p;
+        }
+    }
+
+    /// True if `idx` can execute in the loop preheader without altering faults or
+    /// wave/quad semantics (`in_header`: block unconditionally executes whenever
+    /// the loop header runs).
+    fn is_hoistable_pure(&self, effects: &[Effect], idx: u32, in_header: bool) -> bool {
+        if self.class(effects, idx) != Effect::Pure {
+            return false;
+        }
+        match &self.insts[idx as usize].op {
+            Op::Bin(op, ..) => {
+                in_header || !matches!(op, Bin::SDiv | Bin::UDiv | Bin::URem)
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                if short.starts_with("deriv") {
+                    return false;
+                }
+                if name == "dx.op.createHandleFromHeap" {
+                    let non_uniform = args
+                        .get(3)
+                        .is_some_and(|&v| self.int_k(v) == Some((1, 1)));
+                    if non_uniform {
+                        return false;
+                    }
+                    return in_header || args.get(1).is_some_and(|&v| self.int_k(v).is_some());
+                }
+                if self.is_host_table_read(idx) {
+                    return in_header;
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn operands_outside_loop(&self, def_block: &[usize], in_loop: &[bool], op: &Op) -> bool {
+        let mut ok = true;
+        for_each_operand(op, |v| {
+            if let V::Inst(d) = v {
+                let db = def_block[d as usize];
+                if db == usize::MAX || in_loop[db] {
+                    ok = false;
+                }
+            }
+        });
+        ok
+    }
+
+    /// [`REUSE`]: hoists pure loop-invariant instructions (handles, annotations,
+    /// cbuffer/immutable-table loads, invariant address arithmetic) out of
+    /// natural loops into their single unconditional preheader.
+    fn hoist_loop_invariant(&mut self) -> bool {
+        let n = self.blocks.len();
+        if n == 0 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let effects = self.effects();
+        let mut headers: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &h in &tree.order {
+            for &p in &tree.preds[h] {
+                if Self::dominates(&tree.idom, h, p) {
+                    headers.entry(h).or_default().push(p);
+                }
+            }
+        }
+        if headers.is_empty() {
+            return false;
+        }
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+            for &id in &blk.body {
+                def_block[id as usize] = b;
+            }
+        }
+        let mut any_changed = false;
+        // Innermost headers appear latest in reverse postorder; outer loops may
+        // still inherit newly hoisted instructions, so iterate while progress holds.
+        loop {
+            let mut round_changed = false;
+            for &h in tree.order.iter().rev() {
+                let Some(tails) = headers.get(&h) else {
+                    continue;
+                };
+                let preheader = tree.idom[h];
+                if preheader == h
+                    || preheader >= n
+                    || !matches!(self.blocks[preheader].term, Some(Term::Br(t)) if t == h)
+                {
+                    continue;
+                }
+                let mut in_loop = vec![false; n];
+                in_loop[h] = true;
+                let mut work = Vec::new();
+                for &t in tails {
+                    if !in_loop[t] {
+                        in_loop[t] = true;
+                        work.push(t);
+                    }
+                }
+                while let Some(b) = work.pop() {
+                    for &p in &tree.preds[b] {
+                        if p < n && !in_loop[p] {
+                            in_loop[p] = true;
+                            work.push(p);
+                        }
+                    }
+                }
+                if !tree.preds[h].iter().all(|&p| in_loop[p] || p == preheader) {
+                    continue;
+                }
+                let loop_blocks: Vec<usize> = tree
+                    .order
+                    .iter()
+                    .copied()
+                    .filter(|&b| in_loop[b])
+                    .collect();
+                let mut hoisted = Vec::new();
+                for &b in &loop_blocks {
+                    let in_header = b == h;
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut keep = Vec::with_capacity(body.len());
+                    for id in body {
+                        if self.is_hoistable_pure(&effects, id, in_header)
+                            && self.operands_outside_loop(&def_block, &in_loop, &self.insts[id as usize].op)
+                        {
+                            def_block[id as usize] = preheader;
+                            hoisted.push(id);
+                            round_changed = true;
+                            any_changed = true;
+                        } else {
+                            keep.push(id);
+                        }
+                    }
+                    self.blocks[b].body = keep;
+                }
+                if !hoisted.is_empty() {
+                    self.blocks[preheader].body.extend(hoisted);
+                }
+            }
+            if !round_changed {
+                break;
+            }
+        }
+        any_changed
+    }
+
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();
@@ -2490,6 +2658,99 @@ mod tests {
             .unwrap();
         assert_eq!(m.int_k(heap_args[1]), Some((32, 75)));
         assert_eq!(m.int_k(heap_args[3]), Some((1, 0)));
+    }
+
+    #[test]
+    fn loop_invariant_handles_and_host_table_reads_hoist_to_preheader() {
+        let Kit { mut m, b: pre, writes, .. } = kit();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            create_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let create_heap = m.function(
+            "dx.op.createHandleFromHeap",
+            heap_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+
+        let slot_c = m.i32(u32::from(SLOT_MEMORY));
+        let space_c = m.i32(ROOT_CBV_SPACE);
+        let srv_kind = m.i8(0);
+        let bind = m.aggregate(bind_ty, &[slot_c, slot_c, space_c, srv_kind]);
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let limit = m.i32(4);
+        let eleven = m.i32(11);
+        let props = m.aggregate(props_ty, &[eleven, zero]);
+        let op_create = m.i32(217);
+        let op_heap = m.i32(218);
+        let op_ann = m.i32(216);
+        let op_load = m.i32(139);
+        let f_false = m.bool(false);
+        let f_true = m.bool(true);
+
+        let hdr = m.new_block();
+        let exit = m.new_block();
+        let gid_ty = m.func_ty(i32t, vec![i32t]);
+        let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+        let idx = m.call(pre, gid_fn, vec![zero]);
+        m.terminate(pre, Term::Br(hdr));
+
+        let iv = m.phi(hdr, i32t);
+        let raw_tbl = m.call(hdr, create, vec![op_create, bind, slot_c, f_false]);
+        let tbl = m.call(hdr, annotate, vec![op_ann, raw_tbl, props]);
+        let inv_read = m.call(hdr, load, vec![op_load, tbl, idx]);
+        let var_read = m.call(hdr, load, vec![op_load, tbl, iv]);
+        let raw_heap = m.call(hdr, create_heap, vec![op_heap, inv_read, f_false, f_false]);
+        let h_heap = m.call(hdr, annotate, vec![op_ann, raw_heap, props]);
+        m.call(hdr, writes, vec![h_heap, var_read]);
+        // Non-uniform heap handle with variant index must stay in the loop.
+        let raw_nu = m.call(hdr, create_heap, vec![op_heap, idx, f_false, f_true]);
+        m.call(hdr, writes, vec![raw_nu, var_read]);
+        let next_iv = m.bin(hdr, Bin::Add, iv, one);
+        m.set_phi(iv, vec![(zero, pre), (next_iv, hdr)]);
+        let cond = m.cmp(hdr, pred::IULT, next_iv, limit);
+        m.terminate(hdr, Term::CondBr(cond, hdr, exit));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(REUSE);
+
+        let pre_calls: Vec<&str> = m.blocks[pre]
+            .body
+            .iter()
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, _) => Some(m.funcs[*f as usize].name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(pre_calls.contains(&"dx.op.createHandleFromBinding"));
+        assert!(pre_calls.contains(&"dx.op.rawBufferLoad.i32"));
+        assert!(pre_calls.contains(&"dx.op.createHandleFromHeap"));
+        assert_eq!(
+            pre_calls.iter().filter(|&&n| n == "dx.op.annotateHandle").count(),
+            2
+        );
+        // Only the variant table read and non-uniform handle call remain in hdr.
+        let hdr_loads = m.blocks[hdr]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32"))
+            .count();
+        assert_eq!(hdr_loads, 1);
     }
 
     #[test]

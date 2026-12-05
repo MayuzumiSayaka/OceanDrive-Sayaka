@@ -192,14 +192,85 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+fn stage_tag(stage: HwStage) -> &'static str {
+    match stage {
+        HwStage::Ls => "ls",
+        HwStage::Hs => "hs",
+        HwStage::Es => "es",
+        HwStage::Gs => "gs",
+        HwStage::Vs => "vs",
+        HwStage::Ps => "ps",
+        HwStage::Ms => "ms",
+        HwStage::Cs => "cs",
+    }
+}
+
+/// Checks `bin/shader-replace/<hash>.<stage>.dxil` (and executable-relative
+/// `shader-replace/<hash>.<stage>.dxil`) plus optional `.views` and `.interface` sidecars.
+pub(crate) fn find_shader_override(base_dir: &std::path::Path, hash: &str, stage: HwStage) -> Option<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> {
+    let dir = base_dir.join("shader-replace");
+    let dxil_path = dir.join(format!("{hash}.{}.dxil", stage_tag(stage)));
+    let dxil = std::fs::read(&dxil_path).ok()?;
+    let views = std::fs::read(dxil_path.with_extension("dxil.views"))
+        .ok()
+        .or_else(|| std::fs::read(dir.join(format!("{hash}.{}.views", stage_tag(stage)))).ok());
+    let interface = std::fs::read(dxil_path.with_extension("dxil.interface"))
+        .ok()
+        .or_else(|| std::fs::read(dir.join(format!("{hash}.{}.interface", stage_tag(stage)))).ok());
+    Some((dxil, views, interface))
+}
+
+fn try_apply_override(container: &[u8], shader: &mut HostShader) -> bool {
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    let candidates = [
+        Some(PathBuf::from("bin")),
+        std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)),
+    ];
+    for root in candidates.into_iter().flatten() {
+        if let Some((dxil, views, interface)) = find_shader_override(&root, &hash, shader.stage) {
+            shader.dxil = dxil;
+            if let Some(iface) = interface
+                && let Some(parsed) = decode(&iface)
+            {
+                shader.user_data = parsed.user_data;
+                shader.samplers = parsed.samplers;
+                shader.static_samplers = parsed.static_samplers;
+                shader.root_cbvs = parsed.root_cbvs;
+                shader.root_srvs = parsed.root_srvs;
+                shader.root_uavs = parsed.root_uavs;
+                shader.root_indexed_views = parsed.root_indexed_views;
+            }
+            if let Some(view_bytes) = views
+                && view_bytes.len().is_multiple_of(size_of::<u32>() * 5)
+            {
+                // Sidecar `.views` carries packed 5-u32 RootIndexedView entries if provided.
+                shader.root_indexed_views = view_bytes
+                    .chunks_exact(20)
+                    .map(|c| RootIndexedView {
+                        table_slot: u32::from_le_bytes(c[0..4].try_into().unwrap()) as u8,
+                        constant_slot: u32::from_le_bytes(c[4..8].try_into().unwrap()) as u8,
+                        constant_dword: u32::from_le_bytes(c[8..12].try_into().unwrap()),
+                        byte_offset: u32::from_le_bytes(c[12..16].try_into().unwrap()),
+                        shift: u32::from_le_bytes(c[16..20].try_into().unwrap()) as u8,
+                    })
+                    .collect();
+            }
+            tracing::info!(%hash, stage = stage_tag(shader.stage), bytes = shader.dxil.len(), "loaded precompiled DXIL shader override");
+            return true;
+        }
+    }
+    false
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    let shader = match CACHE.get() {
+    let mut shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
     }?;
+    let _ = try_apply_override(container, &mut shader);
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
@@ -518,5 +589,18 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    #[test]
+    fn loads_shader_replace_override_and_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let rep = dir.path().join("shader-replace");
+        std::fs::create_dir_all(&rep).unwrap();
+        std::fs::write(rep.join("0123456789abcdef.cs.dxil"), b"DXBC_CUSTOM").unwrap();
+        std::fs::write(rep.join("0123456789abcdef.cs.views"), b"VIEWS").unwrap();
+        let found = find_shader_override(dir.path(), "0123456789abcdef", HwStage::Cs).unwrap();
+        assert_eq!(found.0, b"DXBC_CUSTOM");
+        assert_eq!(found.1.as_deref(), Some(b"VIEWS".as_slice()));
+        assert!(found.2.is_none());
     }
 }

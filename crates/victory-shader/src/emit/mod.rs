@@ -81,6 +81,7 @@
 //!   It binds nothing.
 
 mod bitcode;
+pub mod by_hash;
 mod container;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
@@ -569,6 +570,22 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
     if lower::host_max_wave() == 32 && water_light_writers::on() {
         water_light_writers::rewrite(&c.digest, &mut native);
+    }
+    let rules = native.apply_hash_patches(lower::host_max_wave() == 32);
+    if let Some(whole) = rules.whole_override
+        && let Some(dxil) = whole(&native)
+    {
+        return Ok(HostShader {
+            stage: native.stage,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+        });
     }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its

@@ -2442,9 +2442,18 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
+/// first, so only their ordering matters: a single global enhanced barrier
+/// combining active entries' `(SyncBefore, SyncAfter, AccessBefore, AccessAfter)`.
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    match enhanced_group_words(count, groups) {
+        Some(None) => return,
+        Some(Some(words)) => {
+            emit_enhanced_group_wait(this, words);
+            return;
+        }
+        None => {}
+    }
     #[cfg(windows)]
     if let Some((words, len)) = scoped_group_words(count, groups) {
         emit_group_wait(this, &words[..len]);
@@ -2454,6 +2463,138 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count != 0 { emit_group_wait(this, &[]); }
     #[cfg(not(windows))]
     let _ = (this, count, groups);
+}
+
+fn enhanced_barriers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ENHANCED_BARRIERS").is_none_or(|v| v != "0"))
+}
+
+/// Parses incoming `D3D12_BARRIER_GROUP` entries into packed `[sync_word, access_word]`:
+/// - `None`: disabled (`VICTORY_ENHANCED_BARRIERS=0`), null pointer, or unknown group kind (> 2) -> legacy fallback.
+/// - `Some(None)`: empty or all entries have `SyncBefore == NONE || SyncAfter == NONE` -> emit nothing.
+/// - `Some(Some([sync_word, access_word]))`: combined global enhanced barrier masks.
+pub(super) fn enhanced_group_words(count: u32, groups: *const u8) -> Option<Option<[u64; 2]>> {
+    enhanced_group_words_with(count, groups, enhanced_barriers_enabled())
+}
+
+fn enhanced_group_words_with(count: u32, groups: *const u8, enabled: bool) -> Option<Option<[u64; 2]>> {
+    #[repr(C)]
+    struct Group {
+        kind: u32,
+        count: u32,
+        records: *const u8,
+    }
+    const _: () = assert!(size_of::<Group>() == 16);
+    const VALID_DIRECT_SYNC: u32 = 0x0001_FFFF;
+    const SYNC_ALL: u32 = 0x1;
+
+    if !enabled {
+        return None;
+    }
+    if count == 0 {
+        return Some(None);
+    }
+    if groups.is_null() {
+        return None;
+    }
+
+    let mut sync_before = 0u32;
+    let mut sync_after = 0u32;
+
+    for i in 0..count as usize {
+        // SAFETY: the title supplies `count` `D3D12_BARRIER_GROUP` entries for the duration of the call.
+        let group = unsafe { groups.cast::<Group>().add(i).read_unaligned() };
+        let stride = match group.kind {
+            0 => 16usize, // D3D12_BARRIER_TYPE_GLOBAL
+            1 => 64usize, // D3D12_BARRIER_TYPE_TEXTURE
+            2 => 40usize, // D3D12_BARRIER_TYPE_BUFFER
+            _ => return None,
+        };
+        if group.count == 0 {
+            continue;
+        }
+        if group.records.is_null() {
+            return None;
+        }
+        for j in 0..group.count as usize {
+            // Every barrier record begins with `(SyncBefore, SyncAfter, AccessBefore, AccessAfter)`.
+            // SAFETY: `group.records` points to `group.count` elements of size `stride`.
+            let [sb_raw, sa_raw, _, _] = unsafe {
+                group.records.add(j * stride).cast::<[u32; 4]>().read_unaligned()
+            };
+            if sb_raw == 0 || sa_raw == 0 {
+                continue;
+            }
+            let sb = sb_raw & VALID_DIRECT_SYNC;
+            let sa = sa_raw & VALID_DIRECT_SYNC;
+            sync_before |= if sb == 0 { SYNC_ALL } else { sb };
+            sync_after |= if sa == 0 { SYNC_ALL } else { sa };
+        }
+    }
+
+    if sync_before == 0 || sync_after == 0 {
+        return Some(None);
+    }
+    let sync_word = u64::from(sync_before) | (u64::from(sync_after) << 32);
+    Some(Some([sync_word, 0]))
+}
+
+#[cfg(windows)]
+pub(super) fn emit_enhanced_group_wait(this: This, words: [u64; 2]) {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        if crate::copystat::barrier_test() & 1 != 0 {
+            return;
+        }
+    }
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
+        D3D12_BARRIER_TYPE_GLOBAL, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER,
+        D3D12_TEXTURE_BARRIER,
+    };
+    const _: () = assert!(
+        size_of::<D3D12_GLOBAL_BARRIER>() == 16
+            && size_of::<D3D12_TEXTURE_BARRIER>() == 64
+            && size_of::<D3D12_BUFFER_BARRIER>() == 40
+    );
+    const VALID_COMPUTE_SYNC: u32 = 0x0001_1A81;
+    const SYNC_ALL: u32 = 0x1;
+    let Some(list) = host_list(this) else { return };
+    with_state(this, |_, state| state.synced());
+    if let Some(list7) = crate::host::host().and_then(|host| host.enhanced_list(list)) {
+        list.flush_barriers();
+        let mut sb = words[0] as u32;
+        let mut sa = (words[0] >> 32) as u32;
+        if list.is_compute() {
+            sb &= VALID_COMPUTE_SYNC;
+            sa &= VALID_COMPUTE_SYNC;
+            if sb == 0 {
+                sb = SYNC_ALL;
+            }
+            if sa == 0 {
+                sa = SYNC_ALL;
+            }
+        }
+        let global = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(sb as _),
+            SyncAfter: D3D12_BARRIER_SYNC(sa as _),
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: &global,
+            },
+        };
+        // SAFETY: `list` is open and `global` remains alive for `Barrier`.
+        unsafe { list7.Barrier(&[group]) };
+    } else {
+        emit_group_wait(this, &[]);
+    }
 }
 
 #[cfg(windows)]
@@ -2879,5 +3020,61 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn enhanced_group_words_drops_noops_sanitizes_sync_and_uses_common_access() {
+        #[repr(C)]
+        struct Group {
+            kind: u32,
+            count: u32,
+            records: *const u8,
+        }
+        const NO_ACCESS: u32 = 0x8000_0000;
+
+        // Disabled -> None (legacy fallback).
+        assert_eq!(enhanced_group_words_with(0, std::ptr::null(), false), None);
+
+        // Enabled with count == 0 -> Some(None).
+        assert_eq!(enhanced_group_words_with(0, std::ptr::null(), true), Some(None));
+
+        // Null pointer with count != 0 -> None.
+        assert_eq!(enhanced_group_words_with(1, std::ptr::null(), true), None);
+
+        // Unknown kind > 2 -> None.
+        let bad_group = [Group { kind: 3, count: 0, records: std::ptr::null() }];
+        assert_eq!(enhanced_group_words_with(1, bad_group.as_ptr().cast(), true), None);
+
+        // No-op entries (SyncBefore == 0 or SyncAfter == 0) -> Some(None).
+        let noop_globals = [[0u32, 0x20, 0x4, 0x8], [0x10, 0u32, 0x4, 0x8]];
+        let noop_group = [Group { kind: 0, count: 2, records: noop_globals.as_ptr().cast() }];
+        assert_eq!(enhanced_group_words_with(1, noop_group.as_ptr().cast(), true), Some(None));
+
+        // Combine Global (16B) + Texture (64B) + Buffer (40B), stripping high console sync bits
+        // and packing AccessBefore/AccessAfter as COMMON (0).
+        let global_rec = [0x0100_0002u32, 0x0200_0004u32, NO_ACCESS, 0x8u32];
+        let mut tex_recs = [0u32; 32]; // 2 x 64B (16 u32s each)
+        tex_recs[0..4].copy_from_slice(&[0u32, 0x80, 0x100, 0x200]); // skipped (sync_before == 0)
+        tex_recs[16..20].copy_from_slice(&[0x4u32, 0x8u32, 0x10u32, 0x20u32]);
+        let mut buf_recs = [0u32; 20]; // 2 x 40B (10 u32s each)
+        buf_recs[0..4].copy_from_slice(&[0x20u32, 0x40u32, 0x80u32, NO_ACCESS]);
+        buf_recs[10..14].copy_from_slice(&[0x40u32, 0u32, 0x1000u32, 0x2000u32]); // skipped (sync_after == 0)
+
+        let groups = [
+            Group { kind: 0, count: 1, records: global_rec.as_ptr().cast() },
+            Group { kind: 1, count: 2, records: tex_recs.as_ptr().cast() },
+            Group { kind: 2, count: 2, records: buf_recs.as_ptr().cast() },
+        ];
+        let packed = enhanced_group_words_with(3, groups.as_ptr().cast(), true).unwrap().unwrap();
+        assert_eq!(packed[0] as u32, 0x2 | 0x4 | 0x20);
+        assert_eq!((packed[0] >> 32) as u32, 0x4 | 0x8 | 0x40);
+        assert_eq!(packed[1], 0);
+
+        // Console-only bits outside VALID_DIRECT_SYNC (0x0001_FFFF) fall back to SYNC_ALL (0x1).
+        let console_only = [[0x0080_0000u32, 0x8000_0000u32, 0x4, 0x8]];
+        let group_co = [Group { kind: 0, count: 1, records: console_only.as_ptr().cast() }];
+        let packed_co = enhanced_group_words_with(1, group_co.as_ptr().cast(), true).unwrap().unwrap();
+        assert_eq!(packed_co[0], u64::from(0x1u32) | (u64::from(0x1u32) << 32));
+        assert_eq!(packed_co[1], 0);
     }
 }

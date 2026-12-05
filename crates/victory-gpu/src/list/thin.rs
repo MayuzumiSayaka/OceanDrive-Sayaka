@@ -1709,6 +1709,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    match super::enhanced_group_words(count, groups) {
+        Some(None) => return,
+        Some(Some(words)) => {
+            front(this).put(BARRIER_GROUPS, &words);
+            return;
+        }
+        None => {}
+    }
     if count == 0 { return; }
     if let Some((words, len)) = super::scoped_group_words(count, groups) {
         front(this).put(BARRIER_GROUPS, &words[..len]);
@@ -2081,7 +2089,11 @@ fn translate(list: This, stream: &[u64], recording: &Recording, left: impl Fn() 
                 super::prepared_barriers(list, w.chunks_exact(3).map(Barrier::from_words));
             }
             BARRIER_GROUPS => {
-                super::emit_group_wait(list, w);
+                if w.len() == 2 {
+                    super::emit_enhanced_group_wait(list, [w[0], w[1]]);
+                } else {
+                    super::emit_group_wait(list, w);
+                }
                 if w.is_empty() {
                     // Consecutive global barriers have no intervening work.
                     let before = i;

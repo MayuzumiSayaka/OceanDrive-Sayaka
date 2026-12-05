@@ -6435,6 +6435,27 @@ impl Host {
         })
     }
 
+    /// `ID3D12GraphicsCommandList7` for `list` when enhanced barriers are
+    /// supported by the device, cached per command list.
+    pub(crate) fn enhanced_list<'a>(&self, list: &'a HostList) -> Option<&'a ID3D12GraphicsCommandList7> {
+        static ENHANCED: OnceLock<bool> = OnceLock::new();
+        let enhanced = *ENHANCED.get_or_init(|| {
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: a feature structure of its size.
+            let known = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut o).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                )
+            };
+            known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+        });
+        list.enhanced_copy_list
+            .get_or_init(|| enhanced.then(|| list.list.cast().ok()).flatten())
+            .as_ref()
+    }
+
     /// A new direct list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         self.new_list_typed(false)

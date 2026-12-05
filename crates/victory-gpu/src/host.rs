@@ -358,8 +358,20 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// New memory (made with [`not_resident`]) is resident when this returns.
+/// New memory (made with [`not_resident`]) is resident when this returns;
+/// also bumps [`RESIDENT_SEQ`] so the next descriptor-table / submit visibility
+/// boundary flushes [`mapped`].
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident_with_epoch(device, object, true)
+}
+
+/// Makes an upload buffer resident without bumping [`RESIDENT_SEQ`]; upload
+/// buffers are never placed in GPU descriptor heaps ahead of submission.
+fn resident_only(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident_with_epoch(device, object, false)
+}
+
+fn resident_with_epoch(device: &ID3D12Device, object: &impl Interface, needs_map: bool) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -367,7 +379,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
-    if made.is_ok() {
+    if needs_map && made.is_ok() {
         RESIDENT_SEQ.fetch_add(1, Ordering::Release);
     }
     let us = started.elapsed().as_micros() as u64;
@@ -10750,8 +10762,8 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.mapped_geometry |= shadow.mapped_geometry();
         if shadow.in_place() {
-            let (at, bytes) = shadow.span();
-            SharedBufferRead::note(&mut deferred.shared_buffers, shadow, (at as usize, (at + bytes) as usize));
+            let end = address.saturating_add(len);
+            SharedBufferRead::note(&mut deferred.shared_buffers, shadow, (address, end));
             return;
         }
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
@@ -14751,7 +14763,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_only(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -14812,7 +14824,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_only(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -16082,7 +16094,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_only(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -16174,7 +16186,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_only(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };

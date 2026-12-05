@@ -2469,7 +2469,10 @@ fn scoped_group_words(count: u32, groups: *const u8) -> Option<([u64; SCOPED_GRO
     const UAV: u32 = 0x10;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if count == 0 || count > 8 || groups.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_SCOPED_BUFFER_BARRIERS").is_none_or(|v| v != "0"))
+        || !*ON.get_or_init(|| match std::env::var_os("VICTORY_SCOPED_BUFFER_BARRIERS") {
+            Some(v) => v == "1",
+            None => std::env::var_os("VICTORY_HOST_NVIDIA").is_none_or(|v| v == "0"),
+        })
     {
         return None;
     }

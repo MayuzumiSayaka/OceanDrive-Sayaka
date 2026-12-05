@@ -785,85 +785,91 @@ fn emit_program_with_wave_retries(
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
-        // exact first: each host wave on its own where that is exact (the idiom, every
-        // form; no barriers), then the other exact forms; then approximate
-        for exact in [true, false] {
-            if !exact {
-                // Before anything approximate, the exact forms that cost group barriers.
-                // Every skip left out that the code after it cannot see
-                // ([`ir::without_skips`], `deep`): most of the body is then code every
-                // lane runs, where the two host waves can exchange.
-                // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
-                if let Some((p, st, io, res)) = &deep {
-                    let again = emit_program(c, native, p, st, io, res);
-                    report("without skips, scalars followed", &again);
-                    if done(&again) {
-                        return again.map(|(shader, _)| shader);
-                    }
+        // Exact forms first: each host wave on its own where `idiom` holds (unmodified
+        // program before skip-stripped forms, zero barriers), then explicit `widen` for
+        // scene kernels, then `local_waves` (unmodified before skip-stripped), and `deep`
+        // (`without_skips` + group barriers) last as a fallback if local waves cannot lower it.
+        if local_on && !exact_only {
+            if idiom(p, st) {
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                report("local waves (idiom)", &local);
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
                 }
-                // Still stopped where not every lane runs: the per-lane branches around
-                // those places taken as the console takes them, by the whole wave at once
-                // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop {
-                    let bases = [
-                        deep.as_ref().map(|f| &f.0),
-                        forms[1].1.as_ref().map(|f| &f.0),
-                        forms[0].1.as_ref().map(|f| &f.0),
-                        Some(p),
-                    ];
-                    if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, driver_loop, wide_on);
-                        report("wave-wide branches", &again);
-                        if done(&again) {
-                            return again.map(|(shader, _)| shader);
-                        }
-                    }
-                }
-                if strict {
-                    break;
-                }
-            }
-            if !local_on || exact_only {
-                continue;
             }
             for (name, f) in &forms {
                 if let Some((p, st, io, res)) = f
-                    && idiom(p, st) == exact
+                    && idiom(p, st)
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                    report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
+                    report(&format!("local waves (idiom), {name}"), &local);
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
-            if idiom(p, st) == exact {
+        }
+        let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+        let deep = if deep_on && (wide_on || driver_loop || !local_on || exact_only || strict) {
+            form("without skips, scalars followed", ir::without_skips(p, true))
+        } else {
+            None
+        };
+        if wide_on || driver_loop {
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why, driver_loop, wide_on);
+                report("wave-wide branches", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
+        if local_on && !exact_only && !strict {
+            if !idiom(p, st) {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
+                report("local waves (APPROXIMATE)", &local);
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
             }
-        }
-        if local_on && !exact_only {
-            // Last: every mask and lane read per host wave.
-            if !strict {
-                for (name, f) in &forms {
-                    if let Some((p, st, io, res)) = f {
-                        let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                        report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
-                        if done(&local) {
-                            return local.map(|(shader, _)| shader);
-                        }
+            for (name, f) in &forms {
+                if let Some((p, st, io, res)) = f
+                    && !idiom(p, st)
+                {
+                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    report(&format!("local waves (APPROXIMATE), {name}"), &local);
+                    if done(&local) {
+                        return local.map(|(shader, _)| shader);
                     }
                 }
-                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                report("local waves (APPROXIMATE, any mask)", &local);
-                if done(&local) {
-                    return local.map(|(shader, _)| shader);
+            }
+            let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+            report("local waves (APPROXIMATE, any mask)", &local);
+            if done(&local) {
+                return local.map(|(shader, _)| shader);
+            }
+            for (name, f) in &forms {
+                if let Some((p, st, io, res)) = f {
+                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
+                    if done(&local) {
+                        return local.map(|(shader, _)| shader);
+                    }
                 }
+            }
+        }
+        let deep = deep.or_else(|| if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None });
+        if let Some((p, st, io, res)) = &deep {
+            let again = emit_program(c, native, p, st, io, res);
+            report("without skips, scalars followed", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
             }
         }
     }

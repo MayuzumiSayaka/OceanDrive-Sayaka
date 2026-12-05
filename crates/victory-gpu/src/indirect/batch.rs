@@ -16,9 +16,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::BuildHasherDefault;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
 
-use super::{Clamp, uav_barrier, uav_barrier_for};
+use super::{Clamp, uav_barrier};
 use crate::host::{AddressHash, transition};
 
 /// The jobs of one pass.
@@ -364,54 +363,24 @@ fn packed_jobs_write_the_same_clamp_table_as_the_reference() {
 /// the clamped records.
 pub(super) fn record(
     c: &Clamp,
-    host_list: Option<&crate::host::HostList>,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
-    uav_resources: &[&ID3D12Resource],
 ) {
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
-    let mut barriers = [
-        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        uav_barrier(),
-        uav_barrier(),
-        uav_barrier(),
-        uav_barrier(),
-        uav_barrier(),
-        uav_barrier(),
-    ];
-    let mut n = 1usize;
-    if uav_resources.is_empty() {
-        barriers[n] = uav_barrier();
-        n += 1;
-    } else {
-        let mut seen = [std::ptr::null_mut::<std::ffi::c_void>(); SOURCES + 1];
-        let mut seen_len = 0usize;
-        for &res in uav_resources {
-            let raw = res.as_raw();
-            if !seen[..seen_len].contains(&raw) && n < barriers.len() {
-                seen[seen_len] = raw;
-                seen_len += 1;
-                barriers[n] = uav_barrier_for(res);
-                n += 1;
-            }
-        }
-    }
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        if let Some(hl) = host_list {
-            hl.push_barriers(&barriers[..n]);
-            hl.flush_barriers();
-        } else {
-            l.ResourceBarrier(&barriers[..n]);
-        }
+        l.ResourceBarrier(&[
+            uav_barrier(),
+            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -423,11 +392,6 @@ pub(super) fn record(
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
-        if let Some(hl) = host_list {
-            hl.push_barriers(&[after]);
-            hl.flush_barriers();
-        } else {
-            l.ResourceBarrier(&[after]);
-        }
+        l.ResourceBarrier(&[after]);
     }
 }

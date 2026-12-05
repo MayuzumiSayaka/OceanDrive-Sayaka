@@ -5797,7 +5797,7 @@ impl State {
         unsettle_indirect(list);
         let recent = recent_argument_copies(args);
         let sources = recent.iter().flatten().map(|s| (s.id(), s.buffer_base_gpu(), &s.buffer));
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, args.buffer_base_gpu(), &args.buffer), sources)?;
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, args.buffer_base_gpu()), sources)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.host_root_args[1].clear();
@@ -6028,7 +6028,7 @@ impl State {
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0. What is held back runs before it.
                 unsettle_indirect(list);
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.buffer_base_gpu(), s.offset(*at)));
+                let count_arg = counter.as_ref().map(|(s, at)| (s.buffer_base_gpu(), s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
                 let ahead = windowed && records > 1;
@@ -6038,7 +6038,7 @@ impl State {
                     crate::indirect::ClampLayout::new(kind, step)
                 };
                 let bounded = layout.and_then(|layout| crate::indirect::bound(
-                    list, (&args.buffer, args.buffer_base_gpu(), offset), if ahead { None } else { count_arg }, layout, records, ahead,
+                    list, (args.buffer_base_gpu(), offset), if ahead { None } else { count_arg }, layout, records, ahead,
                 ));
                 let Some(bounded) = bounded else {
                     self.window = None;

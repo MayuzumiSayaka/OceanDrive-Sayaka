@@ -11019,10 +11019,9 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
-    /// The host address and backing resource of the list's indirect-work
-    /// budget, zeroed at each submission of the list from the first use after
-    /// a reset on.
-    pub(crate) fn budget_and_resource(&self) -> Option<(u64, &ID3D12Resource)> {
+    /// The host address of the list's indirect-work budget, zeroed at each
+    /// submission of the list from the first use after a reset on.
+    pub(crate) fn budget(&self) -> Option<u64> {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
@@ -11059,9 +11058,8 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
-        let res = card.unwrap_or(buffer);
-        // SAFETY: a live buffer retained for the lifetime of `self`.
-        Some((unsafe { res.GetGPUVirtualAddress() }, res))
+        // SAFETY: a live buffer.
+        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if

@@ -254,6 +254,7 @@ impl Module {
                 }
                 if passes & FOLD != 0 {
                     changed |= self.fold_uniform_wave_reads();
+                    changed |= self.collapse_invariant_wave_waterfalls();
                 }
                 if passes & (FOLD | WIDE) == (FOLD | WIDE) {
                     changed |= self.rewrite_interval_scan_loops();
@@ -2319,7 +2320,490 @@ impl Module {
         true
     }
 
-    /// Rewrites per-thread `0..min(count, 4096)` 176-byte interval scan loops
+    fn wave_rlf_arg(&self, v: V) -> Option<V> {
+        let V::Inst(id) = v else { return None };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize]
+            .name
+            .starts_with("dx.op.waveReadLaneFirst.")
+            && args.first().is_some_and(|&op| self.int_k(op) == Some((32, 118)))
+        {
+            args.get(1).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Checks that `rlf_v`, after replacing `dx.op.waveReadLaneFirst(118, arg)`
+    /// calls inside `hdr` with `arg`, is structurally equal to loop-invariant `inv_v`.
+    fn strip_rlf_eq(&self, in_hdr: &[bool], rlf_v: V, inv_v: V, depth: u8) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if let Some(arg) = self.wave_rlf_arg(rlf_v) {
+            return self.strip_rlf_eq(in_hdr, arg, inv_v, depth + 1);
+        }
+        if let (Some(ka), Some(kb)) = (self.int_k(rlf_v), self.int_k(inv_v)) {
+            return ka == kb;
+        }
+        if let V::Inst(ri) = rlf_v
+            && !in_hdr[ri as usize]
+        {
+            return rlf_v == inv_v;
+        }
+        let (V::Inst(ri), V::Inst(ii)) = (rlf_v, inv_v) else {
+            return rlf_v == inv_v;
+        };
+        if in_hdr[ii as usize] {
+            return false;
+        }
+        match (&self.insts[ri as usize].op, &self.insts[ii as usize].op) {
+            (Op::Cast(ca, xa), Op::Cast(cb, xb)) => {
+                ca == cb && self.strip_rlf_eq(in_hdr, *xa, *xb, depth + 1)
+            }
+            (Op::Extract(xa, ia), Op::Extract(xb, ib)) => {
+                ia == ib && self.strip_rlf_eq(in_hdr, *xa, *xb, depth + 1)
+            }
+            (Op::Bin(oa, la, ra), Op::Bin(ob, lb, rb)) if oa == ob => {
+                let direct = self.strip_rlf_eq(in_hdr, *la, *lb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *ra, *rb, depth + 1);
+                if direct {
+                    return true;
+                }
+                matches!(
+                    oa,
+                    Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor
+                ) && self.strip_rlf_eq(in_hdr, *la, *rb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *ra, *lb, depth + 1)
+            }
+            (Op::Cmp(pa, la, ra), Op::Cmp(pb, lb, rb)) if pa == pb => {
+                let direct = self.strip_rlf_eq(in_hdr, *la, *lb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *ra, *rb, depth + 1);
+                if direct {
+                    return true;
+                }
+                matches!(
+                    *pa,
+                    pred::EQ | pred::NE | pred::OEQ | pred::ONE | pred::UEQ | pred::UNE
+                ) && self.strip_rlf_eq(in_hdr, *la, *rb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *ra, *lb, depth + 1)
+            }
+            (Op::Select(ca, ta, fa), Op::Select(cb, tb, fb)) => {
+                self.strip_rlf_eq(in_hdr, *ca, *cb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *ta, *tb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *fa, *fb, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn flatten_bool_and(&self, v: V, out: &mut Vec<V>, depth: u8) {
+        if depth < 16
+            && let V::Inst(id) = v
+            && let Op::Bin(Bin::And, a, b) = self.insts[id as usize].op
+        {
+            self.flatten_bool_and(a, out, depth + 1);
+            self.flatten_bool_and(b, out, depth + 1);
+            return;
+        }
+        out.push(v);
+    }
+
+    fn collect_negated_conjuncts(&self, v: V, out: &mut Vec<V>, depth: u8) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let V::Inst(id) = v else { return false };
+        match self.insts[id as usize].op {
+            Op::Bin(Bin::Xor, a, b) => {
+                if self.int_k(b) == Some((1, 1)) {
+                    self.flatten_bool_and(a, out, 0);
+                    true
+                } else if self.int_k(a) == Some((1, 1)) {
+                    self.flatten_bool_and(b, out, 0);
+                    true
+                } else {
+                    false
+                }
+            }
+            Op::Select(cond, t, f) if self.int_k(f) == Some((1, 1)) => {
+                self.flatten_bool_and(cond, out, 0);
+                self.collect_negated_conjuncts(t, out, depth + 1)
+            }
+            Op::Select(cond, t, f) if self.int_k(t) == Some((1, 1)) => {
+                let V::Inst(cid) = cond else { return false };
+                let Op::Bin(Bin::Xor, a, b) = self.insts[cid as usize].op else {
+                    return false;
+                };
+                if self.int_k(b) == Some((1, 1)) {
+                    self.flatten_bool_and(a, out, 0);
+                } else if self.int_k(a) == Some((1, 1)) {
+                    self.flatten_bool_and(b, out, 0);
+                } else {
+                    return false;
+                }
+                self.collect_negated_conjuncts(f, out, depth + 1)
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                self.collect_negated_conjuncts(a, out, depth + 1)
+                    && self.collect_negated_conjuncts(b, out, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// [`FOLD`]: collapses single-block `dx.op.waveReadLaneFirst` waterfall
+    /// self-loops whose match payload is loop-invariant (pure ALU / reads) and
+    /// whose match condition compares `waveReadLaneFirst`-scalarized tuple words
+    /// against the lane's own pre-loop tuple over `>= 64` iterations.
+    fn collapse_invariant_wave_waterfalls(&mut self) -> bool {
+        let n_blocks = self.blocks.len();
+        if n_blocks < 3 {
+            return false;
+        }
+        let effects = self.effects();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &s in successors(blk.term).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
+                uses[c as usize] += 1;
+            }
+        }
+
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut any = false;
+
+        for hdr in 1..n_blocks {
+            if preds[hdr].len() != 2 {
+                continue;
+            }
+            let pre = if preds[hdr][0] == hdr && preds[hdr][1] != hdr {
+                preds[hdr][1]
+            } else if preds[hdr][1] == hdr && preds[hdr][0] != hdr {
+                preds[hdr][0]
+            } else {
+                continue;
+            };
+            if !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == hdr) {
+                continue;
+            }
+            let Some(Term::CondBr(cont_v, t_blk, exit_b)) = self.blocks[hdr].term else {
+                continue;
+            };
+            if t_blk != hdr || exit_b == hdr || self.blocks[hdr].phis.len() < 2 {
+                continue;
+            }
+
+            // Ensure no writes or unsupported wave/quad ops inside `hdr`.
+            let effects_ok = self.blocks[hdr].body.iter().all(|&id| {
+                match self.class(&effects, id) {
+                    Effect::Pure | Effect::Reads => true,
+                    Effect::Lanes => self.wave_rlf_arg(V::Inst(id)).is_some(),
+                    Effect::Writes => false,
+                }
+            });
+            if !effects_ok {
+                continue;
+            }
+
+            let mut in_hdr = vec![false; self.insts.len()];
+            for &id in self.blocks[hdr]
+                .phis
+                .iter()
+                .chain(&self.blocks[hdr].body)
+            {
+                in_hdr[id as usize] = true;
+            }
+
+            // Identify counter PHI (`i_phi = phi(0, i_phi + 1)`) and accumulator PHIs
+            // (`acc = phi(init, select(match_cond, val_m, acc))`).
+            let two_arm = |phi_id: u32| -> Option<(V, V)> {
+                let Op::Phi(inc) = &self.insts[phi_id as usize].op else {
+                    return None;
+                };
+                if inc.len() != 2 {
+                    return None;
+                }
+                if inc[0].1 == pre && inc[1].1 == hdr {
+                    Some((inc[0].0, inc[1].0))
+                } else if inc[1].1 == pre && inc[0].1 == hdr {
+                    Some((inc[1].0, inc[0].0))
+                } else {
+                    None
+                }
+            };
+
+            let mut counter: Option<(u32, u32, u32)> = None;
+            let mut acc_phis: Vec<(u32, u32)> = Vec::new();
+            let mut match_cond: Option<V> = None;
+            let mut phis_ok = true;
+            for &phi_id in &self.blocks[hdr].phis {
+                let Some((pre_v, back_v)) = two_arm(phi_id) else {
+                    phis_ok = false;
+                    break;
+                };
+                if let Some((w, 0)) = self.int_k(pre_v)
+                    && let V::Inst(next_id) = back_v
+                    && in_hdr[next_id as usize]
+                    && let Op::Bin(Bin::Add, a, b) = self.insts[next_id as usize].op
+                    && ((a == V::Inst(phi_id) && self.int_k(b) == Some((w, 1)))
+                        || (b == V::Inst(phi_id) && self.int_k(a) == Some((w, 1))))
+                {
+                    if counter.is_some() {
+                        phis_ok = false;
+                        break;
+                    }
+                    counter = Some((phi_id, w, next_id));
+                    continue;
+                }
+                let V::Inst(upd_id) = back_v else {
+                    phis_ok = false;
+                    break;
+                };
+                let Op::Select(sel_c, _, sel_f) = self.insts[upd_id as usize].op else {
+                    phis_ok = false;
+                    break;
+                };
+                if !in_hdr[upd_id as usize] || sel_f != V::Inst(phi_id) {
+                    phis_ok = false;
+                    break;
+                }
+                match match_cond {
+                    None => match_cond = Some(sel_c),
+                    Some(prev_c) if prev_c == sel_c => {}
+                    Some(_) => {
+                        phis_ok = false;
+                        break;
+                    }
+                }
+                acc_phis.push((phi_id, upd_id));
+            }
+            if !phis_ok {
+                continue;
+            }
+            let (Some((i_phi, cnt_w, i_next)), Some(match_cond)) = (counter, match_cond) else {
+                continue;
+            };
+            if acc_phis.is_empty() {
+                continue;
+            }
+
+            // Check `cont_v == And(no_match, i_next < K)` with `K >= 64`.
+            let V::Inst(cont_id) = cont_v else {
+                continue;
+            };
+            let Op::Bin(Bin::And, ca, cb) = self.insts[cont_id as usize].op else {
+                continue;
+            };
+            let is_bound = |v: V| -> bool {
+                let V::Inst(id) = v else { return false };
+                let Op::Cmp(p, x, y) = self.insts[id as usize].op else {
+                    return false;
+                };
+                let next_v = V::Inst(i_next);
+                match (p, x == next_v, y == next_v) {
+                    (pred::IULT, true, false) => {
+                        self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                    }
+                    (pred::IULE, true, false) => {
+                        self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                    }
+                    (pred::IUGT, false, true) => {
+                        self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                    }
+                    (pred::IUGE, false, true) => {
+                        self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                    }
+                    _ => false,
+                }
+            };
+            let no_match = if is_bound(cb) {
+                ca
+            } else if is_bound(ca) {
+                cb
+            } else {
+                continue;
+            };
+
+            let mut conjs = Vec::new();
+            self.flatten_bool_and(match_cond, &mut conjs, 0);
+            let mut neg_conjs = Vec::new();
+            if !self.collect_negated_conjuncts(no_match, &mut neg_conjs, 0)
+                || conjs.len() != neg_conjs.len()
+            {
+                continue;
+            }
+            let same_set = conjs.iter().all(|c| neg_conjs.contains(c))
+                && neg_conjs.iter().all(|c| conjs.contains(c));
+            if !same_set {
+                continue;
+            }
+
+            // Every conjunct in `match_cond` must compare a `waveReadLaneFirst`
+            // expression against the matching pre-loop expression, ensuring the
+            // first active lane matches on every iteration and every active
+            // lane exits within <= 64 <= K iterations.
+            let conjuncts_ok = conjs.iter().all(|&c| {
+                let V::Inst(cid) = c else { return false };
+                let Op::Cmp(pred::EQ, lhs, rhs) = self.insts[cid as usize].op else {
+                    return false;
+                };
+                let inv_lhs = !matches!(lhs, V::Inst(i) if in_hdr[i as usize]);
+                let inv_rhs = !matches!(rhs, V::Inst(i) if in_hdr[i as usize]);
+                (inv_rhs && self.strip_rlf_eq(&in_hdr, lhs, rhs, 0))
+                    || (inv_lhs && self.strip_rlf_eq(&in_hdr, rhs, lhs, 0))
+            });
+            if !conjuncts_ok {
+                continue;
+            }
+
+            // Counter and accumulator PHIs must stay internal to `hdr`:
+            // `i_phi` used only by `i_next`, `acc_m` used only by `upd_m`.
+            if uses[i_phi as usize] != 1 || acc_phis.iter().any(|&(acc, _)| uses[acc as usize] != 1)
+            {
+                continue;
+            }
+
+            // Collect all instructions inside `hdr` that may be observed outside
+            // `hdr`: all `val_m`s of accumulator selects plus any `hdr.body`
+            // instruction other than `upd_m`s used outside `hdr`.
+            let mut is_upd = vec![false; self.insts.len()];
+            let mut roots = Vec::new();
+            for &(_, upd_id) in &acc_phis {
+                is_upd[upd_id as usize] = true;
+                let Op::Select(_, val_m, _) = self.insts[upd_id as usize].op else {
+                    unreachable!();
+                };
+                roots.push(val_m);
+            }
+            let mut ext_uses = vec![0u32; self.insts.len()];
+            for &id in self.blocks[hdr]
+                .phis
+                .iter()
+                .chain(&self.blocks[hdr].body)
+            {
+                ext_uses[id as usize] = uses[id as usize];
+            }
+            for &id in self.blocks[hdr]
+                .phis
+                .iter()
+                .chain(&self.blocks[hdr].body)
+            {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v
+                        && in_hdr[u as usize]
+                    {
+                        ext_uses[u as usize] -= 1;
+                    }
+                });
+            }
+            if let Term::CondBr(V::Inst(c), _, _) = self.blocks[hdr].term.unwrap()
+                && in_hdr[c as usize]
+            {
+                ext_uses[c as usize] -= 1;
+            }
+            if ext_uses[i_phi as usize] != 0
+                || ext_uses[i_next as usize] != 0
+                || acc_phis
+                    .iter()
+                    .any(|&(acc, _)| ext_uses[acc as usize] != 0)
+            {
+                continue;
+            }
+            for &id in &self.blocks[hdr].body {
+                if !is_upd[id as usize] && ext_uses[id as usize] > 0 {
+                    roots.push(V::Inst(id));
+                }
+            }
+
+            // Traverse operands inside `hdr` backwards from `roots`: none may
+            // depend on any PHI of `hdr` or on any `Effect::Writes`/`Lanes`.
+            let mut hoist_mark = vec![false; self.insts.len()];
+            let mut stack = roots;
+            let mut payload_ok = true;
+            while let Some(v) = stack.pop() {
+                let V::Inst(id) = v else { continue };
+                if !in_hdr[id as usize] || hoist_mark[id as usize] {
+                    continue;
+                }
+                if matches!(self.insts[id as usize].op, Op::Phi(..))
+                    || is_upd[id as usize]
+                    || matches!(
+                        self.class(&effects, id),
+                        Effect::Lanes | Effect::Writes
+                    )
+                {
+                    payload_ok = false;
+                    break;
+                }
+                hoist_mark[id as usize] = true;
+                for_each_operand(&self.insts[id as usize].op, |op| stack.push(op));
+            }
+            if !payload_ok {
+                continue;
+            }
+
+            // Hoist payload instructions into `pre` in dependency order.
+            let hoisted: Vec<u32> = self.blocks[hdr]
+                .body
+                .iter()
+                .copied()
+                .filter(|&id| hoist_mark[id as usize])
+                .collect();
+            self.blocks[pre].body.extend(hoisted);
+            for &(_, upd_id) in &acc_phis {
+                let Op::Select(_, val_m, _) = self.insts[upd_id as usize].op else {
+                    unreachable!();
+                };
+                repl[upd_id as usize] = Some(val_m);
+            }
+
+            self.blocks[pre].term = Some(Term::Br(exit_b));
+            for &phi_id in &self.blocks[exit_b].phis {
+                if let Op::Phi(inc) = &mut self.insts[phi_id as usize].op {
+                    for (_, b) in inc.iter_mut() {
+                        if *b == hdr {
+                            *b = pre;
+                        }
+                    }
+                }
+            }
+            self.blocks[hdr].phis.clear();
+            self.blocks[hdr].body.clear();
+            self.blocks[hdr].term = Some(Term::Ret);
+            preds[hdr].clear();
+            preds[exit_b].retain(|&p| p != hdr);
+            preds[exit_b].push(pre);
+            any = true;
+        }
+
+        if !any {
+            return false;
+        }
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| resolve(&repl, v));
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        true
+    }
     /// (`[start, start + len)` covering `tid`) into a 32-lane wave-cooperative scan.
     fn rewrite_interval_scan_loops(&mut self) -> bool {
         if self.blocks.len() < 5
@@ -4966,5 +5450,114 @@ mod tests {
             m.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"),
             "expected cooperative interval scan rewrite to introduce waveActiveBallot"
         );
+    }
+
+    #[test]
+    fn invariant_wave_waterfall_loop_collapses() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let i64t = m.int(64);
+        let f32t = m.float();
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k32 = m.k(i64t, 64, 32);
+        let k256 = m.i32(256);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let coord = m.emit_dx_op(entry, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0]);
+        let d0 = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k1, k0]);
+        let d1 = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k1, k1]);
+        let d2 = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0, k1]);
+        let d3 = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0, k0]);
+        let srv = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadOnly,
+            h_ty,
+            218,
+            &[k0, k0, bfalse, bfalse],
+        );
+        let smp = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadOnly,
+            h_ty,
+            218,
+            &[k1, btrue, bfalse, bfalse],
+        );
+        let z0 = m.cast(entry, Cast::ZExt, d0, i64t);
+        let z1 = m.cast(entry, Cast::ZExt, d1, i64t);
+        let s1 = m.bin(entry, Bin::Shl, z1, k32);
+        let p0 = m.bin(entry, Bin::Or, z0, s1);
+        let z2 = m.cast(entry, Cast::ZExt, d2, i64t);
+        let z3 = m.cast(entry, Cast::ZExt, d3, i64t);
+        let s3 = m.bin(entry, Bin::Shl, z3, k32);
+        let p1 = m.bin(entry, Bin::Or, z2, s3);
+
+        let hdr = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(hdr));
+
+        let i_phi = m.phi(hdr, i32t);
+        let acc0 = m.phi(hdr, i32t);
+        let acc1 = m.phi(hdr, i32t);
+        let r0 = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d0]);
+        let r1 = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d1]);
+        let r2 = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d2]);
+        let r3 = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d3]);
+        let rz0 = m.cast(hdr, Cast::ZExt, r0, i64t);
+        let rz1 = m.cast(hdr, Cast::ZExt, r1, i64t);
+        let rs1 = m.bin(hdr, Bin::Shl, rz1, k32);
+        let rp0 = m.bin(hdr, Bin::Or, rz0, rs1);
+        let eq0 = m.cmp(hdr, pred::EQ, rp0, p0);
+        let rz2 = m.cast(hdr, Cast::ZExt, r2, i64t);
+        let rz3 = m.cast(hdr, Cast::ZExt, r3, i64t);
+        let rs3 = m.bin(hdr, Bin::Shl, rz3, k32);
+        let rp1 = m.bin(hdr, Bin::Or, rz2, rs3);
+        let eq1 = m.cmp(hdr, pred::EQ, rp1, p1);
+        let mcond = m.bin(hdr, Bin::And, eq0, eq1);
+        let samp = m.emit_dx_op(
+            hdr,
+            "sampleLevel.f32",
+            Attr::ReadOnly,
+            res_ty,
+            62,
+            &[srv, smp, coord, coord, coord, coord, k0, k0, k0, coord],
+        );
+        let ex0 = m.extract(hdr, samp, 0);
+        let ex1 = m.extract(hdr, samp, 1);
+        let b0 = m.cast(hdr, Cast::Bitcast, ex0, i32t);
+        let b1 = m.cast(hdr, Cast::Bitcast, ex1, i32t);
+        let upd0 = m.select(hdr, mcond, b0, acc0);
+        let upd1 = m.select(hdr, mcond, b1, acc1);
+        let neg1 = m.bin(hdr, Bin::Xor, eq1, btrue);
+        let nomatch = m.select(hdr, eq0, neg1, btrue);
+        let i_next = m.bin(hdr, Bin::Add, i_phi, k1);
+        let bound = m.cmp(hdr, pred::IULT, i_next, k256);
+        let cont = m.bin(hdr, Bin::And, nomatch, bound);
+        m.terminate(hdr, Term::CondBr(cont, hdr, exit));
+        m.set_phi(i_phi, vec![(k0, entry), (i_next, hdr)]);
+        m.set_phi(acc0, vec![(k0, entry), (upd0, hdr)]);
+        m.set_phi(acc1, vec![(k1, entry), (upd1, hdr)]);
+
+        let sum = m.bin(exit, Bin::Add, upd0, upd1);
+        let _w = m.call(exit, writes, vec![sum, k0]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+        let reached = m.reached();
+        assert!(!reached[hdr], "waterfall loop header should be bypassed");
+        let has_rlf = (0..m.blocks.len())
+            .filter(|&b| reached[b])
+            .flat_map(|b| m.blocks[b].body.iter().copied())
+            .any(|id| m.wave_rlf_arg(V::Inst(id)).is_some());
+        assert!(!has_rlf, "collapsed waterfall should leave no waveReadLaneFirst");
     }
 }

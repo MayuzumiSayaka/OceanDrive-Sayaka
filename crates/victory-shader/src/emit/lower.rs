@@ -4403,6 +4403,9 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        if host_rdna() & super::rdna::LEGACY_PLAIN != 0 {
+            return median;
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -4474,6 +4477,9 @@ impl<'a> Lower<'a> {
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let bits = host_rdna();
+        if bits & super::rdna::LEGACY_PLAIN != 0 {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         if bits & super::rdna::LEGACY != 0 {
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an

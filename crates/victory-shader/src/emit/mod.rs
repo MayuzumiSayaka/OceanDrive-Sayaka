@@ -373,9 +373,11 @@ pub fn host_float() -> u32 {
 }
 
 /// What [`host_float`] may hold.
-pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+pub const HOST_FLOAT_ALL: u32 =
+    rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN | rdna::LEGACY_PLAIN;
 /// [`host_float`] when unset.
-pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
+pub const HOST_FLOAT_DEFAULT: u32 =
+    rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
 
 /// The bits of [`rdna_float`].
 pub mod rdna {
@@ -396,6 +398,9 @@ pub mod rdna {
     /// the product as it rounds elsewhere: no plain product of bounded
     /// factors (only [`super::host_float`]).
     pub const ZERO_SIGN: u32 = 16;
+    /// Emit plain `fmul` for legacy multiplies and 4-op `min/max` for `med3`
+    /// without zero/NaN guards.
+    pub const LEGACY_PLAIN: u32 = 32;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

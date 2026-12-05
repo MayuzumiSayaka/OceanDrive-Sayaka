@@ -2501,10 +2501,17 @@ impl Module {
             if !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == hdr) {
                 continue;
             }
-            let Some(Term::CondBr(cont_v, t_blk, exit_b)) = self.blocks[hdr].term else {
+            let Some(Term::CondBr(cond_v, t_blk, f_blk)) = self.blocks[hdr].term else {
                 continue;
             };
-            if t_blk != hdr || exit_b == hdr || self.blocks[hdr].phis.len() < 2 {
+            let (cont_on_true, exit_b) = if t_blk == hdr && f_blk != hdr {
+                (true, f_blk)
+            } else if f_blk == hdr && t_blk != hdr {
+                (false, t_blk)
+            } else {
+                continue;
+            };
+            if self.blocks[hdr].phis.is_empty() {
                 continue;
             }
 
@@ -2595,18 +2602,16 @@ impl Module {
             if !phis_ok {
                 continue;
             }
-            let (Some((i_phi, cnt_w, i_next)), Some(match_cond)) = (counter, match_cond) else {
+            let Some((i_phi, cnt_w, i_next)) = counter else {
                 continue;
             };
-            if acc_phis.is_empty() {
+            if acc_phis.is_empty() != match_cond.is_none() {
                 continue;
             }
 
-            // Check `cont_v == And(no_match, i_next < K)` with `K >= 64`.
-            let V::Inst(cont_id) = cont_v else {
-                continue;
-            };
-            let Op::Bin(Bin::And, ca, cb) = self.insts[cont_id as usize].op else {
+            // Check either `cond_v == And(no_match, i_next < K)` (when looping on true)
+            // or `cond_v == Or(match_cond, i_next >= K)` (when exiting on true), with `K >= 64`.
+            let V::Inst(cond_id) = cond_v else {
                 continue;
             };
             let is_bound = |v: V| -> bool {
@@ -2615,41 +2620,87 @@ impl Module {
                     return false;
                 };
                 let next_v = V::Inst(i_next);
-                match (p, x == next_v, y == next_v) {
-                    (pred::IULT, true, false) => {
-                        self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                if cont_on_true {
+                    match (p, x == next_v, y == next_v) {
+                        (pred::IULT, true, false) => {
+                            self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                        }
+                        (pred::IULE, true, false) => {
+                            self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                        }
+                        (pred::IUGT, false, true) => {
+                            self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                        }
+                        (pred::IUGE, false, true) => {
+                            self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                        }
+                        _ => false,
                     }
-                    (pred::IULE, true, false) => {
-                        self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                } else {
+                    match (p, x == next_v, y == next_v) {
+                        (pred::IUGE, true, false) => {
+                            self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                        }
+                        (pred::IUGT, true, false) => {
+                            self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                        }
+                        (pred::IULE, false, true) => {
+                            self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                        }
+                        (pred::IULT, false, true) => {
+                            self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                        }
+                        _ => false,
                     }
-                    (pred::IUGT, false, true) => {
-                        self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 64)
-                    }
-                    (pred::IUGE, false, true) => {
-                        self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 63)
-                    }
-                    _ => false,
                 }
             };
-            let no_match = if is_bound(cb) {
-                ca
-            } else if is_bound(ca) {
-                cb
-            } else {
-                continue;
-            };
-
             let mut conjs = Vec::new();
-            self.flatten_bool_and(match_cond, &mut conjs, 0);
-            let mut neg_conjs = Vec::new();
-            if !self.collect_negated_conjuncts(no_match, &mut neg_conjs, 0)
-                || conjs.len() != neg_conjs.len()
-            {
-                continue;
+            let mut branch_ok = false;
+            match self.insts[cond_id as usize].op {
+                Op::Bin(Bin::And, ca, cb) if cont_on_true => {
+                    let no_match = if is_bound(cb) {
+                        Some(ca)
+                    } else if is_bound(ca) {
+                        Some(cb)
+                    } else {
+                        None
+                    };
+                    if let (Some(no_match), Some(mc)) = (no_match, match_cond) {
+                        self.flatten_bool_and(mc, &mut conjs, 0);
+                        let mut neg_conjs = Vec::new();
+                        if self.collect_negated_conjuncts(no_match, &mut neg_conjs, 0)
+                            && conjs.len() == neg_conjs.len()
+                            && conjs.iter().all(|c| neg_conjs.contains(c))
+                            && neg_conjs.iter().all(|c| conjs.contains(c))
+                        {
+                            branch_ok = true;
+                        }
+                    }
+                }
+                Op::Bin(Bin::Or, ca, cb) if !cont_on_true => {
+                    let pos_match = if is_bound(cb) {
+                        Some(ca)
+                    } else if is_bound(ca) {
+                        Some(cb)
+                    } else {
+                        None
+                    };
+                    if let Some(pm) = pos_match {
+                        self.flatten_bool_and(pm, &mut conjs, 0);
+                        if let Some(mc) = match_cond {
+                            let mut mc_conjs = Vec::new();
+                            self.flatten_bool_and(mc, &mut mc_conjs, 0);
+                            branch_ok = conjs.len() == mc_conjs.len()
+                                && conjs.iter().all(|c| mc_conjs.contains(c))
+                                && mc_conjs.iter().all(|c| conjs.contains(c));
+                        } else {
+                            branch_ok = !conjs.is_empty();
+                        }
+                    }
+                }
+                _ => {}
             }
-            let same_set = conjs.iter().all(|c| neg_conjs.contains(c))
-                && neg_conjs.iter().all(|c| conjs.contains(c));
-            if !same_set {
+            if !branch_ok {
                 continue;
             }
 
@@ -5559,5 +5610,39 @@ mod tests {
             .flat_map(|b| m.blocks[b].body.iter().copied())
             .any(|id| m.wave_rlf_arg(V::Inst(id)).is_some());
         assert!(!has_rlf, "collapsed waterfall should leave no waveReadLaneFirst");
+    }
+
+    #[test]
+    fn empty_wave_waterfall_spinloop_collapses() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k4096 = m.i32(4096);
+        let idx = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0, k0]);
+        let hdr = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(hdr));
+
+        let i_phi = m.phi(hdr, i32t);
+        let rlf = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[idx]);
+        let eq = m.cmp(hdr, pred::EQ, rlf, idx);
+        let i_next = m.bin(hdr, Bin::Add, i_phi, k1);
+        let bound = m.cmp(hdr, pred::IUGE, i_next, k4096);
+        let exit_cond = m.bin(hdr, Bin::Or, eq, bound);
+        m.terminate(hdr, Term::CondBr(exit_cond, exit, hdr));
+        m.set_phi(i_phi, vec![(k0, entry), (i_next, hdr)]);
+
+        let _w = m.call(exit, writes, vec![idx, k0]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+        let reached = m.reached();
+        assert!(!reached[hdr], "empty waterfall spinloop should collapse");
     }
 }

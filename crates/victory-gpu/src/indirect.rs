@@ -569,14 +569,14 @@ fn record_validated_clamp(
         uav_barrier(),
         transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
     ];
-    let second = [
-        uav_barrier(),
-        transition(
-            dst,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        ),
-    ];
+    // Nothing else the pass writes is read before the next clamp (`first` `uav_barrier`):
+    // `transition(dst, UNORDERED_ACCESS -> INDIRECT_ARGUMENT)` already publishes the clamped
+    // records for execution without stalling all other UAV work on the GPU.
+    let second = [transition(
+        dst,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    )];
     let skip = usize::from(!waits);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
@@ -597,10 +597,10 @@ fn record_validated_clamp(
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
         if let Some(hl) = host_list {
-            hl.push_barriers(&second[skip..]);
+            hl.push_barriers(&second);
             hl.flush_barriers();
         } else {
-            l.ResourceBarrier(&second[skip..]);
+            l.ResourceBarrier(&second);
         }
     }
     true

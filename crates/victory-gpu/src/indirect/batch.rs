@@ -366,6 +366,7 @@ pub(super) fn record(
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
+    uav_targets: &[&ID3D12Resource],
     sources: [u64; SOURCES],
     jobs: u64,
 ) {
@@ -376,11 +377,31 @@ pub(super) fn record(
     );
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
+    // UAV barriers target the actual argument sources and budget buffer
+    // rather than stalling unrelated GPU work with a global `None` barrier.
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        let mut barriers = Vec::with_capacity(uav_targets.len().max(1) + 1);
+        if uav_targets.is_empty() {
+            barriers.push(uav_barrier());
+        } else {
+            for &res in uav_targets {
+                barriers.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                        }),
+                    },
+                });
+            }
+        }
+        barriers.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        let uav_count = barriers.len() - 1;
+        l.ResourceBarrier(&barriers);
+        for b in &mut barriers[..uav_count] {
+            drop(std::mem::ManuallyDrop::take(&mut (*b.Anonymous.UAV).pResource));
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

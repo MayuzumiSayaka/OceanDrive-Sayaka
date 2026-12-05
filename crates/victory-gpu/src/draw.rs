@@ -5797,7 +5797,7 @@ impl State {
         unsettle_indirect(list);
         let recent = recent_argument_copies(args);
         let sources = recent.iter().flatten().map(|s| (s.id(), s.buffer_base_gpu(), &s.buffer));
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, args.buffer_base_gpu()), sources)?;
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, args.buffer_base_gpu(), &args.buffer), sources)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.host_root_args[1].clear();

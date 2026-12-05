@@ -11083,6 +11083,14 @@ impl HostList {
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
     }
 
+    /// The resource backing [`HostList::budget`], if initialized.
+    pub(crate) fn budget_resource(&self) -> Option<&ID3D12Resource> {
+        self.card_budget
+            .get()
+            .and_then(|c| c.as_ref())
+            .or_else(|| self.budget.get().and_then(|b| b.as_ref()).map(|(buf, _)| buf))
+    }
+
     /// The budget's words in the card's own memory ([`card_budget`]), if
     /// the list can zero them itself (`WriteBufferImmediate`).
     fn make_card_budget(&self) -> Option<ID3D12Resource> {

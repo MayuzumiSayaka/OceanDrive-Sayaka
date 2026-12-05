@@ -41,6 +41,7 @@ const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    pub(crate) allocators: crate::allocators::AllocatorPool,
     pub(crate) texture_upload_layouts: Mutex<crate::resource::DeviceUploadLayouts>,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -498,7 +499,8 @@ fn sweep() {
         host.log_video_memory("during the stall benchmark");
     }
     crate::residency::refresh_video(video_memory);
-    if crate::residency::pressured() {
+    crate::bufobj::reclaim(FINISHED.load(Ordering::Acquire));
+    if crate::residency::pressured() || crate::cardmem::over_target() {
         trim_spare_chunks();
     }
     let reclaim_buffers = crate::residency::reclaim_idle_buffers();
@@ -1323,8 +1325,11 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!(software, "host D3D12 device ready");
+        crate::byteviews::init_device(&device);
+        let allocators = crate::allocators::AllocatorPool::new(device.clone());
         Ok(Host {
             device,
+            allocators,
             texture_upload_layouts: Mutex::default(),
             queue,
             fence,
@@ -15511,6 +15516,9 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let measured_setup = crate::stall::begin(crate::stall::Phase::PresentSetup);
+        if let Some(adapter) = &self.adapter {
+            crate::cardmem::refresh_frame_figures(adapter);
+        }
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

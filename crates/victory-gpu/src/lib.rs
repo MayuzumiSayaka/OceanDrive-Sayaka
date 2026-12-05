@@ -17,14 +17,28 @@
 
 #[cfg(windows)]
 mod ahead;
+#[cfg(windows)]
+pub mod allocators;
 mod ambient;
+#[cfg(windows)]
+pub mod barriers;
+#[cfg(windows)]
+pub mod bufobj;
+#[cfg(windows)]
+pub mod byteviews;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+pub mod cardmem;
+#[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+pub mod copyback;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+pub mod formatviews;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

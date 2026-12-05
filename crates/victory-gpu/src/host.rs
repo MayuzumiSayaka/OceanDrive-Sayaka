@@ -13006,7 +13006,7 @@ impl Batch {
         let all = spans.len();
         let mut stale = Vec::new();
         if batched && all >= 8 {
-            if all > 512 && wide_refresh() {
+            if all > Self::SERIAL_REFRESH_LIMIT && wide_refresh() {
                 thread_local! {
                     static RESULTS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
                 }

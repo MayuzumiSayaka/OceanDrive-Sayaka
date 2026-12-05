@@ -864,8 +864,9 @@ pub(crate) fn coalesce_ask_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usiz
     let mut write = 0;
     for read in 1..sorted.len() {
         let (a, b) = sorted[read];
-        // Bridge gaps <= 4 KiB (one page, the granularity of GetWriteWatch).
-        if a <= sorted[write].1.saturating_add(4096) {
+        // Coalesce overlapping ranges or ranges in the same 64 KiB journal page,
+        // without erasing boundaries between separate `VirtualAlloc` regions.
+        if a < sorted[write].1 || a / PAGE == (sorted[write].1 - 1) / PAGE {
             sorted[write].1 = sorted[write].1.max(b);
         } else {
             write += 1;
@@ -1357,12 +1358,14 @@ impl Freshness {
     }
 
     /// Lock-free O(1) one-sided check that no write touched `[first, last)` after
-    /// `clean_seq` and the range is covered by the current ahead asking or published.
+    /// `clean_seq` and the range is covered by the current ahead asking.
+    /// (`published` view memory collects `PAGE_GUARD` faults outside `Journal::note`,
+    /// so its writes are not tracked in `PAGE_WRITE_SEQ` until drained.)
     pub(crate) fn fast_clean(&self, first: usize, last: usize, clean_seq: u64) -> bool {
         if clean_seq == 0
             || clean_seq <= DIRTY_RESET_SEQ.load(std::sync::atomic::Ordering::Acquire)
             || last.saturating_sub(first) > 16
-            || (!self.0.ahead.covers(first, last) && !published(first * PAGE, last * PAGE))
+            || !self.0.ahead.covers(first, last)
         {
             return false;
         }

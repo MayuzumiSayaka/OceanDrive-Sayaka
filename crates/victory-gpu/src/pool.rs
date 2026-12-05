@@ -1202,7 +1202,7 @@ unsafe fn texture_in_with(
             tracing::warn!(error = %e, pc, "no block of texture memory");
         }
         if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            && let Err(e) = crate::host::resident(device, h)
         {
             tracing::warn!(error = %e, pc, "a block of texture memory is not resident");
             return None;

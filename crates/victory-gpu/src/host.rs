@@ -263,19 +263,33 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
+static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Monotonic count of heaps/resources made resident, and the count already
+/// known mapped into GPU virtual address space after [`mapped`].
+static RESIDENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAPPED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
-/// for so far are done, and waited for. (`MakeResident` came back before
-/// that: run n11 was lost as n08 was with it alone.) Best done off a hot
-/// path: a tenth of a millisecond to some.
+/// for so far are done, and waited for. Coalesced via [`RESIDENT_SEQ`] /
+/// [`MAPPED_SEQ`] so callers hit only two atomic loads unless new memory
+/// became resident since the last flush.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
     }
+    let target = RESIDENT_SEQ.load(Ordering::Acquire);
+    if MAPPED_SEQ.load(Ordering::Acquire) >= target {
+        return Ok(());
+    }
     let started = std::time::Instant::now();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let target = RESIDENT_SEQ.load(Ordering::Acquire);
+    if MAPPED_SEQ.load(Ordering::Acquire) >= target {
+        return Ok(());
+    }
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -328,6 +342,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             WaitForSingleObject(a.event, INFINITE);
         }
     }
+    MAPPED_SEQ.store(target, Ordering::Release);
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
@@ -343,9 +358,6 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Times, microseconds and the longest of [`mapped`].
-static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
@@ -355,6 +367,9 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
+    if made.is_ok() {
+        RESIDENT_SEQ.fetch_add(1, Ordering::Release);
+    }
     let us = started.elapsed().as_micros() as u64;
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
@@ -1372,11 +1387,11 @@ mod tests {
         let read = host.new_list().unwrap();
         read.defer_fill_buffer(&host.shared_buffer(65536).unwrap().0,
             target.as_mut_ptr(), source.as_ptr(), 64);
-        assert!(!super::shared_writes_blocked(&[(at, at + 64)], &[&read]));
+        assert!(!super::shared_writes_blocked(&[(at, at + 64)], &[&read], false));
         let write = host.new_list().unwrap();
         write.defer_copy(at as *mut u8, target.as_ptr(), 64);
-        assert!(super::shared_writes_blocked(&[(at, at + 64)], &[&write]));
-        assert!(!super::shared_writes_blocked(&[(at + 64, at + 128)], &[&write]));
+        assert!(super::shared_writes_blocked(&[(at, at + 64)], &[&write], false));
+        assert!(!super::shared_writes_blocked(&[(at + 64, at + 128)], &[&write], false));
     }
 
     #[test]
@@ -4558,18 +4573,33 @@ struct SharedReads {
 #[derive(Clone)]
 struct SharedBufferRead {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
-    range: (usize, usize),
+    ranges: Vec<(usize, usize)>,
 }
 
 impl SharedBufferRead {
     fn note(buffers: &mut ByCopy<Self>, shadow: &std::sync::Arc<crate::shadow::Shadow>, range: (usize, usize)) {
+        if range.0 >= range.1 {
+            return;
+        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        buffers.entry(key).and_modify(|read| {
-            read.range = (read.range.0.min(range.0), read.range.1.max(range.1));
-        }).or_insert_with(|| Self { shadow: shadow.clone(), range });
+        buffers
+            .entry(key)
+            .and_modify(|read| join_ranges(&mut read.ranges, [range]))
+            .or_insert_with(|| Self { shadow: shadow.clone(), ranges: vec![range] });
     }
 
-    fn aliases(&self) -> Vec<(usize, usize)> { self.shadow.write_aliases(&[self.range]) }
+    fn note_many(buffers: &mut ByCopy<Self>, shadow: &std::sync::Arc<crate::shadow::Shadow>, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        buffers
+            .entry(key)
+            .and_modify(|read| join_ranges(&mut read.ranges, ranges.iter().copied()))
+            .or_insert_with(|| Self { shadow: shadow.clone(), ranges: ranges.to_vec() });
+    }
+
+    fn aliases(&self) -> Vec<(usize, usize)> { self.shadow.write_aliases(&self.ranges) }
 }
 
 impl SharedReads {
@@ -4583,7 +4613,7 @@ impl SharedReads {
             bindless_buffers |= deferred.bindless_buffers;
             for entry in deferred.shared_buffers.values() {
                 if entry.shadow.shares_storage() {
-                    SharedBufferRead::note(&mut read.buffers, &entry.shadow, entry.range);
+                    SharedBufferRead::note_many(&mut read.buffers, &entry.shadow, &entry.ranges);
                 }
                 if mapped_geometry {
                     read.note_geometry(&entry.shadow);
@@ -4605,7 +4635,11 @@ impl SharedReads {
                 read.note_geometry(shadow);
             }
         }
-        for entry in read.buffers.values() { entry.shadow.shared_reading(entry.range, number); }
+        for entry in read.buffers.values() {
+            for &r in &entry.ranges {
+                entry.shadow.shared_reading(r, number);
+            }
+        }
         for shadow in read.geometry.values() { shadow.geometry_flight_started(); }
         read
     }
@@ -4623,7 +4657,11 @@ impl SharedReads {
 
 impl Drop for SharedReads {
     fn drop(&mut self) {
-        for entry in self.buffers.values() { entry.shadow.shared_read_done(entry.range, self.number); }
+        for entry in self.buffers.values() {
+            for &r in &entry.ranges {
+                entry.shadow.shared_read_done(r, self.number);
+            }
+        }
         for shadow in self.geometry.values() { shadow.geometry_flight_retired(); }
     }
 }
@@ -4668,12 +4706,32 @@ fn title_memory_cut_for(runs: &[&HostList]) -> Option<usize> {
     shared_cut_for(runs).into_iter().chain(geometry_cut_for(runs)).min()
 }
 
-fn shared_writes_blocked(reads: &[(usize, usize)], runs: &[&HostList]) -> bool {
-    !reads.is_empty() && runs.iter().any(|list| list.deferred().copies.iter().any(|step| match step {
-        Step::Copy(dst, _, len) | Step::Move(dst, _, len) => touches(reads, *dst, dst + len),
-        Step::Placed(p) => touches(reads, p.dst, p.dst + p.len),
-        _ => false,
-    }))
+fn shared_writes_blocked(reads: &[(usize, usize)], runs: &[&HostList], count: bool) -> bool {
+    if reads.is_empty() {
+        return false;
+    }
+    for list in runs {
+        for step in &list.deferred().copies {
+            let hit = match step {
+                Step::Copy(dst, _, len) | Step::Move(dst, _, len) if touches(reads, *dst, dst + len) => {
+                    Some(("a CPU copy into shared-read memory", *dst, *len))
+                }
+                Step::Placed(p) if touches(reads, p.dst, p.dst + p.len) => {
+                    Some(("a placed copy over shared-read memory", p.dst, p.len))
+                }
+                _ => None,
+            };
+            if let Some((_kind, _dst, _len)) = hit {
+                #[cfg(feature = "diagnostics")]
+                if count {
+                    blame(_kind, reads, _dst, _len);
+                }
+                let _ = count;
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -4750,7 +4808,7 @@ fn flying() -> bool {
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let (written, copies) = {
         let line = line();
-        if shared_writes_blocked(&line.reads, runs) { return Some(WHY_READ); }
+        if shared_writes_blocked(&line.reads, runs, true) { return Some(WHY_READ); }
         if line.written.is_empty() {
             return None;
         }
@@ -5142,8 +5200,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         let deferred = list.deferred();
         if !next_copies.is_empty() && !deferred.shared_buffers.is_empty() {
             for read in deferred.shared_buffers.values() {
-                let (from, to) = read.range;
-                if next_copies.iter().any(|&(a, b)| a < to && from < b) {
+                if read.ranges.iter().any(|&(from, to)| next_copies.iter().any(|&(a, b)| a < to && from < b)) {
                     return false;
                 }
             }
@@ -6906,6 +6963,7 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    let _ = mapped(&self.device);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -7409,6 +7467,7 @@ impl Host {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
+                let _ = mapped(&self.device);
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
@@ -7759,6 +7818,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    let _ = mapped(&self.device);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
@@ -8048,6 +8108,7 @@ impl Host {
         if lists.is_empty() {
             return Ok(());
         }
+        let _ = mapped(&self.device);
         let compute = self.compute_queue.as_ref().zip(self.compute_fence.as_ref());
         let has_compute = compute.is_some() && compute_fence.is_some() && is_compute.iter().any(|&c| c);
         if !has_compute {
@@ -8502,7 +8563,7 @@ impl Host {
         let mut waited_for_flights = false;
         let shared_write_wait = own.is_some() && {
             let line = line();
-            shared_writes_blocked(&line.reads, runs)
+            shared_writes_blocked(&line.reads, runs, false)
         };
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
@@ -8514,7 +8575,7 @@ impl Host {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| {
-                    !shared_writes_blocked(&line.reads, runs)
+                    !shared_writes_blocked(&line.reads, runs, false)
                         && blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
                 });
             } else {
@@ -16022,7 +16083,6 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -16115,7 +16175,6 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -16167,7 +16226,7 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b)));
         match made {
             Ok(()) => buffer,
             Err(e) => {

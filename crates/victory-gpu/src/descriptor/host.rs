@@ -4332,6 +4332,7 @@ impl HostHeap {
     pub(crate) fn flush_table_batch(&self, batch: &mut TableBatch) {
         if !batch.dsts.is_empty() {
             if let Some(host) = host() {
+                let _ = crate::host::mapped(&host.device);
                 if batch.dsts.len() == 1 {
                     // SAFETY: valid descriptor handles in our heaps.
                     unsafe {
@@ -4375,6 +4376,7 @@ impl HostHeap {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
         let Some(host) = host() else { return };
+        let _ = crate::host::mapped(&host.device);
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
@@ -4726,7 +4728,13 @@ impl HostHeap {
     /// a slot of this thread's in a heap the card does not see
     /// ([`staged`]), or the slot itself.
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        staged(self.sampler, 0).unwrap_or_else(|| self.cpu(index))
+        if let Some(h) = staged(self.sampler, 0) {
+            return h;
+        }
+        if let Some(host) = host() {
+            let _ = crate::host::mapped(&host.device);
+        }
+        self.cpu(index)
     }
 
     /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot
@@ -4750,6 +4758,7 @@ impl HostHeap {
         let (Some(from), Some(host)) = (staged(self.sampler, which), host()) else {
             return; // made in place
         };
+        let _ = crate::host::mapped(&host.device);
         let kind = if self.sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         } else {

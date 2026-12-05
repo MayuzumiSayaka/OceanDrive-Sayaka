@@ -573,6 +573,21 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
+fn uav_barrier_for(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed reference the barrier never releases.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    };
+    // SAFETY: an open list; `resource` stays alive via `list.keep`.
+    unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -739,31 +754,35 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
+        let run = |pso: &ID3D12PipelineState, x, y, z, out: Option<&ID3D12Resource>| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
+            if let Some(res) = out {
+                uav_barrier_for(l, res);
+            } else {
+                uav_barrier(l);
+            }
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                run(&pass.keep, 8, 9, 1, Some(&pass.cells));
+                run(&pass.mean, 1, 1, 1, Some(&pass.cells));
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2), None),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.place, 8, 9, 1, Some(&pass.cells));
+                    run(&pass.gather, 20, 45, 1, Some(&pass.points));
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, None);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(&pass.place, 8, 9, 1, Some(&pass.cells));
+                run(&pass.gather, 20, 45, 1, Some(&pass.points));
+                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, None);
             }
         }
     }

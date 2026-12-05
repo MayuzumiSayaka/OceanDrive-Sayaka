@@ -4740,6 +4740,14 @@ impl<'a> Lower<'a> {
         if let Some(base) = self.wave_base() {
             return self.s.m.bin(e, Bin::Add, base, lane);
         }
+        if self
+            .s
+            .threads
+            .is_some_and(|t| t.iter().product::<u32>() <= self.s.wave_size.unwrap_or(32))
+        {
+            self.s.flags |= flags::WAVE_OPS;
+            return lane;
+        }
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
         let wave = self.s.wave_size.unwrap_or(32);

@@ -4382,7 +4382,7 @@ fn split_send() -> bool {
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
     // stays (the thread that lands flights takes the same one).
-    crate::asked_for!("VICTORY_SUBMIT_SPLIT")
+    std::env::var_os("VICTORY_SUBMIT_SPLIT").is_none_or(|v| v != "0")
         && relay_exact()
         && relay_copy()
         && send::own()

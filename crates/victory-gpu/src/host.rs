@@ -2514,9 +2514,32 @@ fn card_budget() -> bool {
 /// ones logged with their commands (`VICTORY_GPU_TIMING`, diagnostics
 /// builds; the commands are noted with `VICTORY_D3D12_DRED` on).
 #[cfg(feature = "diagnostics")]
-fn timing() -> bool {
+static PRESENTED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+fn timing_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn timing_after() -> u64 {
+    static AFTER: OnceLock<u64> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        std::env::var("VICTORY_GPU_TIMING_AFTER")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+#[cfg(feature = "diagnostics")]
+fn timing() -> bool {
+    if !timing_enabled() {
+        return false;
+    }
+    let after = timing_after();
+    after == 0 || PRESENTED_FRAMES.load(Ordering::Relaxed) >= after
 }
 
 /// `VICTORY_SPLIT_SUBMIT=N` (off by default): a submission goes to the
@@ -9612,7 +9635,7 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
-        let (Some((_, back)), count) = (self.stamps(), notes.len().min(STAMPS as usize - 1)) else {
+        let (Some((_, back)), count) = (timing().then(|| self.stamps.get().and_then(|s| s.as_ref())).flatten(), notes.len().min(STAMPS as usize - 1)) else {
             return Vec::new();
         };
         let mut data = std::ptr::null_mut();
@@ -9725,7 +9748,9 @@ impl HostList {
         }
         self.flush_barriers();
         #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
+        if timing()
+            && let Some((heap, back)) = self.stamps.get().and_then(|s| s.as_ref())
+        {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
@@ -10570,7 +10595,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        if !dred_on() || (timing_enabled() && !timing()) {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -15031,7 +15056,10 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
-        crate::copystat::presented();
+        {
+            PRESENTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+            crate::copystat::presented();
+        }
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {

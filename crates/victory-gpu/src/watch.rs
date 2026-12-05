@@ -992,21 +992,37 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     true
 }
 
-/// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
+/// [`ask_once`] of `ranges`, after [`ask_ahead`].
 fn ask_rest(ranges: &[(usize, usize)]) {
+    query_and_note(ranges, true);
+}
+
+/// Re-queries kernel write watch only for `ranges` while preserving the rest of
+/// the active submission's asking (used when waited landings wrote to a small
+/// subset of title memory).
+pub(crate) fn ask_refresh(ranges: &[(usize, usize)]) {
+    if !once() || !kept() || ranges.is_empty() {
+        return;
+    }
+    query_and_note(ranges, false);
+}
+
+fn query_and_note(ranges: &[(usize, usize)], insert_ahead: bool) {
     // (Read, not taken: holding only its own pages ([`hold_pages`]), this
     // asking lets other threads ask meanwhile, and the journal goes on
     // answering them for what `ask_ahead` asked.)
     let mut ahead = journal().ahead.clone();
-    // The ranges it asks about: those `ask_ahead` left, held until the
-    // answers are in the journal.
+    // The ranges it asks about: those `ask_ahead` left (or all non-published
+    // ranges on refresh), held until the answers are in the journal.
     let mut alone: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|&&(start, end)| start < end && !published(start, end))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .filter(|&(first, last)| !ahead.covers(first, last))
+        .filter(|&(first, last)| !insert_ahead || !ahead.covers(first, last))
         .collect();
+    if alone.is_empty() {
+        return;
+    }
     alone.sort_unstable();
     let _held = Askings::hold_or_all(merged(alone.clone()));
     // Group overlapping or adjacent 64 KiB page spans so a single `GetWriteWatch`
@@ -1024,15 +1040,18 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     }
     let mut written = Vec::new();
     for (run_first, run_last, start_idx, end_idx) in runs {
-        if ahead.covers(run_first, run_last) {
+        if insert_ahead && ahead.covers(run_first, run_last) {
             continue;
         }
         if kernel_written_into(run_first, run_last, &mut written, WatchQuery::Remainder) {
-            ahead.insert(run_first, run_last);
+            if insert_ahead {
+                ahead.insert(run_first, run_last);
+            }
         } else if end_idx - start_idx > 1 {
             for &(first, last) in &alone[start_idx..end_idx] {
-                if !ahead.covers(first, last)
+                if (!insert_ahead || !ahead.covers(first, last))
                     && kernel_written_into(first, last, &mut written, WatchQuery::Remainder)
+                    && insert_ahead
                 {
                     ahead.insert(first, last);
                 }
@@ -1050,10 +1069,12 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
-    let kept = !ahead.is_empty();
-    j.kept = kept;
-    KEPT.store(kept, std::sync::atomic::Ordering::Release);
-    j.publish_ahead(ahead);
+    if insert_ahead {
+        let kept = !ahead.is_empty();
+        j.kept = kept;
+        KEPT.store(kept, std::sync::atomic::Ordering::Release);
+        j.publish_ahead(ahead);
+    }
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -6958,6 +6979,40 @@ mod tests {
         });
         assert_eq!(missed, None);
         drop_views(section, &[one, two], 2 * BLOCK);
+    }
+
+    #[test]
+    fn ask_refresh_picks_up_subsequent_writes_while_keeping_untouched_pages() {
+        let len = 4 * PAGE;
+        // SAFETY: write-watched private allocation freed at test end.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: writing within the 4-page allocation.
+        unsafe {
+            std::ptr::write_volatile(base as *mut u32, 1);
+            std::ptr::write_volatile((base + 2 * PAGE) as *mut u32, 2);
+        }
+        let all = [(base, base + len)];
+        let before_p1 = journal().written.get(&((base + PAGE) / PAGE)).copied().unwrap_or(0);
+        ask_once(&all);
+        let first_asking = journal().ahead_asked;
+        assert_eq!(journal().written.get(&(base / PAGE)).copied(), Some(first_asking));
+        assert_eq!(journal().written.get(&((base + 2 * PAGE) / PAGE)).copied(), Some(first_asking));
+        assert!(journal().written.get(&((base + PAGE) / PAGE)).copied().unwrap_or(0) <= before_p1);
+
+        // Simulate a landed write touching only page 1.
+        // SAFETY: writing within the 4-page allocation.
+        unsafe { std::ptr::write_volatile((base + PAGE) as *mut u32, 3) };
+        ask_refresh(&[(base + PAGE, base + PAGE + 64)]);
+        {
+            let j = journal();
+            assert!(j.written.get(&((base + PAGE) / PAGE)).is_some_and(|&t| t > first_asking));
+            assert_eq!(j.written.get(&(base / PAGE)).copied(), Some(first_asking));
+            assert_eq!(j.written.get(&((base + 2 * PAGE) / PAGE)).copied(), Some(first_asking));
+        }
+        ask_once_end();
+        // SAFETY: allocation created above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
 

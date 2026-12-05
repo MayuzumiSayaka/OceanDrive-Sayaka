@@ -197,8 +197,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
-/// Once the list has run, tile its texels back into the same title allocation.
-pub(crate) fn land(back: &Back) {
+/// Once the list has run, tile its texels back into the same title allocation
+/// and return the written `(start, end)` title-memory span when updated.
+pub(crate) fn land(back: &Back) -> Option<(usize, usize)> {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
@@ -208,20 +209,20 @@ pub(crate) fn land(back: &Back) {
         if skipped.is_power_of_two() {
             tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
         }
-        return;
+        return None;
     }
     let (at, end) = back.range();
     let size = end - at;
     let mut tiled = vec![0u8; size];
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return;
+        return None;
     }
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
         if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
+            return None;
         }
     }
     for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
@@ -236,7 +237,7 @@ pub(crate) fn land(back: &Back) {
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
             unsafe { back.buffer.Unmap(0, None) };
-            return;
+            return None;
         }
     }
     // SAFETY: mapped above.
@@ -246,6 +247,7 @@ pub(crate) fn land(back: &Back) {
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");
     }
+    Some((at, end))
 }
 
 

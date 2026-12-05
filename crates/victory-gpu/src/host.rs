@@ -5688,9 +5688,95 @@ impl RelayBack {
             COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written as usize);
-            let _ = (from, to);
+            if written > 0 {
+                record_landed_write(*from, *to);
+            }
         }
     }
+}
+
+/// Recent title-memory ranges written by landing (read-backs, copy-backs,
+/// bottom-of-pipe writes) so waiting submissions only re-query overlapping
+/// ranges in the write watch instead of scanning the entire submission again.
+struct LandedWrites {
+    seq: u64,
+    oldest_evicted: u64,
+    spans: std::collections::VecDeque<(u64, usize, usize)>,
+}
+
+static LANDED_WRITES: std::sync::Mutex<LandedWrites> = std::sync::Mutex::new(LandedWrites {
+    seq: 0,
+    oldest_evicted: 0,
+    spans: std::collections::VecDeque::new(),
+});
+
+fn landed_writes_seq() -> u64 {
+    LANDED_WRITES.lock().unwrap_or_else(|e| e.into_inner()).seq
+}
+
+fn record_landed_write(from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let mut state = LANDED_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    state.seq += 1;
+    let seq = state.seq;
+    state.spans.push_back((seq, from, to));
+    while state.spans.len() > 4096 {
+        if let Some((dropped, _, _)) = state.spans.pop_front() {
+            state.oldest_evicted = state.oldest_evicted.max(dropped);
+        }
+    }
+}
+
+fn invalidate_landed_writes() {
+    let mut state = LANDED_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    state.seq += 1;
+    state.oldest_evicted = state.seq;
+    state.spans.clear();
+}
+
+fn landed_writes_since(since_seq: u64) -> Option<Vec<(usize, usize)>> {
+    let state = LANDED_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if state.oldest_evicted > since_seq {
+        return None;
+    }
+    let mut spans: Vec<(usize, usize)> = state
+        .spans
+        .iter()
+        .filter(|&&(seq, _, _)| seq > since_seq)
+        .map(|&(_, from, to)| (from, to))
+        .collect();
+    if spans.is_empty() {
+        return Some(spans);
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (from, to) in spans {
+        match merged.last_mut() {
+            Some((_, last_to)) if from <= *last_to => *last_to = (*last_to).max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    Some(merged)
+}
+
+fn overlapping_ranges(ranges: &[(usize, usize)], landed: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for &(r_from, r_to) in ranges {
+        if r_from >= r_to {
+            continue;
+        }
+        let mut idx = landed.partition_point(|&(_, l_to)| l_to <= r_from);
+        while let Some(&(l_from, l_to)) = landed.get(idx) {
+            if l_from >= r_to {
+                break;
+            }
+            out.push((r_from.max(l_from), r_to.min(l_to)));
+            idx += 1;
+        }
+    }
+    out
 }
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
@@ -6077,7 +6163,9 @@ fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+        if let Some((at, end)) = crate::texback::land(back) {
+            record_landed_write(at, end);
+        }
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
@@ -6089,6 +6177,10 @@ fn read_backs(list: &HostList) {
                 let from = data.cast::<u8>().cast_const();
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
+                }
+                if *rows > 0 && *row > 0 {
+                    let end = *at + (*rows - 1) * *pitch + *row;
+                    record_landed_write(*at, end);
                 }
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
@@ -7405,6 +7497,12 @@ impl Host {
         }
         land::spent(land::stat::CARD, merging);
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+        if written > 0 {
+            for (shadow, lo, hi, _) in &pieces {
+                let base = shadow.span().0 as usize;
+                record_landed_write(base + *lo, base + *hi);
+            }
+        }
         if let Some(f) = fetch.as_mut() {
             if let Some(check) = &check {
                 check.done(&mut f.suspects);
@@ -7528,6 +7626,7 @@ impl Host {
                 Late::Write(at, what, bytes) => {
                     let _part = crate::timeline::span("landing: a value written for the title");
                     what.write(at as *mut u8, bytes);
+                    record_landed_write(at, at + bytes);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
@@ -8134,6 +8233,7 @@ impl Host {
             return;
         }
         let was_working = working(true);
+        invalidate_landed_writes();
         let _settling = crate::timeline::span("settling flights");
         let mut counted = false;
         loop {
@@ -8380,6 +8480,7 @@ impl Host {
         // `VICTORY_ASK_FIRST`: the submission's one asking begun now, on a
         // thread of its own, beside the planning and the look at flights
         // below; it is waited for where it was made before.
+        let land_seq_before = landed_writes_seq();
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
             batch.copy_spans(runs, disjoint_watch_ranges() && disjoint_refresh_front() && refresh_front());
             let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
@@ -8532,8 +8633,24 @@ impl Host {
                     first.wait();
                     ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
                     if waited_for_flights || settled_for_sweep {
-                        ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
-                        crate::watch::ask_once(&batch.ranges);
+                        match landed_writes_since(land_seq_before) {
+                            Some(landed) => {
+                                if !landed.is_empty() {
+                                    let overlap = overlapping_ranges(&batch.ranges, &landed);
+                                    if !overlap.is_empty() {
+                                        ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                                        crate::watch::ask_refresh(&overlap);
+                                    }
+                                }
+                                if crate::watch::ask_more(&batch.ranges) {
+                                    ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            None => {
+                                ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                                crate::watch::ask_once(&batch.ranges);
+                            }
+                        }
                     } else if crate::watch::ask_more(&batch.ranges) {
                         ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
                     }

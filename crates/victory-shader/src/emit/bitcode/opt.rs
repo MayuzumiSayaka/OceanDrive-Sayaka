@@ -685,6 +685,19 @@ impl Module {
                     u32::MAX
                 }
             }
+            Op::Bin(Bin::Add, a, b) => self
+                .u32_upper_bound(*a, depth - 1)
+                .saturating_add(self.u32_upper_bound(*b, depth - 1)),
+            Op::Cast(Cast::ZExt, x) => {
+                if let Some(from_bits) = self.int_bits(self.type_of(*x))
+                    && from_bits < 32
+                {
+                    let src_max = ((1u64 << from_bits) - 1) as u32;
+                    self.u32_upper_bound(*x, depth - 1).min(src_max)
+                } else {
+                    u32::MAX
+                }
+            }
             Op::Select(cond, t, f) => {
                 if let Some(x) = self.match_mbcnt_excess_32(v) {
                     let ub = self.u32_upper_bound(x, depth - 1);
@@ -707,6 +720,35 @@ impl Module {
                 }
             }
             _ => u32::MAX,
+        }
+    }
+
+    fn split_add_sub_k(&self, bits: u32, v: V) -> Option<(V, u64)> {
+        let V::Inst(id) = v else { return None };
+        match self.insts[id as usize].op {
+            Op::Bin(Bin::Add, a, b) => {
+                if let Some((b_bits, kb)) = self.int_k(b)
+                    && b_bits == bits
+                {
+                    Some((a, kb))
+                } else if let Some((a_bits, ka)) = self.int_k(a)
+                    && a_bits == bits
+                {
+                    Some((b, ka))
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Sub, a, b) => {
+                if let Some((b_bits, kb)) = self.int_k(b)
+                    && b_bits == bits
+                {
+                    Some((a, kb.wrapping_neg()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
@@ -752,25 +794,99 @@ impl Module {
                     (Bin::Mul | Bin::And, Some(0), _) => Some(a),
                     (Bin::And, _, Some(m)) if m == all => Some(a),
                     (Bin::And, Some(m), _) if m == all => Some(b),
-                    (Bin::And, _, Some(kb))
-                        if bits == 32
-                            && (kb as u32) < u32::MAX
-                            && (kb as u32 + 1).is_power_of_two()
-                            && self.u32_upper_bound(a, 4) <= kb as u32 =>
-                    {
-                        Some(a)
-                    }
-                    (Bin::And, Some(ka), _)
-                        if bits == 32
-                            && (ka as u32) < u32::MAX
-                            && (ka as u32 + 1).is_power_of_two()
-                            && self.u32_upper_bound(b, 4) <= ka as u32 =>
-                    {
-                        Some(b)
+                    (Bin::And, _, Some(m)) | (Bin::And, Some(m), _) if bits == 32 => {
+                        let (inner, kv) = if kb.is_some() { (a, b) } else { (b, a) };
+                        if let V::Inst(li) = inner
+                            && let Op::Bin(Bin::LShr, sv, lshr_kv) = self.insts[li as usize].op
+                            && let Some((32, k_sh)) = self.int_k(lshr_kv)
+                            && k_sh > 0
+                            && k_sh < 32
+                            && let V::Inst(si) = sv
+                            && let Op::Bin(Bin::Shl, x, shl_kv) = self.insts[si as usize].op
+                            && self.int_k(shl_kv) == Some((32, k_sh))
+                            && ((m as u32) >> (32 - k_sh)) == 0
+                        {
+                            self.insts[i as usize].op = Op::Bin(Bin::And, x, kv);
+                            *changed = true;
+                            None
+                        } else if (m as u32) < u32::MAX
+                            && (m as u32 + 1).is_power_of_two()
+                            && self.u32_upper_bound(inner, 4) <= m as u32
+                        {
+                            Some(inner)
+                        } else {
+                            None
+                        }
                     }
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
+                    (Bin::LShr, _, Some(kb)) if bits == 32 && kb < 32 => {
+                        if let V::Inst(si) = a
+                            && let Op::Bin(Bin::Shl, x, shl_kv) = self.insts[si as usize].op
+                            && let Some((32, ka)) = self.int_k(shl_kv)
+                            && ka > 0
+                            && ka <= kb
+                            && self.u32_upper_bound(x, 4) <= (u32::MAX >> (ka as u32))
+                        {
+                            if ka == kb {
+                                Some(x)
+                            } else {
+                                let diff = self.k(ty, 32, kb - ka);
+                                self.insts[i as usize].op = Op::Bin(Bin::LShr, x, diff);
+                                *changed = true;
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    (Bin::Add, _, Some(kb)) => {
+                        if let Some((x, k_inner)) = self.split_add_sub_k(bits, a) {
+                            let net = k_inner.wrapping_add(kb) & all;
+                            if net == 0 {
+                                Some(x)
+                            } else {
+                                let kv = self.k(ty, bits, net);
+                                self.insts[i as usize].op = Op::Bin(Bin::Add, x, kv);
+                                *changed = true;
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    (Bin::Add, Some(ka), _) => {
+                        if let Some((x, k_inner)) = self.split_add_sub_k(bits, b) {
+                            let net = k_inner.wrapping_add(ka) & all;
+                            if net == 0 {
+                                Some(x)
+                            } else {
+                                let kv = self.k(ty, bits, net);
+                                self.insts[i as usize].op = Op::Bin(Bin::Add, x, kv);
+                                *changed = true;
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    (Bin::Sub, _, Some(kb)) => {
+                        if let Some((x, k_inner)) = self.split_add_sub_k(bits, a) {
+                            let net = k_inner.wrapping_sub(kb) & all;
+                            if net == 0 {
+                                Some(x)
+                            } else {
+                                let kv = self.k(ty, bits, net);
+                                self.insts[i as usize].op = Op::Bin(Bin::Add, x, kv);
+                                *changed = true;
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
                     (Bin::Add, _, _) => {
                         if let (Some(x1), Some(x2)) =
                             (self.match_mbcnt_clamped_32(a), self.match_mbcnt_excess_32(b))
@@ -999,6 +1115,96 @@ impl Module {
             }
             Op::Call(f, ref args) => {
                 let name = self.funcs[f as usize].name.as_str();
+                if name == "dx.op.unary.i32"
+                    && let [op_v, x] = args.as_slice()
+                    && self.int_k(*op_v) == Some((32, 30))
+                    && let Some((32, kx)) = self.int_k(*x)
+                {
+                    return Some(self.k(ty, 32, u64::from((kx as u32).reverse_bits())));
+                }
+                if name == "dx.op.binary.f32"
+                    && let [op_v, a, b] = args.as_slice()
+                    && let Some((32, op_code @ (35 | 36))) = self.int_k(*op_v)
+                {
+                    let (a, b) = (*a, *b);
+                    if let (Some(ka), Some(kb)) = (self.float_k(a), self.float_k(b))
+                        && ka.is_finite()
+                        && kb.is_finite()
+                        && !(ka == 0.0 && kb == 0.0 && ka.to_bits() != kb.to_bits())
+                    {
+                        let res = if op_code == 35 { ka.max(kb) } else { ka.min(kb) };
+                        return Some(self.f32(res.to_bits()));
+                    }
+                    if a == b && self.bounded(a, 4).is_some() {
+                        return Some(a);
+                    }
+                    let same_op = |v: V| -> Option<(V, V)> {
+                        let V::Inst(vi) = v else { return None };
+                        let Op::Call(vf, vargs) = &self.insts[vi as usize].op else {
+                            return None;
+                        };
+                        if self.funcs[*vf as usize].name == "dx.op.binary.f32"
+                            && let [vop, va, vb] = vargs.as_slice()
+                            && self.int_k(*vop) == Some((32, op_code))
+                        {
+                            Some((*va, *vb))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((ia, ib)) = same_op(a)
+                        && (ia == b || ib == b)
+                    {
+                        return Some(a);
+                    }
+                    if let Some((ia, ib)) = same_op(b)
+                        && (ia == a || ib == a)
+                    {
+                        return Some(b);
+                    }
+                    for (nested, outer_k_v) in [(a, b), (b, a)] {
+                        if let Some(k2) = self.float_k(outer_k_v)
+                            && k2.is_finite()
+                            && let Some((ia, ib)) = same_op(nested)
+                        {
+                            for (inner_x, inner_k_v) in [(ia, ib), (ib, ia)] {
+                                if let Some(k1) = self.float_k(inner_k_v)
+                                    && k1.is_finite()
+                                    && !(k1 == 0.0 && k2 == 0.0 && k1.to_bits() != k2.to_bits())
+                                {
+                                    let merged_k =
+                                        if op_code == 35 { k1.max(k2) } else { k1.min(k2) };
+                                    let kv = self.f32(merged_k.to_bits());
+                                    if let Op::Call(_, ref mut mut_args) =
+                                        self.insts[i as usize].op
+                                    {
+                                        mut_args[1] = inner_x;
+                                        mut_args[2] = kv;
+                                        *changed = true;
+                                    }
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+                if name == "dx.op.tertiary.f32"
+                    && let [op_v, a, b, c] = args.as_slice()
+                    && self.int_k(*op_v) == Some((32, 46))
+                    && let (Some(ka), Some(kb), Some(kc)) =
+                        (self.float_k(*a), self.float_k(*b), self.float_k(*c))
+                    && ka.is_finite()
+                    && kb.is_finite()
+                    && kc.is_finite()
+                {
+                    let res = ka.mul_add(kb, kc);
+                    if res != 0.0
+                        || ((ka.is_sign_negative() ^ kb.is_sign_negative())
+                            == kc.is_sign_negative())
+                    {
+                        return Some(self.f32(res.to_bits()));
+                    }
+                }
                 if name == "dx.op.binary.i32"
                     && let [op_v, a, b] = args.as_slice()
                     && let Some((32, op_code)) = self.int_k(*op_v)
@@ -2282,39 +2488,57 @@ impl Module {
         uni
     }
 
-    /// Eliminates `dx.op.waveReadLaneFirst.*(v)` when `v` is provably wave-uniform.
+    /// Eliminates `dx.op.waveReadLaneFirst.*(v)` when `v` is provably wave-uniform,
+    /// and clears `nonUniformIndex` on `dx.op.createHandleFromHeap` when its index is
+    /// provably wave-uniform.
     fn fold_uniform_wave_reads(&mut self) -> bool {
         let uni = self.wave_uniform_set();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
-        let mut any = false;
+        let mut clear_nu: Vec<usize> = Vec::new();
+        let mut any_repl = false;
+        let is_u = |v: V| match v {
+            V::Const(_) | V::Global(_) | V::Func(_) => true,
+            V::Inst(u) => uni[u as usize],
+        };
         for (id, inst) in self.insts.iter().enumerate() {
-            if let Op::Call(f, args) = &inst.op
-                && self.funcs[*f as usize]
-                    .name
-                    .starts_with("dx.op.waveReadLaneFirst.")
-                && args.first().is_some_and(|&op| self.int_k(op) == Some((32, 118)))
-                && let Some(&arg) = args.get(1)
-            {
-                let is_u = match arg {
-                    V::Const(_) => true,
-                    V::Inst(u) => uni[u as usize],
-                    _ => false,
-                };
-                if is_u {
+            if let Op::Call(f, args) = &inst.op {
+                let name = self.funcs[*f as usize].name.as_str();
+                if name.starts_with("dx.op.waveReadLaneFirst.")
+                    && args.first().is_some_and(|&op| self.int_k(op) == Some((32, 118)))
+                    && let Some(&arg) = args.get(1)
+                    && is_u(arg)
+                {
                     repl[id] = Some(arg);
-                    any = true;
+                    any_repl = true;
+                } else if name == "dx.op.createHandleFromHeap"
+                    && let Some(&idx) = args.get(1)
+                    && let Some(&nu) = args.get(3)
+                    && self.int_k(nu) == Some((1, 1))
+                    && is_u(idx)
+                {
+                    clear_nu.push(id);
                 }
             }
         }
-        if !any {
+        if !any_repl && clear_nu.is_empty() {
             return false;
         }
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, |v| resolve(&repl, v));
+        if !clear_nu.is_empty() {
+            let f_false = self.bool(false);
+            for id in clear_nu {
+                if let Op::Call(_, ref mut args) = self.insts[id].op {
+                    args[3] = f_false;
+                }
+            }
         }
-        for blk in &mut self.blocks {
-            if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+        if any_repl {
+            for inst in &mut self.insts {
+                map_operands(&mut inst.op, |v| resolve(&repl, v));
+            }
+            for blk in &mut self.blocks {
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
             }
         }
         true
@@ -5644,5 +5868,179 @@ mod tests {
         m.optimise(ALL);
         let reached = m.reached();
         assert!(!reached[hdr], "empty waterfall spinloop should collapse");
+    }
+
+    #[test]
+    fn folds_add_sub_shift_mask_bfrev_float_ops_and_uniform_heap_nu() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let r_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let cbuf_ty = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k4 = m.i32(4);
+        let k8 = m.i32(8);
+        let k16 = m.i32(16);
+        let k255 = m.i32(255);
+        let k65535 = m.i32(65535);
+        let k17336 = m.i32(17336);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+
+        let tid = m.emit_dx_op(
+            entry,
+            "threadId.i32",
+            Attr::ReadNone,
+            i32t,
+            93,
+            &[k0],
+        );
+        // (tid + 17336) - 17336 -> tid
+        let add_k = m.bin(entry, Bin::Add, tid, k17336);
+        let cancel_k = m.bin(entry, Bin::Sub, add_k, k17336);
+        // zext(tid < 10) + (tid & 255) <= 256 -> ((x << 16) >> 16) -> x
+        let cmp = m.cmp(entry, pred::IULT, cancel_k, k8);
+        let z = m.cast(entry, Cast::ZExt, cmp, i32t);
+        let lo = m.bin(entry, Bin::And, cancel_k, k255);
+        let sum_bounded = m.bin(entry, Bin::Add, z, lo);
+        let shl16 = m.bin(entry, Bin::Shl, sum_bounded, k16);
+        let lshr16 = m.bin(entry, Bin::LShr, shl16, k16);
+        // ((tid << 16) >> 16) & 65535 -> tid & 65535
+        let shl_u = m.bin(entry, Bin::Shl, tid, k16);
+        let lshr_u = m.bin(entry, Bin::LShr, shl_u, k16);
+        let masked = m.bin(entry, Bin::And, lshr_u, k65535);
+        // Bfrev(1) -> 0x80000000
+        let bfrev = m.emit_dx_op(entry, "unary.i32", Attr::ReadNone, i32t, 30, &[k1]);
+
+        // FMax / FMin / FMad
+        let f1 = m.f32(1.0f32.to_bits());
+        let f2 = m.f32(2.0f32.to_bits());
+        let f3 = m.f32(3.0f32.to_bits());
+        let fmax_const = m.emit_dx_op(entry, "binary.f32", Attr::ReadNone, f32t, 35, &[f1, f2]);
+        let fmad_const =
+            m.emit_dx_op(entry, "tertiary.f32", Attr::ReadNone, f32t, 46, &[f2, f3, fmax_const]);
+        let f_in = m.cast(entry, Cast::SiToFp, tid, f32t);
+        let fmax1 = m.emit_dx_op(entry, "binary.f32", Attr::ReadNone, f32t, 35, &[f_in, f1]);
+        let fmax2 = m.emit_dx_op(entry, "binary.f32", Attr::ReadNone, f32t, 35, &[fmax1, f2]);
+        let fmin1 = m.emit_dx_op(entry, "binary.f32", Attr::ReadNone, f32t, 36, &[fmax2, fmad_const]);
+        let fmin2 = m.emit_dx_op(entry, "binary.f32", Attr::ReadNone, f32t, 36, &[fmin1, fmad_const]);
+        let f_bits = m.cast(entry, Cast::Bitcast, fmin2, i32t);
+
+        // Uniform heap handle with nonUniformIndex = true -> cleared to false
+        let cbuf_h = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            h_ty,
+            218,
+            &[k0, bfalse, bfalse],
+        );
+        let cb_load = m.emit_dx_op(
+            entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            cbuf_ty,
+            59,
+            &[cbuf_h, k0],
+        );
+        let cb_w = m.extract(entry, cb_load, 0);
+        let cb_idx = m.bin(entry, Bin::Add, cb_w, k4);
+        let nu_h = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            h_ty,
+            218,
+            &[cb_idx, bfalse, btrue],
+        );
+        let ann = m.emit_dx_op(
+            entry,
+            "annotateHandle",
+            Attr::ReadNone,
+            h_ty,
+            216,
+            &[nu_h, k0],
+        );
+        let mask1 = m.i8(1);
+        let buf = m.emit_dx_op(
+            entry,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            r_ty,
+            139,
+            &[ann, lshr16, k0, mask1, k4],
+        );
+        let bw = m.extract(entry, buf, 0);
+
+        let a1 = m.bin(entry, Bin::Add, bw, masked);
+        let a2 = m.bin(entry, Bin::Add, a1, bfrev);
+        let a3 = m.bin(entry, Bin::Add, a2, f_bits);
+        let _w = m.call(entry, writes, vec![a3, k0]);
+        m.terminate(entry, Term::Ret);
+        let _ = i1t;
+
+        m.optimise(ALL);
+
+        let mut heap_calls = 0usize;
+        let mut heap_nu_true = 0usize;
+        let mut shl_count = 0usize;
+        let mut lshr_count = 0usize;
+        let mut bfrev_count = 0usize;
+        let mut fmax_count = 0usize;
+        let mut fmin_count = 0usize;
+        let mut fmad_count = 0usize;
+        let mut has_80000000 = false;
+        let mut has_17336 = false;
+        for &id in &m.blocks[entry].body {
+            match &m.insts[id as usize].op {
+                Op::Bin(Bin::Shl, _, _) => shl_count += 1,
+                Op::Bin(Bin::LShr, _, _) => lshr_count += 1,
+                Op::Bin(Bin::Add, _, k) | Op::Bin(Bin::Sub, _, k) => {
+                    if m.int_k(*k) == Some((32, 0x8000_0000)) {
+                        has_80000000 = true;
+                    }
+                    if m.int_k(*k) == Some((32, 17336)) {
+                        has_17336 = true;
+                    }
+                }
+                Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
+                    "dx.op.createHandleFromHeap" => {
+                        heap_calls += 1;
+                        if args.get(3).is_some_and(|&nu| m.int_k(nu) == Some((1, 1))) {
+                            heap_nu_true += 1;
+                        }
+                    }
+                    "dx.op.unary.i32" => bfrev_count += 1,
+                    "dx.op.binary.f32" => {
+                        if m.int_k(args[0]) == Some((32, 35)) {
+                            fmax_count += 1;
+                        } else if m.int_k(args[0]) == Some((32, 36)) {
+                            fmin_count += 1;
+                        }
+                    }
+                    "dx.op.tertiary.f32" => fmad_count += 1,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        assert!(!has_17336, "17336 add/sub pair should cancel");
+        assert_eq!(shl_count, 0, "both shl(16) should fold away");
+        assert_eq!(lshr_count, 0, "both lshr(16) should fold away");
+        assert_eq!(bfrev_count, 0, "Bfrev(1) should constant fold");
+        assert!(has_80000000, "folded Bfrev(1) constant 0x80000000 should be used");
+        assert_eq!(fmax_count, 1, "nested FMax should collapse to one");
+        assert_eq!(fmin_count, 1, "redundant FMin should collapse to one");
+        assert_eq!(fmad_count, 0, "constant FMad should fold");
+        assert!(heap_calls >= 1);
+        assert_eq!(heap_nu_true, 0, "wave-uniform heap handle should clear nonUniformIndex");
     }
 }

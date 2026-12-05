@@ -1048,7 +1048,10 @@ fn emit_program(
     if !loops_wave(native) || !st.host_wide.is_empty() {
         return first;
     }
-    let loops = lower::loop_branches(p, st);
+    let mut loops = lower::loop_branches(p, st);
+    for &(b, _) in &res.waterfall.compares {
+        loops.remove(&b);
+    }
     if loops.is_empty() {
         return first;
     }

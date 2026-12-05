@@ -2042,7 +2042,13 @@ impl<'a> Tracer<'a> {
             return Err(SELECT);
         }
         let reach = (lanes.reach[b], true);
-        let meet = |conditions: &[(Bool, bool)]| self.meet(lanes, conditions);
+        let meet = |conditions: &[(Bool, bool)]| {
+            let local: Vec<_> = conditions.iter().copied().filter(|&c| c != reach).collect();
+            if !local.is_empty() && !self.meet(lanes, &local) {
+                return false;
+            }
+            self.meet(lanes, conditions)
+        };
         let mut out = Waterfall::default();
         let mut required = vec![(remaining, true)];
         for (i, inst) in block.insts[..access].iter().enumerate() {
@@ -4152,5 +4158,33 @@ pub(crate) mod tests {
             "guarded join should resolve the immediate sampler from the live arm: {:?}",
             r.descriptors
         );
+    }
+
+    #[test]
+    fn cmpx_waterfall_survives_without_skips() {
+        let mut words = cmpx_waterfall(true, true);
+        let loop_entry = word_at(&words, 0xBE96_047E);
+        let restore = word_at(&words, 0xBEFE_0414);
+        let delta = u32::try_from(restore - loop_entry).unwrap() as u16;
+        words.splice(
+            loop_entry..loop_entry,
+            [
+                0x7D8A_0080,                         // v_cmp_ne_u32 vcc, 0, v0
+                0xBE9E_246A,                         // s_and_saveexec_b64 s[30:31], vcc
+                0xBF88_0000 | u32::from(delta),      // s_cbranch_execz -> restore
+            ],
+        );
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 256).unwrap();
+        let deep = crate::ir::without_skips(&p, true).expect("skip should be removed");
+        let r = track(
+            &deep,
+            &[param(Table, 0, 1), param(Table, 1, 1)],
+            HwStage::Cs,
+            lanes(&deep).as_ref(),
+        )
+        .unwrap();
+        assert_eq!(r.waterfall.compares.len(), 4);
+        assert_eq!(r.waterfall.reads.len(), 8);
     }
 }

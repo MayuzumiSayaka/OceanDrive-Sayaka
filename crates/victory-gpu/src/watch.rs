@@ -1267,7 +1267,9 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: impl FnOnce() -> u64) -> bool {
+pub(crate) fn nothing_new(
+    start: usize, end: usize, base: usize, copied: &[u64], all_taken: bool, ranged: impl FnOnce() -> u64,
+) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1282,11 +1284,11 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    pages_current(&j, first, last, taken, ranged())
+    pages_current(&j, first, last, taken, ranged(), all_taken)
 }
 
-fn pages_current(j: &Journal, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
-    if !(ranged != 0 || taken.iter().all(|&at| at != 0)) {
+fn pages_current(j: &Journal, first: usize, last: usize, taken: &[u64], ranged: u64, all_taken: bool) -> bool {
+    if !(ranged != 0 || all_taken || taken.iter().all(|&at| at != 0)) {
         return false;
     }
     if last.saturating_sub(first) <= 4 {
@@ -1320,7 +1322,7 @@ impl Freshness {
     /// callback must never wait while this guard is held.
     /// Unknown write coverage is distinct from a known stale copy.
     pub(crate) fn current(
-        &self, start: usize, end: usize, base: usize, copied: &[u64], ranged: impl FnOnce() -> u64,
+        &self, start: usize, end: usize, base: usize, copied: &[u64], all_taken: bool, ranged: impl FnOnce() -> u64,
     ) -> Option<bool> {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         if !self.0.ahead.covers(first, last) && !published(start, end) {
@@ -1329,7 +1331,7 @@ impl Freshness {
         let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
             return Some(false);
         };
-        Some(pages_current(&self.0, first, last, taken, ranged()))
+        Some(pages_current(&self.0, first, last, taken, ranged(), all_taken))
     }
 }
 
@@ -5237,11 +5239,11 @@ mod tests {
                 taken
             };
             assert!(!published(source, source + 16));
-            assert!(nothing_new(source, source + 16, source / PAGE, &[taken], || taken));
+            assert!(nothing_new(source, source + 16, source / PAGE, &[taken], taken != 0, || taken));
             let writing = kernel_writing(destination, 1);
             (destination as *mut u8).write_volatile(31);
             drop(writing);
-            assert!(!nothing_new(source, source + 16, source / PAGE, &[taken], || taken), "an unknown write cannot retain the earlier ahead proof");
+            assert!(!nothing_new(source, source + 16, source / PAGE, &[taken], taken != 0, || taken), "an unknown write cannot retain the earlier ahead proof");
             ask_once_end();
             REST_IN_TEST.set(std::time::Duration::ZERO);
             for view in [a, b] {

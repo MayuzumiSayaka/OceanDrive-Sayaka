@@ -12890,56 +12890,70 @@ impl Batch {
         let mut stale = Vec::new();
         if batched && all >= 8 {
             if all > 512 && wide_refresh() {
-                let taken = std::sync::Arc::new(std::mem::take(spans));
-                let results = std::sync::Arc::new(
-                    (0..all)
-                        .map(|_| std::sync::atomic::AtomicU8::new(0))
-                        .collect::<Vec<_>>(),
-                );
-                let batches = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let hits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let taken_w = taken.clone();
-                let results_w = results.clone();
-                let batches_w = batches.clone();
-                let hits_w = hits.clone();
-                crate::shadow::wide_each(all.div_ceil(256), move |chunk_idx| {
-                    let Some(journal) = crate::watch::try_freshness() else { return };
-                    batches_w.fetch_add(1, Ordering::Relaxed);
-                    let start = chunk_idx * 256;
-                    let end = (start + 256).min(taken_w.len());
-                    let mut local_hits = 0u64;
-                    for i in start..end {
-                        let (shadow, from, to) = &taken_w[i];
-                        let code = match shadow.fresh_in_journal(*from, *to - *from, &journal, true) {
-                            None => 0,
-                            Some(false) => 1,
-                            Some(true) => {
-                                local_hits += 1;
-                                2
-                            }
+                thread_local! {
+                    static RESULTS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                RESULTS.with_borrow_mut(|results| {
+                    results.clear();
+                    results.resize(all, 0);
+                    let spans_ptr = spans.as_ptr() as usize;
+                    let results_ptr = results.as_mut_ptr() as usize;
+                    let batches = AtomicU64::new(0);
+                    let hits = AtomicU64::new(0);
+                    let batches_ptr = std::ptr::from_ref(&batches) as usize;
+                    let hits_ptr = std::ptr::from_ref(&hits) as usize;
+                    crate::shadow::wide_each(all.div_ceil(256), move |chunk_idx| {
+                        let Some(journal) = crate::watch::try_freshness() else { return };
+                        let start = chunk_idx * 256;
+                        let end = (start + 256).min(all);
+                        // SAFETY: `wide_each` joins all workers before `spans`, `results`, `batches`,
+                        // or `hits` leave scope, and each `chunk_idx` writes disjoint `start..end`.
+                        let (slice, out, batches_ref, hits_ref) = unsafe {
+                            (
+                                std::slice::from_raw_parts(
+                                    spans_ptr as *const (std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+                                    all,
+                                ),
+                                results_ptr as *mut u8,
+                                &*(batches_ptr as *const AtomicU64),
+                                &*(hits_ptr as *const AtomicU64),
+                            )
                         };
-                        results_w[i].store(code, Ordering::Relaxed);
-                    }
-                    if local_hits != 0 {
-                        hits_w.fetch_add(local_hits, Ordering::Relaxed);
-                    }
-                });
-                *spans = std::sync::Arc::try_unwrap(taken).unwrap_or_else(|a| (*a).clone());
-                JOURNAL_BATCH_STATS[0].fetch_add(batches.load(Ordering::Relaxed), Ordering::Relaxed);
-                JOURNAL_BATCH_STATS[1].fetch_add(hits.load(Ordering::Relaxed), Ordering::Relaxed);
-                let (mut next, mut kept) = (0, 0);
-                spans.retain(|_| {
-                    let code = results[next].load(Ordering::Relaxed);
-                    next += 1;
-                    if code == 2 {
-                        return false;
-                    }
-                    if code == 1 {
-                        if stale.is_empty() { stale.resize(all.div_ceil(64), 0); }
-                        stale[kept / 64] |= 1 << (kept % 64);
-                    }
-                    kept += 1;
-                    true
+                        batches_ref.fetch_add(1, Ordering::Relaxed);
+                        let mut local_hits = 0u64;
+                        for i in start..end {
+                            let (shadow, from, to) = &slice[i];
+                            let code = match shadow.fresh_in_journal(*from, *to - *from, &journal, true) {
+                                None => 0,
+                                Some(false) => 1,
+                                Some(true) => {
+                                    local_hits += 1;
+                                    2
+                                }
+                            };
+                            // SAFETY: `i` is in `start..end` within `results`'s `all` bytes.
+                            unsafe { *out.add(i) = code };
+                        }
+                        if local_hits != 0 {
+                            hits_ref.fetch_add(local_hits, Ordering::Relaxed);
+                        }
+                    });
+                    JOURNAL_BATCH_STATS[0].fetch_add(batches.load(Ordering::Relaxed), Ordering::Relaxed);
+                    JOURNAL_BATCH_STATS[1].fetch_add(hits.load(Ordering::Relaxed), Ordering::Relaxed);
+                    let (mut next, mut kept) = (0, 0);
+                    spans.retain(|_| {
+                        let code = results[next];
+                        next += 1;
+                        if code == 2 {
+                            return false;
+                        }
+                        if code == 1 {
+                            if stale.is_empty() { stale.resize(all.div_ceil(64), 0); }
+                            stale[kept / 64] |= 1 << (kept % 64);
+                        }
+                        kept += 1;
+                        true
+                    });
                 });
             } else {
                 let mut small = [None; 512];

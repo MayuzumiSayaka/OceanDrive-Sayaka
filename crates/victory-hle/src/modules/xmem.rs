@@ -1139,9 +1139,23 @@ struct Physical {
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
     holes: HashMap<usize, usize>,
+    /// Incremented whenever `views` changes so pre-lock inspections can detect
+    /// concurrent edits without holding `title_memory_remapping()`.
+    epoch: u64,
 }
 
 impl Physical {
+    /// Whether any mapped view overlaps `[base, base + len)`.
+    fn has_views_in(&self, base: usize, len: usize) -> bool {
+        let Some(end) = base.checked_add(len).filter(|&e| e > base) else {
+            return false;
+        };
+        self.views
+            .range(..=base)
+            .next_back()
+            .is_some_and(|(at, (size, _))| *at + size > base)
+            || self.views.range(base + 1..end).next().is_some()
+    }
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -2565,6 +2579,29 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let lazy = lazy.then_some(Soft::NotedCopies);
     let _busy = Busy::begin();
+    // Validate `from` and whether `to` has views before taking the global
+    // `title_memory_remapping()` write lock so no-op aliases avoid blocking GPU
+    // readers/refreshers. Lock order invariant: drop `physical()` before taking
+    // `title_memory_remapping()`.
+    let self_overlap = to < from.saturating_add(len) && from < to.saturating_add(len);
+    let pre = if !self_overlap {
+        let p = physical();
+        let has_to = p.has_views_in(to, len);
+        if from == 0 {
+            if !has_to {
+                return true;
+            }
+            None
+        } else {
+            let result = p.alias_source_runs(from, len.div_ceil(PAGE));
+            if !has_to && result.0.is_empty() {
+                return result.1;
+            }
+            Some((p.epoch, result))
+        }
+    } else {
+        None
+    };
     // As in `XMemMapPhysicalPages`: no read in place meets the gap (taken
     // before the views, as there).
     let _changing = victory_gpu::title_memory_remapping();
@@ -2575,7 +2612,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     }
     // A range mapped onto itself (shifted) is looked up page by page as it
     // changes, as before.
-    if to < from + len && from < to + len {
+    if self_overlap {
         for k in (0..len).step_by(PAGE) {
             let Some(slice) = physical.slice_at(from + k) else {
                 return false;
@@ -2588,7 +2625,10 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     }
     // The pages to show, up to the first that is not mapped physical
     // memory (those before it are mapped all the same, as before).
-    let (runs, found) = physical.alias_source_runs(from, len.div_ceil(PAGE));
+    let (runs, found) = match pre {
+        Some((epoch, result)) if physical.epoch == epoch => result,
+        _ => physical.alias_source_runs(from, len.div_ceil(PAGE)),
+    };
     if super::dstorage::stream_log::on() {
         let pages: usize = runs.iter().map(|(_, pages)| pages).sum();
         MAPPING[15].fetch_add(pages as u64, Ordering::Relaxed);
@@ -2975,6 +3015,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match there {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
+                    physical.epoch = physical.epoch.wrapping_add(1);
                     shown_mut().forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
@@ -3024,6 +3065,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     victory_gpu::stream_retire::next_alloc_id(),
                 );
                 physical.views.insert(op.at, (PAGE, slice));
+                physical.epoch = physical.epoch.wrapping_add(1);
             }
             None if op.had && done => {
                 physical.holes.insert(op.at, PAGE);
@@ -3182,6 +3224,7 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
         victory_gpu::stream_retire::next_alloc_id(),
     );
     physical.views.insert(base, (len, slice));
+    physical.epoch = physical.epoch.wrapping_add(1);
     true
 }
 
@@ -3341,6 +3384,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        physical.epoch = physical.epoch.wrapping_add(1);
         shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
@@ -3748,6 +3792,7 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
         });
     }
     physical.views.insert(base, (len, slice));
+    physical.epoch = physical.epoch.wrapping_add(1);
     if let Some(who) = who {
         count(Soft::Noted, 1);
         count(who, 1);
@@ -4396,6 +4441,7 @@ fn split_lazy_prefix(physical: &mut Physical, base: usize, size: usize, slice: &
     }
     physical.views.insert(base, (prefix, slice.clone()));
     physical.views.insert(base + prefix, (size - prefix, suffix));
+    physical.epoch = physical.epoch.wrapping_add(1);
     true
 }
 

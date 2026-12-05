@@ -1024,20 +1024,29 @@ fn query_and_note(ranges: &[(usize, usize)], insert_ahead: bool) {
         return;
     }
     alone.sort_unstable();
-    let _held = Askings::hold_or_all(merged(alone.clone()));
-    // Group overlapping or adjacent 64 KiB page spans so a single `GetWriteWatch`
-    // call covers the contiguous run, keeping per-subrange fallback if the run
+    // Group nearby 64 KiB page spans so a single `GetWriteWatch` call covers
+    // small gaps too, keeping per-subrange fallback if the bridged span
     // crosses separate `VirtualAlloc` allocations.
+    const REST_GAP_PAGES: usize = 8; // 512 KiB
+    const REST_MAX_PAGES: usize = 1 << 14; // 1 GiB
     let mut runs: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(alone.len());
     for (idx, &(first, last)) in alone.iter().enumerate() {
         match runs.last_mut() {
-            Some((_, run_last, _, end_idx)) if first <= *run_last => {
+            Some((run_first, run_last, _, end_idx))
+                if first <= *run_last + REST_GAP_PAGES
+                    && last.max(*run_last) - *run_first <= REST_MAX_PAGES =>
+            {
                 *run_last = (*run_last).max(last);
                 *end_idx = idx + 1;
             }
             _ => runs.push((first, last, idx, idx + 1)),
         }
     }
+    let _held = Askings::hold_or_all(merged(
+        runs.iter()
+            .map(|&(run_first, run_last, _, _)| (run_first, run_last))
+            .collect(),
+    ));
     let mut written = Vec::new();
     for (run_first, run_last, start_idx, end_idx) in runs {
         if insert_ahead && ahead.covers(run_first, run_last) {

@@ -38,6 +38,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
+use super::super::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -297,9 +298,16 @@ impl Module {
                 } else {
                     let sync_break = match &self.insts[inst_idx as usize].op {
                         Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-                        Op::Call(f, _) => {
-                            self.funcs[*f as usize].name == "dx.op.barrier"
-                                || matches!(effects[*f as usize], Effect::Reads | Effect::Writes)
+                        Op::Call(..) => {
+                            let name = match &self.insts[inst_idx as usize].op {
+                                Op::Call(f, _) => &self.funcs[*f as usize].name,
+                                _ => "",
+                            };
+                            name == "dx.op.barrier"
+                                || matches!(
+                                    self.class(&effects, inst_idx),
+                                    Effect::Reads | Effect::Writes
+                                )
                         }
                         _ => false,
                     };
@@ -791,7 +799,13 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.is_host_table_read(i) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -850,7 +864,9 @@ impl Module {
         entry
     }
 
-    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+    /// For a raw-buffer SRV `dx.op.rawBufferLoad.*` (`ResourceProperties` kind
+    /// `11`), returns `(func, args, source_handle)` from `annotateHandle`.
+    fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V], V)> {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
         };
@@ -875,10 +891,50 @@ impl Module {
         let Const::Aggregate(words) = &self.consts[props as usize].1 else {
             return None;
         };
-        // RawBuffer SRV, no UAV/coherent/ROV flags. Handle, offset, mask
-        // and alignment must all be identical to the dominating operation.
+        // RawBuffer SRV, no UAV/coherent/ROV flags.
+        let src = *a.get(1)?;
         (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
-            .then(|| Key::BufferRead(region, *f, args.clone()))
+            .then_some((*f, args.as_slice(), src))
+    }
+
+    /// Host-populated read-only root SRV tables (`SLOT_STRIDES`,
+    /// `SLOT_TABLE_STRIDES`, `SLOT_MEMORY`) in [`ROOT_CBV_SPACE`] are never
+    /// written or aliased by shaders, so reads from them are pure.
+    fn is_host_table_read(&self, i: u32) -> bool {
+        let Some((_, _, V::Inst(create))) = self.raw_srv_load(i) else {
+            return false;
+        };
+        let Op::Call(f, args) = &self.insts[create as usize].op else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.createHandleFromBinding" {
+            return false;
+        }
+        let Some(V::Const(bind)) = args.get(1) else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[*bind as usize].1 else {
+            return false;
+        };
+        let [lower, upper, space, kind] = fields.as_slice() else {
+            return false;
+        };
+        let Some((32, slot)) = self.int_k(V::Const(*lower)) else {
+            return false;
+        };
+        let Ok(slot_u8) = u8::try_from(slot) else {
+            return false;
+        };
+        self.int_k(V::Const(*upper)) == Some((32, slot))
+            && self.int_k(V::Const(*space)) == Some((32, u64::from(ROOT_CBV_SPACE)))
+            && self.int_k(V::Const(*kind)) == Some((8, 0))
+            && matches!(slot_u8, SLOT_STRIDES | SLOT_TABLE_STRIDES | SLOT_MEMORY)
+    }
+
+    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+        let (f, args, _) = self.raw_srv_load(i)?;
+        // Handle, offset, mask and alignment must all match the dominating load.
+        Some(Key::BufferRead(region, f, args.to_vec()))
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
@@ -1871,6 +1927,72 @@ mod tests {
             assert_eq!(
                 stores(&m, join),
                 [vec![first, if same { first } else { second }]]
+            );
+        }
+    }
+
+    #[test]
+    fn host_table_raw_srv_reads_are_reused_across_writes_and_back_edges() {
+        for (slot, space, expected_pure) in [
+            (u32::from(SLOT_STRIDES), ROOT_CBV_SPACE, true),
+            (u32::from(SLOT_TABLE_STRIDES), ROOT_CBV_SPACE, true),
+            (u32::from(SLOT_MEMORY), ROOT_CBV_SPACE, true),
+            (u32::from(SLOT_STRIDES), 0, false),
+            (10, ROOT_CBV_SPACE, false),
+        ] {
+            let Diamond {
+                k: Kit {
+                    mut m, b, writes, ..
+                },
+                then,
+                join,
+                x,
+                y,
+                c,
+                ..
+            } = diamond();
+            let i8t = m.int(8);
+            let i1t = m.int(1);
+            let i32t = m.int(32);
+            let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+            let create = m.function(
+                "dx.op.createHandleFromBinding",
+                create_ty,
+                Some(Attr::ReadNone),
+                false,
+            );
+            let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+            let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+            let load_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+
+            let slot_c = m.i32(slot);
+            let space_c = m.i32(space);
+            let srv_kind = m.i8(0);
+            let bind = m.aggregate(bind_ty, &[slot_c, slot_c, space_c, srv_kind]);
+            let zero = m.i32(0);
+            let eleven = m.i32(11);
+            let props = m.aggregate(props_ty, &[eleven, zero]);
+            let op_create = m.i32(217);
+            let op_ann = m.i32(216);
+            let op_load = m.i32(139);
+            let non_unif = m.bool(false);
+
+            let raw_h = m.call(b, create, vec![op_create, bind, slot_c, non_unif]);
+            let h = m.call(b, annotate, vec![op_ann, raw_h, props]);
+            let first = m.call(b, load, vec![op_load, h, x]);
+            let tail = m.new_block();
+            m.terminate(join, Term::CondBr(c, then, tail));
+            m.terminate(tail, Term::Ret);
+            m.call(then, writes, vec![y, x]);
+            let second = m.call(join, load, vec![op_load, h, x]);
+            m.call(join, writes, vec![first, second]);
+            m.optimise(REUSE);
+            assert_eq!(
+                stores(&m, join),
+                [vec![first, if expected_pure { first } else { second }]]
             );
         }
     }

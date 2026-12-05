@@ -2649,6 +2649,13 @@ impl Module {
     /// Computes which SSA values are guaranteed wave-uniform across all active lanes.
     fn wave_uniform_set(&self) -> Vec<bool> {
         let mut uni = vec![false; self.insts.len()];
+        let tree = (!self.blocks.is_empty()).then(|| self.dominator_tree());
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+        }
         let op_uniform = |id: u32, uni: &[bool]| -> bool {
             let is_u = |v: V| match v {
                 V::Const(_) | V::Global(_) | V::Func(_) => true,
@@ -2658,7 +2665,54 @@ impl Module {
                 Op::Bin(_, a, b) | Op::Cmp(_, a, b) => is_u(*a) && is_u(*b),
                 Op::Cast(_, v) | Op::Extract(v, _) => is_u(*v),
                 Op::Select(c, t, f) => is_u(*c) && is_u(*t) && is_u(*f),
-                Op::Phi(_) => false,
+                Op::Phi(incoming) => {
+                    let Some(ref tree) = tree else {
+                        return false;
+                    };
+                    let b = def_block[id as usize];
+                    if b == usize::MAX || b == 0 || tree.idom[b] == usize::MAX {
+                        return false;
+                    }
+                    if !incoming.iter().all(|&(v, _)| is_u(v)) {
+                        return false;
+                    }
+                    let mut visited = vec![false; self.blocks.len()];
+                    let mut stack = Vec::new();
+                    for &(_, pred) in incoming {
+                        if pred >= self.blocks.len() || tree.idom[pred] == usize::MAX {
+                            return false;
+                        }
+                        let stop = if Self::dominates(&tree.idom, b, pred) {
+                            b
+                        } else {
+                            tree.idom[b]
+                        };
+                        visited.fill(false);
+                        stack.clear();
+                        stack.push(pred);
+                        visited[pred] = true;
+                        while let Some(x) = stack.pop() {
+                            if let Some(Term::CondBr(c, _, _)) = self.blocks[x].term
+                                && !is_u(c)
+                            {
+                                return false;
+                            }
+                            if x == stop {
+                                continue;
+                            }
+                            if x == 0 {
+                                return false;
+                            }
+                            for &p in &tree.preds[x] {
+                                if !visited[p] {
+                                    visited[p] = true;
+                                    stack.push(p);
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
                 Op::Call(f, args) => {
                     let name = self.funcs[*f as usize].name.as_str();
                     let short = name.strip_prefix("dx.op.").unwrap_or(name);
@@ -2681,6 +2735,16 @@ impl Module {
                         args.get(1).is_some_and(|&h| is_u(h))
                     } else if short.starts_with("waveReadLaneAt.") {
                         args.get(2).is_some_and(|&lane| is_u(lane))
+                    } else if short.starts_with("rawBufferLoad.") {
+                        self.raw_srv_load(id).is_some()
+                            && args.get(1).is_some_and(|&h| is_u(h))
+                            && args.get(2).is_some_and(|&idx| is_u(idx))
+                            && args.get(3).is_none_or(|&off| {
+                                matches!(
+                                    off,
+                                    V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
+                                ) || is_u(off)
+                            })
                     } else if short.starts_with("unary.")
                         || short.starts_with("unaryBits.")
                         || short.starts_with("binary.")
@@ -2704,6 +2768,7 @@ impl Module {
                     | Op::Cast(..)
                     | Op::Extract(..)
                     | Op::Select(..)
+                    | Op::Phi(..)
                     | Op::Call(..)
             ) {
                 uni[id as usize] = true;
@@ -6433,5 +6498,96 @@ mod tests {
         });
         crate::emit::lower::TEST_HOST_WAVE.set(before);
         result.unwrap();
+    }
+
+    #[test]
+    fn wave_uniform_tracks_srv_loads_and_uniform_phis_and_rejects_divergent_phis() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let r_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let i8t = m.int(8);
+        let k8_0 = m.i8(0);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k11 = m.i32(11);
+        let u_undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let k4 = m.i32(4);
+        let k32 = m.i32(32);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+        let props = m.aggregate(props_ty, &[k11, k0]);
+        let bind = m.aggregate(bind_ty, &[k0, k0, k0, k8_0]);
+
+        let gid = m.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let srv_b = m.emit_dx_op(entry, "createHandleFromBinding", Attr::ReadNone, h_ty, 217, &[bind, k0, bfalse]);
+        let srv_h = m.emit_dx_op(entry, "annotateHandle", Attr::ReadNone, h_ty, 216, &[srv_b, props]);
+
+        // Uniform diamond: uniform groupId branch + uniform SRV rawBufferLoad -> Phi -> uniform heap index.
+        let uni_c = m.cmp(entry, pred::NE, gid, k0);
+        let u_left = m.new_block();
+        let u_right = m.new_block();
+        let u_join = m.new_block();
+        m.terminate(entry, Term::CondBr(uni_c, u_left, u_right));
+
+        let off_l = m.bin(u_left, Bin::Shl, gid, k4);
+        let load_l = m.emit_dx_op(u_left, "rawBufferLoad.i32", Attr::ReadOnly, r_ty, 139, &[srv_h, off_l, u_undef, mask1, k4]);
+        let val_l = m.extract(u_left, load_l, 0);
+        m.terminate(u_left, Term::Br(u_join));
+
+        let load_r = m.emit_dx_op(u_right, "rawBufferLoad.i32", Attr::ReadOnly, r_ty, 139, &[srv_h, k32, u_undef, mask1, k4]);
+        let val_r = m.extract(u_right, load_r, 0);
+        m.terminate(u_right, Term::Br(u_join));
+
+        let phi_u = m.phi(u_join, i32t);
+        m.set_phi(phi_u, vec![(val_l, u_left), (val_r, u_right)]);
+        let nu_cleared = m.emit_dx_op(u_join, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[phi_u, bfalse, btrue]);
+        let ann_u = m.emit_dx_op(u_join, "annotateHandle", Attr::ReadNone, h_ty, 216, &[nu_cleared, props]);
+        let use_u = m.emit_dx_op(u_join, "rawBufferLoad.i32", Attr::ReadOnly, r_ty, 139, &[ann_u, k0, u_undef, mask1, k4]);
+        let use_u0 = m.extract(u_join, use_u, 0);
+
+        // Divergent diamond: divergent threadId branch joining constant inputs -> Phi must stay non-uniform.
+        let div_c = m.cmp(u_join, pred::NE, tid, k0);
+        let d_left = m.new_block();
+        let d_right = m.new_block();
+        let d_join = m.new_block();
+        m.terminate(u_join, Term::CondBr(div_c, d_left, d_right));
+        m.terminate(d_left, Term::Br(d_join));
+        m.terminate(d_right, Term::Br(d_join));
+
+        let phi_d = m.phi(d_join, i32t);
+        m.set_phi(phi_d, vec![(k0, d_left), (k1, d_right)]);
+        let nu_kept = m.emit_dx_op(d_join, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[phi_d, bfalse, btrue]);
+        let ann_d = m.emit_dx_op(d_join, "annotateHandle", Attr::ReadNone, h_ty, 216, &[nu_kept, props]);
+        let use_d = m.emit_dx_op(d_join, "rawBufferLoad.i32", Attr::ReadOnly, r_ty, 139, &[ann_d, k0, u_undef, mask1, k4]);
+        let use_d0 = m.extract(d_join, use_d, 0);
+        let _w = m.call(d_join, writes, vec![use_u0, use_d0]);
+        m.terminate(d_join, Term::Ret);
+
+        m.optimise(ALL);
+
+        let heap_nu_flag = |b_idx: usize| -> Option<bool> {
+            m.blocks[b_idx].body.iter().find_map(|&id| {
+                if let Op::Call(f, args) = &m.insts[id as usize].op
+                    && m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    && let Some(&nu) = args.get(3)
+                    && let Some((1, v)) = m.int_k(nu)
+                {
+                    return Some(v != 0);
+                }
+                None
+            })
+        };
+        assert_eq!(heap_nu_flag(u_join), Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
+        assert_eq!(heap_nu_flag(d_join), Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
     }
 }

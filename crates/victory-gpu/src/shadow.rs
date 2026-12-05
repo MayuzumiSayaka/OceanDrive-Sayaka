@@ -433,7 +433,7 @@ pub(crate) fn cards() -> bool {
 ///   27-44 ms a frame, and the release build ran gameplay at 21-25 fps
 ///   (2026-11-26, logs coolfox-20261126-134258 / -140021 / -140546).
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
+///   ~13.5–15.2 GiB): `(1, 30% of budget clamped to 2048..=4608)` MiB.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
 ///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
 ///   still leave headroom for textures and render targets.
@@ -447,7 +447,7 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     if budget_mb <= TWELVE_GIB_MB {
         (16, (budget_mb * 18 / 100).clamp(512, 2048))
     } else if budget_mb < TWENTY_GIB_MB {
-        (4, 2048)
+        (1, (budget_mb * 30 / 100).clamp(2048, 4608))
     } else {
         (1, (budget_mb / 4).min(8192))
     }
@@ -8376,11 +8376,11 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
 
-        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
+        // 16 GB tier (> 12 GiB, < 20 GiB): 1 MiB min, 30% of budget clamped to 2048..=4608 MiB.
+        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (1, 3993));
+        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (1, 4300));
+        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (1, 4608));
+        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (1, 4608));
 
         // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
         assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));

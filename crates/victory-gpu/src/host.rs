@@ -1849,6 +1849,10 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    #[cfg(feature = "diagnostics")]
+    prelude_stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    #[cfg(feature = "diagnostics")]
+    prelude_timed: std::sync::atomic::AtomicBool,
 }
 
 /// Whether `Host::new` creates an async D3D12 `COMPUTE` queue alongside the
@@ -3006,6 +3010,67 @@ fn trim_spare_chunks() {
     drop(freed);
 }
 
+#[cfg(feature = "diagnostics")]
+fn make_timestamp_pair(device: &ID3D12Device, count: u32) -> Option<(ID3D12QueryHeap, ID3D12Resource)> {
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    let mut back: Option<ID3D12Resource> = None;
+    let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: u64::from(count) * 8,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    // SAFETY: plain object creation.
+    unsafe {
+        device
+            .CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 },
+                &mut heap,
+            )
+            .ok()?;
+        device
+            .CreateCommittedResource(
+                &readback,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut back,
+            )
+            .ok()?;
+    }
+    Some((heap?, back?))
+}
+
+#[cfg(feature = "diagnostics")]
+fn read_timestamps<const N: usize>(back: &ID3D12Resource) -> Option<[u64; N]> {
+    let mut data = std::ptr::null_mut();
+    let range = D3D12_RANGE { Begin: 0, End: N * 8 };
+    // SAFETY: a read-back buffer whose ResolveQueryData has completed on the GPU.
+    unsafe {
+        if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+            return None;
+        }
+        let mut out = [0u64; N];
+        out.copy_from_slice(std::slice::from_raw_parts(data.cast::<u64>(), N));
+        back.Unmap(0, None);
+        Some(out)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+struct CardStamps {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    sync_active: std::sync::atomic::AtomicBool,
+    check_active: std::sync::atomic::AtomicBool,
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -3040,6 +3105,8 @@ struct CardWork {
     taken: u32,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
+    #[cfg(feature = "diagnostics")]
+    stamps: Option<CardStamps>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
@@ -6611,6 +6678,10 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                prelude_stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                prelude_timed: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -6750,6 +6821,13 @@ impl Host {
                 fetched: None,
                 taken: 0,
                 out: 0,
+                #[cfg(feature = "diagnostics")]
+                stamps: make_timestamp_pair(&self.device, 6).map(|(heap, back)| CardStamps {
+                    heap,
+                    back,
+                    sync_active: std::sync::atomic::AtomicBool::new(false),
+                    check_active: std::sync::atomic::AtomicBool::new(false),
+                }),
             })
         }
     }
@@ -6887,6 +6965,12 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let card_sync_stamps = timing().then(|| work.stamps.as_ref()).flatten();
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(cs) = card_sync_stamps {
+                        list.EndQuery(&cs.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -6926,6 +7010,10 @@ impl Host {
                     }
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(cs) = card_sync_stamps {
+                        list.EndQuery(&cs.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                     }
                     let mut bound_batch: Option<bool> = None;
                     let batch_enabled = card_batch();
@@ -7031,6 +7119,12 @@ impl Host {
                             }
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(cs) = card_sync_stamps {
+                        list.EndQuery(&cs.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+                        list.ResolveQueryData(&cs.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, &cs.back, 0);
+                        cs.sync_active.store(true, Ordering::Release);
+                    }
                     list.Close()?;
                     let _ = mapped(&self.device);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -7114,6 +7208,12 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let card_check_stamps = timing().then(|| work.stamps.as_ref()).flatten();
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(cs) = card_check_stamps {
+                        list.EndQuery(&cs.heap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+                    }
                     // What the submission's shaders wrote, first.
                     let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
                     if narrow_barriers() {
@@ -7155,6 +7255,10 @@ impl Host {
                         for b in &mut uav_barriers {
                             drop(std::mem::ManuallyDrop::take(&mut (*b.Anonymous.UAV).pResource));
                         }
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(cs) = card_check_stamps {
+                        list.EndQuery(&cs.heap, D3D12_QUERY_TYPE_TIMESTAMP, 4);
                     }
                     let differs_gpu = work.differs.0.GetGPUVirtualAddress();
                     if card_batch() {
@@ -7267,6 +7371,12 @@ impl Host {
                             card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(cs) = card_check_stamps {
+                        list.EndQuery(&cs.heap, D3D12_QUERY_TYPE_TIMESTAMP, 5);
+                        list.ResolveQueryData(&cs.heap, D3D12_QUERY_TYPE_TIMESTAMP, 3, 3, &cs.back, 24);
+                        cs.check_active.store(true, Ordering::Release);
                     }
                     list.Close()?;
                     list.cast()
@@ -9191,6 +9301,33 @@ impl Host {
             if timing() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                if i == 0
+                    && let Some(work) = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                    && let Some(cs) = &work.stamps
+                    && cs.sync_active.swap(false, Ordering::AcqRel)
+                    && let Some([t0, t1, t2]) = read_timestamps::<3>(&cs.back)
+                {
+                    let to_ms = |d: u64| d as f64 * 1e3 / frequency.max(1) as f64;
+                    crate::copystat::command_took("layer [card sync copy]", to_ms(t1.saturating_sub(t0)));
+                    crate::copystat::command_took("layer [card sync hash]", to_ms(t2.saturating_sub(t1)));
+                }
+                if runs[i].prelude_timed.swap(false, Ordering::AcqRel)
+                    && let Some((_, back)) = runs[i].prelude_stamps.get().and_then(|s| s.as_ref())
+                    && let Some([t0, t1]) = read_timestamps::<2>(back)
+                {
+                    let ms = t1.saturating_sub(t0) as f64 * 1e3 / frequency.max(1) as f64;
+                    crate::copystat::command_took("layer [prelude]", ms);
+                }
+                if i + 1 == group_ranges.len()
+                    && let Some(work) = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                    && let Some(cs) = &work.stamps
+                    && cs.check_active.swap(false, Ordering::AcqRel)
+                    && let Some([t3, t4, t5]) = read_timestamps::<3>(&cs.back)
+                {
+                    let to_ms = |d: u64| d as f64 * 1e3 / frequency.max(1) as f64;
+                    crate::copystat::command_took("layer [card check barrier]", to_ms(t4.saturating_sub(t3)));
+                    crate::copystat::command_took("layer [card check compare]", to_ms(t5.saturating_sub(t4)));
+                }
                 for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
                     crate::copystat::command_took(&op, ms);
                 }
@@ -9612,42 +9749,7 @@ impl HostList {
             return None;
         }
         self.stamps
-            .get_or_init(|| {
-                let device = &host()?.device;
-                let mut heap: Option<ID3D12QueryHeap> = None;
-                let mut back: Option<ID3D12Resource> = None;
-                let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: u64::from(STAMPS) * 8,
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    ..Default::default()
-                };
-                // SAFETY: plain object creation.
-                unsafe {
-                    device
-                        .CreateQueryHeap(
-                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
-                            &mut heap,
-                        )
-                        .ok()?;
-                    device
-                        .CreateCommittedResource(
-                            &readback,
-                            D3D12_HEAP_FLAG_NONE,
-                            &desc,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            None,
-                            &mut back,
-                        )
-                        .ok()?;
-                }
-                Some((heap?, back?))
-            })
+            .get_or_init(|| make_timestamp_pair(&host()?.device, STAMPS))
             .as_ref()
     }
 
@@ -10566,11 +10668,23 @@ impl HostList {
         let Some((allocator, list)) = held.as_ref() else {
             fail(format_args!("no host list for a state prelude"));
         };
+        #[cfg(feature = "diagnostics")]
+        let prelude_stamps = if timing() && !self.is_compute {
+            self.prelude_stamps
+                .get_or_init(|| make_timestamp_pair(&host()?.device, 2))
+                .as_ref()
+        } else {
+            None
+        };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                #[cfg(feature = "diagnostics")]
+                if let Some((heap, _)) = prelude_stamps {
+                    list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                }
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -10587,6 +10701,12 @@ impl HostList {
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some((heap, back)) = prelude_stamps {
+                    list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, back, 0);
+                    self.prelude_timed.store(true, Ordering::Release);
                 }
                 list.Close()
             })

@@ -190,6 +190,8 @@ pub(super) fn record(host: &crate::host::HostList, up: &Upscale) -> bool {
     ];
 
     host.flush_barriers();
+    #[cfg(feature = "diagnostics")]
+    host.note_op(|| "dispatch [layer native_upscale]".into());
     // SAFETY: open command list, valid descriptors and live textures retained by `host`.
     unsafe {
         gpu.device.CreateShaderResourceView(&src_tex, Some(&srv_desc), srv_cpu);

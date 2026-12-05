@@ -1858,9 +1858,9 @@ impl<'a> Lower<'a> {
                             split_lds = s.lds_dwords > 0 && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
+                                // numbers go through four exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                s.lds_dwords += 4 * group.div_ceil(64);
                             }
                         }
                     }
@@ -2588,8 +2588,8 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo)?;
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi)?;
+            let both = self.exchange_halves_n(self.cur, &[r_lo, r_hi])?;
+            let ((lo0, lo1), (hi0, hi1)) = (both[0], both[1]);
             let c = self.cur;
             let d0 = self
                 .s
@@ -4881,53 +4881,71 @@ impl<'a> Lower<'a> {
     /// with console waves meeting on their own, only where the code is being lowered
     /// (`at` is [`Self::cur`]).
     fn exchange_halves(&mut self, at: usize, mine: V) -> Result<(V, V), Why> {
+        self.exchange_halves_n(at, &[mine]).map(|mut out| out.pop().unwrap())
+    }
+
+    /// Like [`Self::exchange_halves`], exchanging up to two values per half in one meeting pair.
+    fn exchange_halves_n(&mut self, at: usize, mine: &[V]) -> Result<Vec<(V, V)>, Why> {
+        debug_assert!(mine.len() <= 2);
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
-            return Ok((mine, z));
+            return Ok(mine.iter().map(|&v| (v, z)).collect());
         };
         if small {
             let z = self.s.m.i32(0);
-            return Ok((mine, z));
+            return Ok(mine.iter().map(|&v| (v, z)).collect());
         }
         if self.local {
             // each host wave on its own: its half holds `mine`, the other nothing
             let cl = self.console_lane();
             let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
             let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
-            let lo = self.s.m.select(at, upper, z, mine);
-            let hi = self.s.m.select(at, upper, mine, z);
-            return Ok((lo, hi));
+            return Ok(mine
+                .iter()
+                .map(|&v| (self.s.m.select(at, upper, z, v), self.s.m.select(at, upper, v, z)))
+                .collect());
         }
         if self.pairs.is_some() {
             if at != self.cur {
                 // (the meeting would split a block lowered already)
                 return Err("a lane mask exchanged after its block, in a group of several console waves");
             }
-            return Ok(self.exchange_pairs(&[mine])[0]);
+            return Ok(self.exchange_pairs(mine));
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
+        // four dwords of this thread's console wave: lower half [0..2], upper half [2..4]
         let pair = self.exchange_pair(slot);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
-        let index = self.s.m.bin(at, Bin::Add, pair, half);
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
-        self.group_sync(at);
         let one = self.s.m.i32(1);
-        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let lo = self.s.m.load(at, p0);
-        let hi = self.s.m.load(at, p1);
+        let half_base = self.s.m.bin(at, Bin::Shl, half, one);
+        let own = self.s.m.bin(at, Bin::Add, pair, half_base);
+        let lds = self.s.lds();
+        for (w, &x) in mine.iter().enumerate() {
+            let k = self.s.m.i32(w as u32);
+            let index = self.s.m.bin(at, Bin::Add, own, k);
+            let ptr = self.s.m.element(at, lds, index);
+            self.s.m.store(at, ptr, x);
+        }
+        self.group_sync(at);
+        let two = self.s.m.i32(2);
+        let out = (0..mine.len())
+            .map(|w| {
+                let k = self.s.m.i32(w as u32);
+                let i0 = self.s.m.bin(at, Bin::Add, pair, k);
+                let i1 = self.s.m.bin(at, Bin::Add, i0, two);
+                let p0 = self.s.m.element(at, lds, i0);
+                let p1 = self.s.m.element(at, lds, i1);
+                (self.s.m.load(at, p0), self.s.m.load(at, p1))
+            })
+            .collect();
         // the slots are written again only after every thread read them
         self.group_sync(at);
-        Ok((lo, hi))
+        Ok(out)
     }
 
-    /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// The first of the four exchange dwords of this thread's console wave (made in the entry
+    /// block): a group of several console waves has four for each.
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
             return v;
@@ -4936,10 +4954,10 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let two = self.s.m.i32(2);
+        let four = self.s.m.bin(e, Bin::Shl, wave, two);
         let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        let v = self.s.m.bin(e, Bin::Add, base, four);
         self.pair = Some(v);
         v
     }
@@ -9807,13 +9825,9 @@ impl<'a> Lower<'a> {
                             let i32t = self.s.t.i32;
                             let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
                             // (console waves meeting on their own: both in one meeting)
-                            let ((lo_has, hi_has), (lo, hi)) = if self.pairs.is_some() {
-                                let both = self.exchange_pairs(&[has, mine]);
+                            let ((lo_has, hi_has), (lo, hi)) = {
+                                let both = self.exchange_halves_n(c, &[has, mine])?;
                                 (both[0], both[1])
-                            } else {
-                                let has = self.exchange_halves(c, has)?;
-                                let c = self.cur;
-                                (has, self.exchange_halves(c, mine)?)
                             };
                             let c = self.cur;
                             let z = self.s.m.i32(0);

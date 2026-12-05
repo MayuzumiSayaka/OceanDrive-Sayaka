@@ -100,11 +100,11 @@ fn placed_order() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_ORDER").is_none_or(|v| v != "0"))
 }
 
 /// Whether a fill behind a copy at its place in a list that reads only bytes the copy writes is
-/// done on the card out of the bytes the copy reads (`VICTORY_PLACED_READS=1`; off: the
+/// done on the card out of the bytes the copy reads (`VICTORY_PLACED_READS=0` to disable: the
 /// submission is refused for it, [`BEHIND_PLACED`], and waits until the flights have landed).
 ///
 /// In the boat cutscene of the opening this was the one reason submissions were refused for:
@@ -113,7 +113,7 @@ fn placed_order() -> bool {
 /// frame where the title asks for 33.3).
 fn placed_reads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_READS"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_READS").is_none_or(|v| v != "0"))
 }
 
 /// Fills of `does` that stand behind a copy at its place, read nothing but bytes it writes and

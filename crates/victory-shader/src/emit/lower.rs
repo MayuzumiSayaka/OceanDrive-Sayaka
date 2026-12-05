@@ -410,6 +410,9 @@ struct Lower<'a> {
     /// Cached `(in_lo, in_hi)` half-occupancy predicates per `(cur_ir, raw_guard)`
     /// for `v_readfirstlane_b32` without `exchange_pairs`.
     first_lane_has: Option<(usize, Option<Bool>, V, V)>,
+    /// Block and instruction index of the unique entry-block `s_sendmsg(GS_ALLOC_REQ)`
+    /// when `VICTORY_MESH_COUNTS=exact` emits dynamic `(verts, prims)` from `m0`.
+    exact_alloc: Option<(usize, usize)>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1389,6 +1392,8 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`filter_3d_on`], for its thread only.
     pub(super) static TEST_FILTER_3D: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`mesh_counts_exact`], for its thread only.
+    pub(super) static TEST_MESH_COUNTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_FILTER_3D=1`: a level-0 sample of a 3D texture with an immediate
@@ -1435,6 +1440,19 @@ fn loop_atomics_on() -> bool {
 fn own_bits_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
+}
+
+/// Whether mesh shaders use the exact `(verts, prims)` from `m0` at a block-0
+/// `s_sendmsg(GS_ALLOC_REQ)` (`VICTORY_MESH_COUNTS=max` or `0` uses declared maxima).
+fn mesh_counts_exact() -> bool {
+    #[cfg(test)]
+    if let Some(exact) = TEST_MESH_COUNTS.get() {
+        return exact;
+    }
+    static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXACT.get_or_init(|| {
+        !std::env::var_os("VICTORY_MESH_COUNTS").is_some_and(|v| v == "max" || v == "0")
+    })
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -1957,6 +1975,7 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let mut exact_alloc = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -1986,6 +2005,23 @@ impl<'a> Lower<'a> {
                     })
                 })
                 .collect();
+            if mesh_counts_exact()
+                && p.blocks[0].preds.is_empty()
+                && alloc.len() == 1
+                && alloc[0] == 0
+            {
+                let mut hits = p.blocks[0].insts.iter().enumerate().filter(|(_, inst)| {
+                    inst.name() == "s_sendmsg"
+                        && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+                });
+                if let (Some((idx, _)), None) = (hits.next(), hits.next())
+                    && !p.blocks[0].insts[..idx]
+                        .iter()
+                        .any(|inst| matches!(inst.fields, Fields::Exp { .. }))
+                {
+                    exact_alloc = Some((0, idx));
+                }
+            }
             for &b in &order {
                 let mut d = b;
                 let dominated = loop {
@@ -2124,6 +2160,7 @@ impl<'a> Lower<'a> {
             abort: None,
             cur_guard: None,
             first_lane_has: None,
+            exact_alloc,
         }
     }
 
@@ -5401,6 +5438,9 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        if self.exact_alloc.is_some() {
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -5409,14 +5449,23 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.emit_mesh_cull(mesh.max_primitives, p, false);
+        Ok(())
+    }
+
+    /// Marks every primitive up to `prim_count` culled initially so primitives
+    /// that no lane explicitly writes are not drawn with uninitialized indices.
+    fn emit_mesh_cull(&mut self, max_primitives: u32, prim_count: V, dynamic: bool) {
+        let threads = self.s.threads.expect("mesh")[0];
         let flat = self.mesh_thread();
+        let void = self.s.t.void;
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
         // past the lanes (a count of 256 with 128 lanes): lane n culls
         // primitives n, n + lanes, ... The host draws all it was promised,
         // and one never written has whatever indices its memory held: long
         // triangles over the whole target, each pixel of them shaded.
-        let passes = mesh.max_primitives.div_ceil(threads.max(1));
+        let passes = max_primitives.div_ceil(threads.max(1));
         for pass in 0..passes {
             let index = if pass == 0 {
                 flat
@@ -5424,8 +5473,8 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
-                .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
+            let guard = (dynamic || (pass + 1) * threads > max_primitives)
+                .then(|| self.s.m.cmp(self.cur, pred::IULT, index, prim_count));
             let at = self.begin_guarded(guard);
             self.s.op(
                 self.cur,
@@ -5437,7 +5486,6 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -6300,6 +6348,44 @@ impl<'a> Lower<'a> {
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
+            Fields::Sopp { imm }
+                if self.exact_alloc == Some((b, i))
+                    && name == "s_sendmsg"
+                    && (*imm & 0xF) == GS_ALLOC_REQ =>
+            {
+                let mesh = self.s.mesh.expect("exact_alloc only with mesh");
+                let m0 = self
+                    .i32_of(
+                        inst.read(Reg::S(crate::ir::M0))
+                            .ok_or_else(|| unsupported(offset, "M0"))?,
+                    )
+                    .map_err(|why| unsupported(offset, why))?;
+                let c = self.cur;
+                let mask = self.s.m.i32(0x3FF);
+                let raw_v = self.s.m.bin(c, Bin::And, m0, mask);
+                let max_v = self.s.m.i32(mesh.max_vertices);
+                let v_lt = self.s.m.cmp(c, pred::IULT, raw_v, max_v);
+                let verts = self.s.m.select(c, v_lt, raw_v, max_v);
+
+                let shift = self.s.m.i32(12);
+                let shifted = self.s.m.bin(c, Bin::LShr, m0, shift);
+                let raw_p = self.s.m.bin(c, Bin::And, shifted, mask);
+                let max_p = self.s.m.i32(mesh.max_primitives);
+                let p_lt = self.s.m.cmp(c, pred::IULT, raw_p, max_p);
+                let prims = self.s.m.select(c, p_lt, raw_p, max_p);
+
+                let void = self.s.t.void;
+                self.s.op(
+                    self.cur,
+                    "setMeshOutputCounts",
+                    Attr::NoUnwind,
+                    void,
+                    168,
+                    &[verts, prims],
+                );
+                self.emit_mesh_cull(mesh.max_primitives, prims, true);
+                Ok(())
+            }
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV

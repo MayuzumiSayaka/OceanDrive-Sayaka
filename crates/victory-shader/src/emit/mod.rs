@@ -2430,6 +2430,129 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exact_mesh_counts_use_gs_alloc_req_m0_and_clamp_to_max() {
+        #[cfg(windows)]
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        let build = |exact: bool, dynamic_s0: bool, m0_lit: u32| -> Result<HostShader, ShaderError> {
+            let _reset = {
+                struct Guard(Option<bool>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        super::lower::TEST_MESH_COUNTS.set(self.0);
+                    }
+                }
+                let prev = super::lower::TEST_MESH_COUNTS.replace(Some(exact));
+                Guard(prev)
+            };
+            let reach = 4.0f32;
+            let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
+            let mut words = Vec::new();
+            if dynamic_s0 {
+                words.push(0xBEFC_0308u32); // s_mov_b32 m0, s8 (first Ms user SGPR)
+            } else {
+                words.push(0xBEFC_03FFu32); // s_mov_b32 m0, literal
+                words.push(m0_lit);
+            }
+            words.extend([
+                0xBF90_0009u32, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+                0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
+                0x0001_00C1,
+                0x3604_0281, // v_and_b32 v2, 1, v1
+                0x3606_0282, // v_and_b32 v3, 2, v1
+                0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+                0x7E06_0D03, // v_cvt_f32_u32 v3, v3
+                0x1008_04FF, // v_mul_f32 v4, reach, v2
+                x,
+                0x0608_08F3, // v_add_f32 v4, -1.0, v4
+                0x100A_06FF, // v_mul_f32 v5, reach / 2, v3
+                y,
+                0x060A_0AF3, // v_add_f32 v5, -1.0, v5
+                0x7E0C_02F0, // v_mov_b32 v6, 0.5
+                0x7E0E_02F2, // v_mov_b32 v7, 1.0
+                0x7E12_02FF, // v_mov_b32 v9, TRIANGLE
+                TRIANGLE,
+                0xF800_0941, // exp prim v9, off, off, off done
+                0x0000_0009,
+                0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+                0x0706_0504,
+                0xBF81_0000, // s_endpgm
+            ]);
+            let layout = if dynamic_s0 {
+                vec![crate::native::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }]
+            } else {
+                vec![]
+            };
+            let native = NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 10,
+                layout,
+                used: vec![],
+                io: StageIo::Ms(crate::native::MeshIo {
+                    outputs: vec![],
+                    clip_cntl: 0,
+                    threads: 32,
+                    max_vertices: 32,
+                    max_primitives: 32,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let position = SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            };
+            let osg1 = container::signature(&[position], false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes)?;
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+            let st = structure::structure(&p)?;
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+            let io = io::raise(&p, &native)?;
+            emit(&c, &native, &p, &st, &io, &res)
+        };
+
+        let max_shader = build(false, false, 3 | (1 << 12)).expect("max counts shader");
+        let const_exact = build(true, false, 3 | (1 << 12)).expect("const exact shader");
+        let clamp_exact = build(true, false, 64 | (48 << 12)).expect("clamped exact shader");
+        let dyn_exact = build(true, true, 0).expect("dynamic exact shader");
+        assert_ne!(const_exact.dxil, max_shader.dxil);
+        assert_ne!(dyn_exact.dxil, max_shader.dxil);
+        assert_ne!(clamp_exact.dxil, const_exact.dxil);
+
+        #[cfg(windows)]
+        if let Some(v) = validator.as_mut() {
+            for (name, shader) in [
+                ("const_exact", &const_exact),
+                ("clamp_exact", &clamp_exact),
+                ("dyn_exact", &dyn_exact),
+            ] {
+                v.validate(&mut shader.dxil.clone())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+        }
+    }
+
     /// A triangle mesh program on the host GPU and on WARP (where they have
     /// mesh shaders): triangle (0, 1, 2) covers the target with its corners'
     /// edge flags set as without them; with the culling bit, nothing is lit.

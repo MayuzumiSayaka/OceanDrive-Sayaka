@@ -7901,46 +7901,60 @@ impl<'a> Lower<'a> {
             let x = match numeric {
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
-                    let q = if w <= 16 {
-                        let q = self.norm_quotient(field, w);
-                        self.as_float(q)
-                    } else {
+                    let q = if self.s.m.fast_math && w <= 16 {
                         let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
-                        let max = self.s.m.f32((top as f32).to_bits());
-                        self.s.m.bin(c, Bin::SDiv, f, max)
+                        let inv = self.s.m.f32((1.0f32 / top as f32).to_bits());
+                        self.s.m.bin(c, Bin::Mul, f, inv)
+                    } else {
+                        let q = if w <= 16 {
+                            let q = self.norm_quotient(field, w);
+                            self.as_float(q)
+                        } else {
+                            let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
+                            let max = self.s.m.f32((top as f32).to_bits());
+                            self.s.m.bin(c, Bin::SDiv, f, max)
+                        };
+                        let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
+                        let at_top = self.s.m.cmp(c, pred::EQ, field, high);
+                        self.s.m.select(c, at_top, one, q)
                     };
-                    let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
-                    let at_top = self.s.m.cmp(c, pred::EQ, field, high);
-                    let q = self.s.m.select(c, at_top, one, q);
                     float(self, q)
                 }
                 Numeric::Snorm => {
                     let s = signed(self);
                     let top = (1u32 << (w - 1)) - 1;
-                    let q = if w <= 17 {
-                        // The magnitude's quotient, signed (codes at and
-                        // below -top are -1.0 below).
-                        let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
-                        let neg = self.s.m.cmp(c, pred::SLT, s, zero);
-                        let minus = self.s.m.bin(c, Bin::Sub, zero, s);
-                        let m = self.s.m.select(c, neg, minus, s);
-                        let q = self.norm_quotient(m, w - 1);
-                        let sign = self.s.m.select(c, neg, sign, zero);
-                        let q = self.s.m.bin(c, Bin::Or, q, sign);
-                        self.as_float(q)
-                    } else {
+                    let q = if self.s.m.fast_math && w <= 17 {
                         let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
-                        let max = self.s.m.f32((top as f32).to_bits());
-                        self.s.m.bin(c, Bin::SDiv, f, max)
+                        let inv = self.s.m.f32((1.0f32 / top as f32).to_bits());
+                        let scaled = self.s.m.bin(c, Bin::Mul, f, inv);
+                        let minus_one = self.s.m.f32((-1.0f32).to_bits());
+                        self.binary(35, scaled, minus_one)
+                    } else {
+                        let q = if w <= 17 {
+                            // The magnitude's quotient, signed (codes at and
+                            // below -top are -1.0 below).
+                            let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
+                            let neg = self.s.m.cmp(c, pred::SLT, s, zero);
+                            let minus = self.s.m.bin(c, Bin::Sub, zero, s);
+                            let m = self.s.m.select(c, neg, minus, s);
+                            let q = self.norm_quotient(m, w - 1);
+                            let sign = self.s.m.select(c, neg, sign, zero);
+                            let q = self.s.m.bin(c, Bin::Or, q, sign);
+                            self.as_float(q)
+                        } else {
+                            let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
+                            let max = self.s.m.f32((top as f32).to_bits());
+                            self.s.m.bin(c, Bin::SDiv, f, max)
+                        };
+                        // The lowest value is -1.0 too, as is the one above it.
+                        let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
+                        let at_top = self.s.m.cmp(c, pred::SGE, s, high);
+                        let q = self.s.m.select(c, at_top, one, q);
+                        let low = self.s.m.i32(top.wrapping_neg());
+                        let minus_one = self.s.m.f32((-1.0f32).to_bits());
+                        let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
+                        self.s.m.select(c, at_bottom, minus_one, q)
                     };
-                    // The lowest value is -1.0 too, as is the one above it.
-                    let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
-                    let at_top = self.s.m.cmp(c, pred::SGE, s, high);
-                    let q = self.s.m.select(c, at_top, one, q);
-                    let low = self.s.m.i32(top.wrapping_neg());
-                    let minus_one = self.s.m.f32((-1.0f32).to_bits());
-                    let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
-                    let q = self.s.m.select(c, at_bottom, minus_one, q);
                     float(self, q)
                 }
                 Numeric::Uscaled => {
@@ -14580,5 +14594,21 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    #[test]
+    fn fast_norm_endpoints_reach_unit_bounds_exactly() {
+        for w in [2u32, 4, 8, 10, 16] {
+            let top = ((1u64 << w) - 1) as f32;
+            assert_eq!(top * (1.0f32 / top), 1.0f32, "UNORM w={w}");
+        }
+        for w in [2u32, 8, 10, 16] {
+            let top = ((1u32 << (w - 1)) - 1) as f32;
+            let inv = 1.0f32 / top;
+            assert_eq!(top * inv, 1.0f32, "SNORM +1 w={w}");
+            assert_eq!((-top * inv).max(-1.0f32), -1.0f32, "SNORM -top w={w}");
+            let min_val = -((1i32 << (w - 1)) as f32);
+            assert_eq!((min_val * inv).max(-1.0f32), -1.0f32, "SNORM min w={w}");
+        }
     }
 }

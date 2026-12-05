@@ -70,8 +70,8 @@ pub const DOM_LOADS: u32 = 128;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The established passes (`DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | FIRST`).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// All established optimization passes, including coalesced multi-dword loads.
+pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").

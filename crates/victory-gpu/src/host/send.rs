@@ -160,7 +160,7 @@ fn native_scatter() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_NATIVE_SEND_SCATTER"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_SEND_SCATTER").is_none_or(|v| v != "0"))
 }
 
 /// Memory a submission's sends come from, mapped.

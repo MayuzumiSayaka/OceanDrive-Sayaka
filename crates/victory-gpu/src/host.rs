@@ -9563,16 +9563,18 @@ impl HostList {
             return;
         }
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        let is_global_uav = |barrier: &D3D12_RESOURCE_BARRIER| {
+            barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
+                && unsafe { (*barrier.Anonymous.UAV).pResource.is_none() }
+        };
+        let mut has_global_uav = pending.iter().any(|p| is_global_uav(&p.0));
         for b in barriers {
-            let is_global_uav = b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
-                && unsafe { (*b.Anonymous.UAV).pResource.is_none() };
-            if is_global_uav
-                && pending.last().is_some_and(|last| {
-                    last.0.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV
-                        && unsafe { (*last.0.Anonymous.UAV).pResource.is_none() }
-                })
-            {
+            let is_uav = b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            if is_uav && has_global_uav {
                 continue;
+            }
+            if is_global_uav(b) {
+                has_global_uav = true;
             }
             // SAFETY: `D3D12_RESOURCE_BARRIER` is a POD struct with ManuallyDrop resource refs.
             let copy = unsafe { std::ptr::read(b) };

@@ -497,8 +497,8 @@ pub(crate) fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
-        Ok("2") => 2,
-        _ => 1,
+        Ok("1") => 1,
+        _ => 2,
     })
 }
 

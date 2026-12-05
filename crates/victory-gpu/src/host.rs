@@ -1471,6 +1471,13 @@ mod tests {
         compute.reset();
     }
 
+    #[test]
+    fn compute_state_for_strips_graphics_states_and_keeps_compute_srv() {
+        assert_eq!(super::HostList::legal_state(false, 0, 0x80 | 0x40), 0x80 | 0x40);
+        assert_eq!(super::HostList::legal_state(true, 0, 0x80), 0x40);
+        assert_eq!(super::HostList::legal_state(true, 0x1 | 0x2 | 0x4, 0x4 | 0x20 | 0x8), 0x8);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -9984,6 +9991,17 @@ impl HostList {
 
     /// As [`HostList::transition`], taking an already resolved `copy` and
     /// skipping `Arc::clone` on repeated uses in the same list.
+    fn legal_state(is_compute: bool, flags: u32, wanted: u32) -> u32 {
+        let mut wanted = legal_for(flags, wanted);
+        if is_compute {
+            if wanted & 0x80 != 0 {
+                wanted = (wanted & !0x80) | 0x40;
+            }
+            wanted &= two_queues::COMPUTE_STATES;
+        }
+        wanted
+    }
+
     pub(crate) fn transition_copy(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
@@ -9992,7 +10010,7 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = Self::legal_state(self.is_compute, copy.flags(), wanted);
         let key = std::sync::Arc::as_ptr(copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, current, _)) = states.get_mut(&key) {
@@ -10013,7 +10031,7 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = Self::legal_state(self.is_compute, copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {

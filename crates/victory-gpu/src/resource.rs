@@ -1056,7 +1056,7 @@ struct MemoryOwner {
 enum MemoryStorage {
     Heap(Layout),
     Watched,
-    Title { attributes: u64, free: FreeRoutine },
+    Title { attributes: u64, free: FreeRoutine, wc_size: usize },
 }
 
 /// Allocation plus whether the returned bytes are already zeroed.
@@ -1143,7 +1143,14 @@ impl Memory {
             // title hook can supply reused memory without a zeroing contract.
             unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
         }
-        Ok(Memory::owned(ptr, MemoryStorage::Title { attributes, free }))
+        const DEFAULT_HEAP: u32 = 1;
+        let wc_size = if heap_kind == DEFAULT_HEAP {
+            crate::shadow::title_memory_write_combined_range(ptr.as_ptr() as usize, layout.size());
+            layout.size()
+        } else {
+            0
+        };
+        Ok(Memory::owned(ptr, MemoryStorage::Title { attributes, free, wc_size }))
     }
 
     /// `size` zeroed bytes aligned to `alignment` (a power of two).
@@ -1205,7 +1212,12 @@ pub(crate) fn zero_fill_line() {
 impl Drop for MemoryOwner {
     fn drop(&mut self) {
         match self.storage {
-            MemoryStorage::Title { attributes, free } => free(self.ptr.as_ptr().cast(), attributes),
+            MemoryStorage::Title { attributes, free, wc_size } => {
+                if wc_size != 0 {
+                    crate::shadow::write_combined_range_freed(self.ptr.as_ptr() as usize, wc_size);
+                }
+                free(self.ptr.as_ptr().cast(), attributes);
+            }
             // SAFETY: allocated in `new` with this layout.
             MemoryStorage::Heap(layout) => unsafe { dealloc(self.ptr.as_ptr(), layout) },
             // SAFETY: the whole reservation owned here.
@@ -6100,7 +6112,7 @@ float4 lit() : SV_Target { return 1.0; }
             crate::inplace::title_memory_view(at as usize, KIB_64 as usize, first as usize, 0);
             view.Value.cast::<u8>().write_bytes(7, KIB_64 as usize);
             let memory = Memory::owned(NonNull::new(view.Value.cast()).unwrap(),
-                MemoryStorage::Title { attributes: 0, free: free_view });
+                MemoryStorage::Title { attributes: 0, free: free_view, wc_size: 0 });
             let mut r = std::ptr::null();
             assert_eq!(hand_out_resource(buffer(KIB_64), HeapProperties { kind: 2, ..PROPERTIES },
                 0, Backing::Committed(memory), 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r), S_OK);

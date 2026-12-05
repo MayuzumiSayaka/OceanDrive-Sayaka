@@ -3204,9 +3204,77 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
 /// Whether all of `[start, start + len)` lies in write-combined title memory
 /// (in one region the title asked for so: regions are hundreds of MB to GB).
 fn is_write_combined(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
-    all.iter()
-        .any(|&(from, to)| from <= start && start + len <= to)
+    if all.iter().any(|&(from, to)| from <= start && end <= to) {
+        return true;
+    }
+    drop(all);
+    let ranges = WC_SUBRANGES.read().unwrap_or_else(|e| e.into_inner());
+    let idx = ranges.partition_point(|&(from, _)| from <= start);
+    idx > 0 && ranges[idx - 1].1 >= end
+}
+
+/// Sorted non-overlapping write-combined byte ranges from committed
+/// `DEFAULT_HEAP` resources whose sub-allocator may sit inside cached memory.
+static WC_SUBRANGES: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// Notes `[at, at + len)` as write-combined without merging across `VirtualFree`
+/// whole-allocation heuristics ([`write_combined_range_freed`]).
+pub(crate) fn title_memory_write_combined_range(at: usize, len: usize) {
+    let Some(end) = (at as u64).checked_add(len as u64) else {
+        return;
+    };
+    if len == 0 {
+        return;
+    }
+    let mut start = at as u64;
+    let mut cur_end = end;
+    let mut ranges = WC_SUBRANGES.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = Vec::with_capacity(ranges.len() + 1);
+    let mut inserted = false;
+    for &(a, b) in ranges.iter() {
+        if b < start {
+            next.push((a, b));
+        } else if a > cur_end {
+            if !inserted {
+                next.push((start, cur_end));
+                inserted = true;
+            }
+            next.push((a, b));
+        } else {
+            start = start.min(a);
+            cur_end = cur_end.max(b);
+        }
+    }
+    if !inserted {
+        next.push((start, cur_end));
+    }
+    *ranges = next;
+}
+
+/// Removes `[at, at + len)` from [`WC_SUBRANGES`], preserving neighboring ranges.
+pub(crate) fn write_combined_range_freed(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    let mut ranges = WC_SUBRANGES.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = Vec::with_capacity(ranges.len() + 1);
+    for &(a, b) in ranges.iter() {
+        if b <= start || a >= end {
+            next.push((a, b));
+        } else {
+            if a < start {
+                next.push((a, start));
+            }
+            if b > end {
+                next.push((end, b));
+            }
+        }
+    }
+    *ranges = next;
 }
 
 /// Whether what shaders write into copies in the card's memory of
@@ -8353,6 +8421,19 @@ mod write_combined_tests {
             !is_write_combined(other as u64, 0x1000),
             "the allocation released"
         );
+    }
+
+    #[test]
+    fn write_combined_subranges_split_on_free() {
+        let base = 0x7f20_0000_0000usize;
+        super::title_memory_write_combined_range(base, 0x2_0000);
+        super::title_memory_write_combined_range(base + 0x2_0000, 0x2_0000);
+        assert!(is_write_combined(base as u64, 0x4_0000));
+        super::write_combined_range_freed(base, 0x2_0000);
+        assert!(!is_write_combined(base as u64, 0x1000));
+        assert!(is_write_combined((base + 0x2_0000) as u64, 0x2_0000));
+        super::write_combined_range_freed(base + 0x2_0000, 0x2_0000);
+        assert!(!is_write_combined((base + 0x2_0000) as u64, 0x1000));
     }
 }
 

@@ -408,6 +408,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> Option<Arc<c
     }
     card_writes(list, placed, &dst_copy, None);
     crate::list::ensure_state_copy(list, &dst_copy, COPY_DEST);
+    list.flush_barriers();
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     if let Some((through, scratch)) = staged {

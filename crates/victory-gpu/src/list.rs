@@ -2446,14 +2446,117 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(windows)]
-    if let Some((words, len)) = scoped_group_words(count, groups) {
-        emit_group_wait(this, &words[..len]);
-        return;
+    {
+        if count == 0 || groups.is_null() || group_is_noop(count, groups) {
+            return;
+        }
+        if let Some((words, len)) = scoped_group_words(count, groups) {
+            emit_group_wait(this, &words[..len]);
+            return;
+        }
+        emit_group_wait(this, &[]);
     }
-    #[cfg(windows)]
-    if count != 0 { emit_group_wait(this, &[]); }
     #[cfg(not(windows))]
     let _ = (this, count, groups);
+}
+
+#[cfg(windows)]
+fn group_is_noop(count: u32, groups: *const u8) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_SYNC, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    };
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Group {
+        kind: u32,
+        count: u32,
+        records: *const u8,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Global {
+        sync: [u32; 2],
+        access: [u32; 2],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Texture {
+        sync: [u32; 2],
+        access: [u32; 2],
+        layout: [u32; 2],
+        _rest: [u64; 5],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Buffer {
+        sync: [u32; 2],
+        access: [u32; 2],
+        resource: This,
+        offset: u64,
+        bytes: u64,
+    }
+    const _: () = assert!(
+        size_of::<Group>() == 16
+            && size_of::<Global>() == size_of::<D3D12_GLOBAL_BARRIER>()
+            && size_of::<Texture>() == size_of::<D3D12_TEXTURE_BARRIER>()
+            && size_of::<Buffer>() == size_of::<D3D12_BUFFER_BARRIER>()
+    );
+    if count == 0 || groups.is_null() {
+        return true;
+    }
+    for i in 0..count as usize {
+        // SAFETY: `groups` holds `count` `D3D12_BARRIER_GROUP`-layout entries.
+        let g = unsafe { groups.cast::<Group>().add(i).read_unaligned() };
+        if g.count == 0 {
+            continue;
+        }
+        if g.records.is_null() {
+            return false;
+        }
+        match g.kind {
+            0 => {
+                for j in 0..g.count as usize {
+                    // SAFETY: `g.records` holds `g.count` `Global` entries.
+                    let r = unsafe { g.records.cast::<Global>().add(j).read_unaligned() };
+                    if !crate::barriers::is_noop(
+                        D3D12_BARRIER_SYNC(r.sync[0] as i32),
+                        D3D12_BARRIER_SYNC(r.sync[1] as i32),
+                        false,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            1 => {
+                for j in 0..g.count as usize {
+                    // SAFETY: `g.records` holds `g.count` `Texture` entries.
+                    let r = unsafe { g.records.cast::<Texture>().add(j).read_unaligned() };
+                    if !crate::barriers::is_noop(
+                        D3D12_BARRIER_SYNC(r.sync[0] as i32),
+                        D3D12_BARRIER_SYNC(r.sync[1] as i32),
+                        r.layout[0] != r.layout[1],
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            2 => {
+                for j in 0..g.count as usize {
+                    // SAFETY: `g.records` holds `g.count` `Buffer` entries.
+                    let r = unsafe { g.records.cast::<Buffer>().add(j).read_unaligned() };
+                    if !crate::barriers::is_noop(
+                        D3D12_BARRIER_SYNC(r.sync[0] as i32),
+                        D3D12_BARRIER_SYNC(r.sync[1] as i32),
+                        false,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -2879,5 +2982,74 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn group_is_noop_filters_sync_none_unless_texture_layout_changes() {
+        #[repr(C)]
+        struct Group {
+            kind: u32,
+            count: u32,
+            records: *const u8,
+        }
+        #[repr(C)]
+        struct Global {
+            sync: [u32; 2],
+            access: [u32; 2],
+        }
+        #[repr(C)]
+        struct Texture {
+            sync: [u32; 2],
+            access: [u32; 2],
+            layout: [u32; 2],
+            rest: [u64; 5],
+        }
+        #[repr(C)]
+        struct Buffer {
+            sync: [u32; 2],
+            access: [u32; 2],
+            resource: This,
+            offset: u64,
+            bytes: u64,
+        }
+
+        let g_noop = [Global { sync: [0, 8], access: [0, 8] }];
+        let g_live = [Global { sync: [8, 8], access: [8, 8] }];
+        let b_noop = [Buffer {
+            sync: [8, 0],
+            access: [8, 0],
+            resource: std::ptr::null(),
+            offset: 0,
+            bytes: u64::MAX,
+        }];
+        let t_noop = [Texture {
+            sync: [0, 0],
+            access: [0, 0],
+            layout: [3, 3],
+            rest: [0; 5],
+        }];
+        let t_layout = [Texture {
+            sync: [0, 0],
+            access: [0, 0],
+            layout: [3, 4],
+            rest: [0; 5],
+        }];
+
+        let noop_groups = [
+            Group { kind: 0, count: 1, records: g_noop.as_ptr().cast() },
+            Group { kind: 2, count: 1, records: b_noop.as_ptr().cast() },
+            Group { kind: 1, count: 1, records: t_noop.as_ptr().cast() },
+        ];
+        assert!(group_is_noop(noop_groups.len() as u32, noop_groups.as_ptr().cast()));
+
+        let live_global = [
+            Group { kind: 0, count: 1, records: g_noop.as_ptr().cast() },
+            Group { kind: 0, count: 1, records: g_live.as_ptr().cast() },
+        ];
+        assert!(!group_is_noop(live_global.len() as u32, live_global.as_ptr().cast()));
+
+        let live_layout = [Group { kind: 1, count: 1, records: t_layout.as_ptr().cast() }];
+        assert!(!group_is_noop(1, live_layout.as_ptr().cast()));
     }
 }

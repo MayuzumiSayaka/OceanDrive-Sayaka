@@ -179,6 +179,8 @@ pub enum Taken {
     Dlss,
     /// Host FSR 3.1/4 does it: the title's own must not run.
     Fsr,
+    /// Single-pass native compute upscale + sharpen does it.
+    Native,
     /// Only noted for frame generation: the title's own runs.
     Noted,
     /// Neither: the title's own runs. Why, for the log.
@@ -257,6 +259,14 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
+mod native_upscale;
+
+/// Whether the single-pass native compute upscaler replaces the title's
+/// fallback FidelityFX upscaling when DLSS / host FSR are off (`VICTORY_NATIVE_UPSCALE=0` disables).
+pub fn native_upscale_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_UPSCALE").is_none_or(|v| v != "0"))
+}
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -1012,12 +1022,39 @@ pub fn upscale(up: &Upscale) -> Taken {
         && FG_READY.load(Acquire)
         || selected_framegen() == FrameGenChoice::FsrFg
         || fsr::noting();
-    if !dlss && !host_fsr && !framegen {
+    let native = !dlss && !host_fsr && native_upscale_on();
+    if !dlss && !host_fsr && !native && !framegen {
         return Taken::No(if plan.is_none() {
             "Streamline is not loaded"
         } else {
             "Streamline has no device yet, or its features did not start"
         });
+    }
+    if native {
+        if [COLOUR, OUTPUT].iter().any(|&i| up.resources[i].0.is_null()) {
+            return Taken::No("a required texture (colour, output) is missing");
+        }
+        if up.camera.render.contains(&0) || up.camera.output.contains(&0) {
+            return Taken::No("an empty render or output size");
+        }
+        if let Err(why) = native_upscale::validate(up) {
+            return Taken::No(why);
+        }
+        let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+        let up = *up;
+        let asked = crate::list::external(
+            up.list,
+            Box::new(move |host| {
+                if framegen {
+                    note(host, &up, id);
+                }
+                native_upscale::record(host, &up)
+            }),
+        );
+        if !asked {
+            return Taken::No("the title's list records nowhere (no host list)");
+        }
+        return Taken::Native;
     }
     if [COLOUR, DEPTH, MOTION, OUTPUT].iter().any(|&i| up.resources[i].0.is_null()) {
         return Taken::No("a required texture (colour, depth, motion vectors, output) is missing");

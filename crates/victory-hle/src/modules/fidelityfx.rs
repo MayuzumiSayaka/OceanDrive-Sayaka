@@ -142,7 +142,9 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || fsr_reset()) {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL)
+            || !(streamline::serving() || streamline::native_upscale_on() || fsr_reset())
+        {
             return found;
         }
         match (&found, symbol) {
@@ -333,7 +335,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         r
     };
     match streamline::upscale(&up) {
-        Taken::Dlss | Taken::Fsr => OK,
+        Taken::Dlss | Taken::Fsr | Taken::Native => OK,
         Taken::Noted => own(),
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the

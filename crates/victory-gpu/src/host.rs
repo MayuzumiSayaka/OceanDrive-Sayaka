@@ -6743,7 +6743,7 @@ impl Host {
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let mut declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<crate::picked::Range> = if picked.looked.is_empty() {
+        let mut looked: Vec<crate::picked::Range> = if picked.looked.is_empty() {
             Vec::new()
         } else {
             let declared_ids: std::collections::HashSet<_> = declared.iter().map(|(shadow, _)| shadow.id()).collect();
@@ -6751,6 +6751,7 @@ impl Host {
         };
         if card_compare_skip() {
             declared.retain(|(shadow, _)| !shadow.card_compare_should_skip());
+            looked.retain(|range| !range.0.card_compare_should_skip());
         }
         let sent_as = match order {
             Some(order) => {
@@ -12876,7 +12877,7 @@ fn prefilter_large() -> bool {
 // write-watch asking and replaces worker checks only for a complete wave.
 fn refresh_admission() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_ADMISSION").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_ADMISSION").is_none_or(|v| v != "0"))
 }
 
 impl Batch {

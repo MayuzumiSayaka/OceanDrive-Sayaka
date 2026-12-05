@@ -954,14 +954,17 @@ impl Module {
                 cands.sort_by_key(|c| (c.off, c.pos));
                 let mut i = 0;
                 while i < cands.len() {
+                    let run_start = cands[i].off;
                     let mut run = vec![cands[i]];
-                    let mut cur_end = cands[i].off.saturating_add(4 * cands[i].width);
-                    let mut total_dwords = cands[i].width;
+                    let mut cur_end = run_start.saturating_add(4 * cands[i].width);
                     let mut j = i + 1;
-                    while j < cands.len() && total_dwords < 4 {
-                        if cands[j].off == cur_end && total_dwords + cands[j].width <= 4 {
-                            cur_end += 4 * cands[j].width;
-                            total_dwords += cands[j].width;
+                    while j < cands.len() && cur_end - run_start < 16 {
+                        if let Some(new_end) = cands[j].off.checked_add(4 * cands[j].width)
+                            && cands[j].off >= cur_end
+                            && cands[j].off <= cur_end + 4
+                            && new_end - run_start <= 16
+                        {
+                            cur_end = new_end;
                             run.push(cands[j]);
                             j += 1;
                         } else if cands[j].off < cur_end {
@@ -970,6 +973,7 @@ impl Module {
                             break;
                         }
                     }
+                    let total_dwords = (cur_end - run_start) / 4;
                     i = if run.len() >= 2 { j } else { i + 1 };
                     if run.len() < 2 {
                         continue;
@@ -1013,8 +1017,8 @@ impl Module {
                         insertions.push((first_pos, min_cand.inst));
                     }
                     let wide_v = V::Inst(min_cand.inst);
-                    let mut lane_base = 0u32;
                     for c in &run {
+                        let lane_base = (c.off - run_start) / 4;
                         if c.inst != min_cand.inst {
                             removed[c.pos] = true;
                         }
@@ -1024,7 +1028,6 @@ impl Module {
                                 repl_extract.insert((c.inst, k), (wide_v, dst_lane));
                             }
                         }
-                        lane_base += c.width;
                     }
                     any_changed = true;
                 }
@@ -2412,6 +2415,19 @@ mod tests {
         let vc4 = m.cast(b, Cast::Bitcast, ec4, i32t);
         m.call(b, writes, vec![vc0, vc4]);
 
+        // Loads separated by a 1-dword gap (y + 16, y + 24) merge into mask=7 (lanes 0 and 2).
+        let o16 = m.i32(16);
+        let o24 = m.i32(24);
+        let g16 = m.bin(b, Bin::Add, y, o16);
+        let g24 = m.bin(b, Bin::Add, y, o24);
+        let lg16 = m.call(b, load, vec![op_load, h, g16, undef, mask1, align4]);
+        let lg24 = m.call(b, load, vec![op_load, h, g24, undef, mask1, align4]);
+        let eg16 = m.extract(b, lg16, 0);
+        let eg24 = m.extract(b, lg24, 0);
+        let vg16 = m.cast(b, Cast::Bitcast, eg16, i32t);
+        let vg24 = m.cast(b, Cast::Bitcast, eg24, i32t);
+        m.call(b, writes, vec![vg16, vg24]);
+
         m.optimise(WIDE | DEAD | FOLD | REUSE);
 
         let raw_loads: Vec<_> = m.blocks[b]
@@ -2424,7 +2440,16 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(raw_loads, vec![(x, 15), (c0, 1), (c4, 1)]);
+        assert_eq!(raw_loads, vec![(x, 15), (c0, 1), (c4, 1), (g16, 7)]);
+        let lanes: Vec<_> = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match m.insts[id as usize].op {
+                Op::Extract(V::Inst(_), lane) => Some(lane),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lanes, vec![3, 0, 2, 1, 0, 0, 0, 2]);
     }
 
     #[test]

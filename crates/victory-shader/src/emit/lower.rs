@@ -1443,7 +1443,7 @@ fn own_bits_on() -> bool {
 }
 
 /// Whether mesh shaders use the exact `(verts, prims)` from `m0` at a block-0
-/// `s_sendmsg(GS_ALLOC_REQ)` (`VICTORY_MESH_COUNTS=max` or `0` uses declared maxima).
+/// `s_sendmsg(GS_ALLOC_REQ)` (`VICTORY_MESH_COUNTS=exact` or `1` enables; defaults to `max`).
 fn mesh_counts_exact() -> bool {
     #[cfg(test)]
     if let Some(exact) = TEST_MESH_COUNTS.get() {
@@ -1451,7 +1451,7 @@ fn mesh_counts_exact() -> bool {
     }
     static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *EXACT.get_or_init(|| {
-        !std::env::var_os("VICTORY_MESH_COUNTS").is_some_and(|v| v == "max" || v == "0")
+        std::env::var_os("VICTORY_MESH_COUNTS").is_some_and(|v| v == "exact" || v == "1")
     })
 }
 

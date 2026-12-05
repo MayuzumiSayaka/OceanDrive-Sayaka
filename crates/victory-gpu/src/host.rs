@@ -1813,10 +1813,10 @@ pub(crate) struct HostList {
 }
 
 /// Whether `Host::new` creates an async D3D12 `COMPUTE` queue alongside the
-/// direct queue (on by default; `OCEAN_ASYNC_COMPUTE=0` to disable).
+/// direct queue (off by default; `OCEAN_ASYNC_COMPUTE=1` to enable).
 pub(crate) fn async_compute() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("OCEAN_ASYNC_COMPUTE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("OCEAN_ASYNC_COMPUTE").is_some_and(|v| v == "1"))
 }
 
 impl HostList {

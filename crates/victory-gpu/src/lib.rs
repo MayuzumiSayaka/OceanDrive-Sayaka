@@ -38,7 +38,13 @@ pub mod copyback;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(windows)]
+pub mod ffx;
+#[cfg(windows)]
 pub mod formatviews;
+#[cfg(windows)]
+pub mod fsr;
+#[cfg(windows)]
+pub mod fsrfg;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

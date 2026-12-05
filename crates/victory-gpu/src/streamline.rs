@@ -177,10 +177,75 @@ pub const OUTPUT: usize = 6;
 pub enum Taken {
     /// DLSS does it: the title's own must not run.
     Dlss,
+    /// Host FSR 3.1/4 does it: the title's own must not run.
+    Fsr,
     /// Only noted for frame generation: the title's own runs.
     Noted,
     /// Neither: the title's own runs. Why, for the log.
     No(&'static str),
+}
+
+/// Decoupled upscaler selection (`0` = None/native, `1` = DLSS, `2` = FSR).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum UpscalerChoice {
+    None = 0,
+    Dlss = 1,
+    Fsr = 2,
+}
+
+/// Decoupled frame generator selection (`0` = None, `1` = DLSS-FG, `2` = FSR-FG).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FrameGenChoice {
+    None = 0,
+    DlssFg = 1,
+    FsrFg = 2,
+}
+
+static UPSCALER_CHOICE: AtomicU32 = AtomicU32::new(0);
+static FRAMEGEN_CHOICE: AtomicU32 = AtomicU32::new(0);
+static MFG_MULTIPLIER: AtomicU32 = AtomicU32::new(2);
+
+pub fn set_upscaler_choice(choice: UpscalerChoice) {
+    UPSCALER_CHOICE.store(choice as u32, Release);
+}
+
+pub fn selected_upscaler() -> UpscalerChoice {
+    match UPSCALER_CHOICE.load(Acquire) {
+        1 => UpscalerChoice::Dlss,
+        2 => UpscalerChoice::Fsr,
+        _ => UpscalerChoice::None,
+    }
+}
+
+pub fn set_framegen_choice(choice: FrameGenChoice) {
+    FRAMEGEN_CHOICE.store(choice as u32, Release);
+}
+
+pub fn selected_framegen() -> FrameGenChoice {
+    match FRAMEGEN_CHOICE.load(Acquire) {
+        1 => FrameGenChoice::DlssFg,
+        2 => FrameGenChoice::FsrFg,
+        _ => FrameGenChoice::None,
+    }
+}
+
+pub fn set_mfg_multiplier(mult: u32) {
+    MFG_MULTIPLIER.store(mult.clamp(2, 4), Release);
+}
+
+pub fn mfg_multiplier() -> u32 {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if let Some(m) = std::env::var("VICTORY_DLSS_MFG")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        {
+            MFG_MULTIPLIER.store(m.clamp(2, 4), Release);
+        }
+    });
+    MFG_MULTIPLIER.load(Acquire)
 }
 
 macro_rules! once {
@@ -939,10 +1004,15 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
     let plan = PLAN.get();
-    let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
-    // (FSR 3 frame generation reads the same inputs at the present.)
-    let framegen = plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire) || fsr::noting();
-    if !dlss && !framegen {
+    let dlss = (plan.is_some_and(|p| p.dlss) || selected_upscaler() == UpscalerChoice::Dlss)
+        && DLSS_READY.load(Acquire);
+    let host_fsr = selected_upscaler() == UpscalerChoice::Fsr && crate::fsr::available();
+    // Both DLSS-FG and FSR-FG consume the same noted depth and motion vectors.
+    let framegen = (plan.is_some_and(|p| p.framegen) || selected_framegen() == FrameGenChoice::DlssFg)
+        && FG_READY.load(Acquire)
+        || selected_framegen() == FrameGenChoice::FsrFg
+        || fsr::noting();
+    if !dlss && !host_fsr && !framegen {
         return Taken::No(if plan.is_none() {
             "Streamline is not loaded"
         } else {
@@ -955,7 +1025,7 @@ pub fn upscale(up: &Upscale) -> Taken {
     if up.camera.render.contains(&0) || up.camera.output.contains(&0) {
         return Taken::No("an empty render or output size");
     }
-    if dlss && let Err(why) = validate(up) {
+    if (dlss || host_fsr) && let Err(why) = validate(up) {
         return Taken::No(why);
     }
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
@@ -972,7 +1042,13 @@ pub fn upscale(up: &Upscale) -> Taken {
     if !asked {
         return Taken::No("the title's list records nowhere (no host list)");
     }
-    if dlss { Taken::Dlss } else { Taken::Noted }
+    if dlss {
+        Taken::Dlss
+    } else if host_fsr {
+        Taken::Fsr
+    } else {
+        Taken::Noted
+    }
 }
 
 /// The title's own upscaling ran for this reason.
@@ -2134,5 +2210,28 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_choice_tests {
+    use super::*;
+
+    #[test]
+    fn decoupled_upscaler_and_framegen_and_mfg_clamp() {
+        set_upscaler_choice(UpscalerChoice::Fsr);
+        set_framegen_choice(FrameGenChoice::DlssFg);
+        assert_eq!(selected_upscaler(), UpscalerChoice::Fsr);
+        assert_eq!(selected_framegen(), FrameGenChoice::DlssFg);
+
+        set_mfg_multiplier(4);
+        assert_eq!(mfg_multiplier(), 4);
+        set_mfg_multiplier(9);
+        assert_eq!(mfg_multiplier(), 4);
+        set_mfg_multiplier(1);
+        assert_eq!(mfg_multiplier(), 2);
+
+        set_upscaler_choice(UpscalerChoice::None);
+        set_framegen_choice(FrameGenChoice::None);
     }
 }

@@ -3864,15 +3864,14 @@ struct RefreshPlan {
     reads: Vec<usize>,
     textures: Vec<usize>,
     runs: Vec<RefreshRun>,
+    run_checks: Vec<(usize, usize, usize)>,
 }
 
-/// Adjacent refreshes of one buffer. Submission can skip the entire run
-/// when the front pass has already refreshed its enclosing range.
+/// Adjacent refreshes before any GPU write to their copy. Submission can skip
+/// the entire run when the front pass has already refreshed them into `ahead`.
 struct RefreshRun {
-    key: usize,
     steps: std::ops::Range<usize>,
-    from: usize,
-    to: usize,
+    checks: std::ops::Range<usize>,
     #[cfg(feature = "diagnostics")]
     bytes: u64,
 }
@@ -3886,7 +3885,13 @@ struct RefreshDependency {
 
 impl RefreshPlan {
     fn compile(steps: &[Step]) -> Self {
-        let mut result = Self { entries: Vec::new(), reads: Vec::new(), textures: Vec::new(), runs: Vec::new() };
+        let mut result = Self {
+            entries: Vec::new(),
+            reads: Vec::new(),
+            textures: Vec::new(),
+            runs: Vec::new(),
+            run_checks: Vec::new(),
+        };
         let mut found: ByCopy<usize> = ByCopy::default();
         let mut run: Option<RefreshRun> = None;
         let compile_runs = compiled_refresh_runs();
@@ -3896,10 +3901,18 @@ impl RefreshPlan {
                 Step::Refresh(shadow, at, len) => (shadow, Some((*at, *at + *len))),
                 Step::GpuWrite(shadow, ..) => (shadow, None),
                 Step::Texture(..) => {
+                    if let Some(r) = run.take() {
+                        result.runs.push(r);
+                    }
                     result.textures.push(step_index);
                     continue;
                 }
-                _ => continue,
+                _ => {
+                    if let Some(r) = run.take() {
+                        result.runs.push(r);
+                    }
+                    continue;
+                }
             };
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             let index = *found.entry(key).or_insert_with(|| {
@@ -3912,27 +3925,35 @@ impl RefreshPlan {
                 });
                 index
             });
-            if compile_runs && let Some((from, to)) = read {
-                if let Some(r) = &mut run && r.key == key && r.steps.end == step_index {
-                    r.steps.end += 1;
-                    r.from = r.from.min(from);
-                    r.to = r.to.max(to);
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        r.bytes += (to - from) as u64;
-                    }
-                } else {
-                    if let Some(r) = run.take().filter(|r| r.steps.len() > 1) {
-                        result.runs.push(r);
-                    }
-                    run = Some(RefreshRun {
-                        key, steps: step_index..step_index + 1, from, to,
-                        #[cfg(feature = "diagnostics")]
-                        bytes: (to - from) as u64,
-                    });
-                }
-            }
             let entry = &mut result.entries[index];
+            if compile_runs && let Some((from, to)) = read && !entry.written {
+                let r = run.get_or_insert_with(|| {
+                    let start = result.run_checks.len();
+                    RefreshRun {
+                        steps: step_index..step_index,
+                        checks: start..start,
+                        #[cfg(feature = "diagnostics")]
+                        bytes: 0,
+                    }
+                });
+                r.steps.end = step_index + 1;
+                let existing = result.run_checks[r.checks.clone()]
+                    .iter_mut()
+                    .find(|c| c.0 == key && ((c.1 <= from && to <= c.2) || (from <= c.1 && c.2 <= to)));
+                if let Some(existing) = existing {
+                    existing.1 = existing.1.min(from);
+                    existing.2 = existing.2.max(to);
+                } else {
+                    result.run_checks.push((key, from, to));
+                    r.checks.end += 1;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    r.bytes += (to - from) as u64;
+                }
+            } else if let Some(r) = run.take() {
+                result.runs.push(r);
+            }
             if let Some((from, to)) = read {
                 if entry.all.0 == usize::MAX {
                     result.reads.push(index);
@@ -3945,7 +3966,7 @@ impl RefreshPlan {
                 entry.written = true;
             }
         }
-        if let Some(r) = run.filter(|r| r.steps.len() > 1) {
+        if let Some(r) = run {
             result.runs.push(r);
         }
         result
@@ -8950,8 +8971,9 @@ impl Host {
         }
         stage.next("submit: the lists' steps");
         let mut native_uploads = Vec::new();
-        for list in runs {
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+        for (n, list) in runs.iter().enumerate() {
+            let list_covered = batch.front_lists_covered.get(n).copied().unwrap_or(false);
+            list.run_deferred_in(&mut batch, &air, list_covered, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
@@ -11614,7 +11636,12 @@ impl HostList {
     /// lists of a submission, through many ranges). Copies and fills that
     /// `taken` names (by their place) are left out: they are done on the
     /// card ([`card_steps`]).
+    #[cfg(test)]
     fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: impl Fn(usize) -> bool) {
+        self.run_deferred_in(batch, air, false, taken);
+    }
+
+    fn run_deferred_in(&self, batch: &mut Batch, air: &[(usize, usize)], list_covered: bool, taken: impl Fn(usize) -> bool) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
@@ -11624,6 +11651,7 @@ impl HostList {
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         let deferred = self.deferred();
         let plan = deferred.refresh_plan.as_ref().filter(|_| batch.front && compiled_refresh() && compiled_refresh_runs());
+        let run_checks = plan.map_or(&[][..], |p| p.run_checks.as_slice());
         let mut runs = plan.map_or(&[][..], |p| p.runs.as_slice()).iter().peekable();
         let mut steps = deferred.copies.iter().enumerate();
         let mut skipped = 0;
@@ -11633,9 +11661,13 @@ impl HostList {
             if runs.peek().is_some_and(|run| run.steps.start == i)
                 && let Some(run) = runs.next()
             {
-                if batch.covers(run.key, run.from, run.to) {
+                let skip = (batch.ahead_intact && list_covered)
+                    || run_checks[run.checks.clone()].iter().all(|&(key, from, to)| batch.covers(key, from, to));
+                if skip {
                     let count = run.steps.len();
-                    let _ = steps.nth(count - 2);
+                    if count > 1 {
+                        let _ = steps.nth(count - 2);
+                    }
                     skipped += count as u64;
                     #[cfg(feature = "diagnostics")]
                     {
@@ -12291,6 +12323,10 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// `ahead` has not been trimmed by a title write since `refresh_front`.
+    ahead_intact: bool,
+    /// Per-list flag recording whether every `before_write` entry was added to `ahead`.
+    front_lists_covered: Vec<bool>,
     /// Shader-write ranges already declared in this ordered submission.
     declared: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// Per copy the submission refreshes, the span of all its refreshes, in
@@ -12523,21 +12559,25 @@ impl FrontSpans {
         }
     }
 
-    fn compiled(&mut self, at: &ByCopy<usize>, copy: usize, reads: &RefreshRanges, written: bool, part: u32, split: bool) {
+    fn compiled(&mut self, at: &ByCopy<usize>, copy: usize, reads: &RefreshRanges, written: bool, part: u32, split: bool) -> bool {
         let pieces = reads.pieces();
         if pieces.is_empty() && !written {
-            return;
+            return true;
         }
-        if let Some(span) = self.entry(at, copy) {
-            if span.written_part != part {
-                for &(from, to) in pieces {
-                    span.ranges.insert(from, to, split);
-                }
+        let Some(span) = self.entry(at, copy) else {
+            return pieces.is_empty();
+        };
+        let mut covered = pieces.is_empty();
+        if span.written_part != part {
+            for &(from, to) in pieces {
+                span.ranges.insert(from, to, split);
             }
-            if written {
-                span.written_part = part;
-            }
+            covered = true;
         }
+        if written {
+            span.written_part = part;
+        }
+        covered
     }
 
     #[cfg(test)]
@@ -13076,6 +13116,8 @@ impl Batch {
         self.ahead.clear();
         self.declared.clear();
         self.front = false;
+        self.ahead_intact = false;
+        self.front_lists_covered.clear();
         self.spans.clear();
         self.spans_at.clear();
         self.watch_spans.clear();
@@ -13584,7 +13626,14 @@ impl Batch {
     }
 
     fn invalidate_written_reads(&mut self, writes: &[(usize, usize)]) {
-        self.ahead.retain(|_, ranges| ranges.retain_unwritten(writes));
+        let mut intact = self.ahead_intact;
+        self.ahead.retain(|_, ranges| {
+            if intact && ranges.overlaps(writes) {
+                intact = false;
+            }
+            ranges.retain_unwritten(writes)
+        });
+        self.ahead_intact = intact;
         self.declared.retain(|&(_, from, to)| !touches(writes, from, to));
         self.textures.retain(|_, &mut ((from, to), _)| !touches(writes, from, to));
     }
@@ -14052,6 +14101,8 @@ impl Batch {
         let mut part = 1;
         let compiled = compiled_refresh();
         let split = disjoint_refresh_front();
+        self.front_lists_covered.clear();
+        self.front_lists_covered.resize(runs.len(), false);
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 part += 1;
@@ -14065,10 +14116,12 @@ impl Batch {
                         by.entry(std::sync::Arc::as_ptr(shadow) as usize).or_default().push((*from, *from + *len));
                     }
                 }
+                let mut all_covered = true;
                 for entry in &plan.entries {
                     let copy = std::sync::Arc::as_ptr(&entry.shadow) as usize;
-                    self.front_spans.compiled(&self.spans_at, copy, &entry.before_write, entry.written, part, split);
+                    all_covered &= self.front_spans.compiled(&self.spans_at, copy, &entry.before_write, entry.written, part, split);
                 }
+                self.front_lists_covered[n] = all_covered;
                 if wide_textures() {
                     for &index in &plan.textures {
                         if let Step::Texture(staging, _) = &deferred.copies[index]
@@ -14131,6 +14184,7 @@ impl Batch {
         let mut spans = Vec::with_capacity(cap);
         let mut split_spans = Vec::new();
         self.front = true;
+        self.ahead_intact = true;
         self.ahead.reserve(cap);
         let journal = (crate::watch::light() && journal_prefilter() && cap >= 8)
             .then(crate::watch::try_freshness)

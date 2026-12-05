@@ -13948,9 +13948,11 @@ impl Batch {
             GAPS[2].fetch_add(pieces, Ordering::Relaxed);
             GAPS[3].fetch_add(by.len() as u64, Ordering::Relaxed);
         }
-        let mut spans = Vec::new();
+        let cap = self.front_spans.order.len();
+        let mut spans = Vec::with_capacity(cap);
         let mut split_spans = Vec::new();
         self.front = true;
+        self.ahead.reserve(cap);
         for (index, ranges) in self.front_spans.due() {
             let shadow = &self.spans[index].0;
             let key = std::sync::Arc::as_ptr(shadow) as usize;

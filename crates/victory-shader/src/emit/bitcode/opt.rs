@@ -719,6 +719,14 @@ impl Module {
                     u32::MAX
                 }
             }
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.waveGetLaneIndex" => {
+                let mw = crate::emit::lower::host_max_wave();
+                if mw > 0 && mw <= 64 {
+                    mw - 1
+                } else {
+                    u32::MAX
+                }
+            }
             _ => u32::MAX,
         }
     }
@@ -842,6 +850,14 @@ impl Module {
                             None
                         }
                     }
+                    (Bin::UDiv, _, Some(kb))
+                        if bits == 32 && kb > 1 && (kb as u32).is_power_of_two() =>
+                    {
+                        let shift = self.k(ty, 32, u64::from((kb as u32).trailing_zeros()));
+                        self.insts[i as usize].op = Op::Bin(Bin::LShr, a, shift);
+                        *changed = true;
+                        None
+                    }
                     (Bin::URem, _, Some(kb))
                         if bits == 32 && kb != 0 && (kb as u32).is_power_of_two() =>
                     {
@@ -853,6 +869,26 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::And | Bin::Or, _, _) if bits == 1 => {
+                        let neg_of = |v: V| -> Option<V> {
+                            let V::Inst(xi) = v else { return None };
+                            let Op::Bin(Bin::Xor, x, y) = self.insts[xi as usize].op else {
+                                return None;
+                            };
+                            if self.int_k(y) == Some((1, 1)) {
+                                Some(x)
+                            } else if self.int_k(x) == Some((1, 1)) {
+                                Some(y)
+                            } else {
+                                None
+                            }
+                        };
+                        if neg_of(a) == Some(b) || neg_of(b) == Some(a) {
+                            Some(self.bool(op == Bin::Or))
+                        } else {
+                            None
+                        }
+                    }
                     (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
                     (Bin::LShr, _, Some(kb)) if bits == 32 && kb < 32 => {
                         if let V::Inst(si) = a
@@ -931,7 +967,46 @@ impl Module {
                         {
                             Some(x1)
                         } else {
-                            None
+                            let countbits_zero_select = |v: V| -> Option<(u32, V, V, bool, V)> {
+                                let V::Inst(ci) = v else { return None };
+                                let Op::Call(f, args) = &self.insts[ci as usize].op else {
+                                    return None;
+                                };
+                                if self.funcs[*f as usize].name != "dx.op.unaryBits.i32" {
+                                    return None;
+                                }
+                                let [op_v, sel_v] = args.as_slice() else {
+                                    return None;
+                                };
+                                if self.int_k(*op_v) != Some((32, 31)) {
+                                    return None;
+                                }
+                                let V::Inst(si) = *sel_v else { return None };
+                                let Op::Select(c, t, f_arm) = self.insts[si as usize].op else {
+                                    return None;
+                                };
+                                if self.int_k(t) == Some((32, 0)) {
+                                    Some((*f, *op_v, c, false, f_arm))
+                                } else if self.int_k(f_arm) == Some((32, 0)) {
+                                    Some((*f, *op_v, c, true, t))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let (
+                                Some((f, op_v, ca, xa_on_true, xa)),
+                                Some((_, _, cb, xb_on_true, xb)),
+                            ) = (countbits_zero_select(a), countbits_zero_select(b))
+                                && ca == cb
+                                && xa == xb
+                                && xa_on_true != xb_on_true
+                            {
+                                self.insts[i as usize].op = Op::Call(f, vec![op_v, xa]);
+                                *changed = true;
+                                None
+                            } else {
+                                None
+                            }
                         }
                     }
                     _ => None,
@@ -1008,6 +1083,17 @@ impl Module {
                         if self.int_k(other) == Some((32, 0))
                             && let V::Inst(ci) = cand
                             && let Op::Call(f, args) = &self.insts[ci as usize].op
+                            && self.funcs[*f as usize].name == "dx.op.unaryBits.i32"
+                            && let [op_v, x] = args.as_slice()
+                            && self.int_k(*op_v) == Some((32, 31))
+                        {
+                            self.insts[i as usize].op = Op::Cmp(p, *x, other);
+                            *changed = true;
+                            return None;
+                        }
+                        if self.int_k(other) == Some((32, 0))
+                            && let V::Inst(ci) = cand
+                            && let Op::Call(f, args) = &self.insts[ci as usize].op
                             && self.funcs[*f as usize].name == "dx.op.binary.i32"
                             && let [op_v, x, k_v] = args.as_slice()
                             && self.int_k(*op_v) == Some((32, 40))
@@ -1057,13 +1143,28 @@ impl Module {
                 }
                 None
             }
-            Op::Select(c, mut t, mut f) => {
+            Op::Select(mut c, mut t, mut f) => {
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }
+                let mut inner = false;
+                while let V::Inst(ci) = c
+                    && let Op::Bin(Bin::Xor, x, y) = self.insts[ci as usize].op
+                {
+                    let next = if self.int_k(y) == Some((1, 1)) {
+                        Some(x)
+                    } else if self.int_k(x) == Some((1, 1)) {
+                        Some(y)
+                    } else {
+                        None
+                    };
+                    let Some(next) = next else { break };
+                    c = next;
+                    std::mem::swap(&mut t, &mut f);
+                    inner = true;
+                }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
-                let mut inner = false;
                 while let V::Inst(x) = t
                     && let Op::Select(c2, t2, _) = self.insts[x as usize].op
                     && c2 == c
@@ -1215,8 +1316,38 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Extract(V::Inst(agg), idx) => {
+                if let Op::Call(f, _) = &self.insts[agg as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.waveActiveBallot"
+                {
+                    let mw = crate::emit::lower::host_max_wave();
+                    if (mw > 0 && mw <= 32 && idx >= 1) || (mw > 0 && mw <= 64 && idx >= 2) {
+                        return Some(self.k(ty, 32, 0));
+                    }
+                }
+                None
+            }
             Op::Call(f, ref args) => {
                 let name = self.funcs[f as usize].name.as_str();
+                if name == "dx.op.unaryBits.i32"
+                    && let [op_v, x] = args.as_slice()
+                    && let Some((32, op_code @ (31 | 32))) = self.int_k(*op_v)
+                    && let Some((32, kx)) = self.int_k(*x)
+                {
+                    let res = match op_code {
+                        31 => u64::from((kx as u32).count_ones()),
+                        32 => {
+                            let k32 = kx as u32;
+                            if k32 == 0 {
+                                u64::from(u32::MAX)
+                            } else {
+                                u64::from(k32.trailing_zeros())
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    return Some(self.k(ty, 32, res));
+                }
                 if name == "dx.op.unary.i32"
                     && let [op_v, x] = args.as_slice()
                     && self.int_k(*op_v) == Some((32, 30))
@@ -6219,5 +6350,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn folds_pow2_udiv_xor_select_unary_bits_and_wave32_ballot() {
+        let before = crate::emit::lower::TEST_HOST_WAVE.replace(Some(32));
+        let result = std::panic::catch_unwind(|| {
+            let Kit {
+                mut m,
+                b: entry,
+                writes,
+                ..
+            } = kit();
+            let i32t = m.int(32);
+            let four = m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let k0 = m.i32(0);
+            let k1 = m.i32(1);
+            let k8 = m.i32(8);
+            let k32 = m.i32(32);
+            let k_dead = m.k(i32t, 32, 0x0000_00F0);
+            let btrue = m.bool(true);
+            let bfalse = m.bool(false);
+
+            let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+            let tid2 = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k1]);
+            let lane = m.emit_dx_op(entry, "waveGetLaneIndex", Attr::ReadNone, i32t, 111, &[]);
+            let lane_uge_32 = m.cmp(entry, pred::IUGE, lane, k32);
+            let div8 = m.bin(entry, Bin::UDiv, tid, k8);
+
+            let ballot = m.emit_dx_op(entry, "waveActiveBallot", Attr::NoUnwind, four, 116, &[btrue]);
+            let hi = m.extract(entry, ballot, 1);
+            let lo = m.extract(entry, ballot, 0);
+            let c = m.cmp(entry, pred::IULT, tid, k32);
+            let s0 = m.select(entry, c, k0, lo);
+            let s1 = m.select(entry, c, lo, k0);
+            let cb0 = m.emit_dx_op(entry, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[s0]);
+            let cb1 = m.emit_dx_op(entry, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[s1]);
+            let sum_cb = m.bin(entry, Bin::Add, cb0, cb1);
+            let any_set = m.cmp(entry, pred::NE, sum_cb, k0);
+
+            let c_neg = m.bin(entry, Bin::Xor, c, btrue);
+            let c2 = m.cmp(entry, pred::IULT, tid2, k32);
+            let sel_not = m.select(entry, c_neg, bfalse, c2);
+            let sel_not_neg = m.bin(entry, Bin::Xor, sel_not, btrue);
+            let taut = m.bin(entry, Bin::Or, sel_not, sel_not_neg);
+
+            let fbl0 = m.emit_dx_op(entry, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[k0]);
+            let fbl4 = m.emit_dx_op(entry, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[k_dead]);
+
+            let sel_not_i = m.cast(entry, Cast::ZExt, sel_not, i32t);
+            let any_set_i = m.cast(entry, Cast::ZExt, any_set, i32t);
+            let lane_guard_i = m.select(entry, lane_uge_32, k32, k8);
+            let taut_i = m.select(entry, taut, k1, hi);
+
+            let _w0 = m.call(entry, writes, vec![div8, hi]);
+            let _w1 = m.call(entry, writes, vec![any_set_i, sel_not_i]);
+            let _w2 = m.call(entry, writes, vec![lane_guard_i, taut_i]);
+            let _w3 = m.call(entry, writes, vec![fbl0, fbl4]);
+            m.terminate(entry, Term::Ret);
+
+            m.optimise(ALL);
+
+            let mut saw_lshr = false;
+            let body = &m.blocks[entry].body;
+            for &id in body {
+                let op = &m.insts[id as usize].op;
+                if let Op::Bin(Bin::LShr, _, sh) = op
+                    && m.int_k(*sh) == Some((32, 3))
+                {
+                    saw_lshr = true;
+                }
+                assert!(!matches!(op, Op::Bin(Bin::UDiv, _, _)), "pow2 UDiv should lower to LShr");
+                assert!(!matches!(op, Op::Extract(_, 1)), "Wave32 ballot extract 1 should fold to 0");
+                if let Op::Call(f, args) = op
+                    && m.funcs[*f as usize].name == "dx.op.unaryBits.i32"
+                {
+                    panic!("all unaryBits (countbits + const FirstbitLo) should fold or be eliminated, found {:?}", args);
+                }
+                assert!(!matches!(op, Op::Select(..)), "inverted/constant i1 select and lane_uge_32 select should fold");
+            }
+            assert!(saw_lshr, "div8 should become lshr by 3");
+        });
+        crate::emit::lower::TEST_HOST_WAVE.set(before);
+        result.unwrap();
     }
 }

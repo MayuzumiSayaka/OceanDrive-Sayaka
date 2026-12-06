@@ -2220,30 +2220,30 @@ namespace OceanDrive
             name.Location = new Point(20, 80); sidebar.Controls.Add(name);
             Label byline = Theme.Label("by SpaYco", Theme.Body, Theme.Dim);
             byline.Location = new Point(24, 178); sidebar.Controls.Add(byline);
-            string[] names = { "Play", "Graphics & system", "Files", "Updates" };
+            string[] names = { "Play", "Graphics & system", "Files", "Updates", "Changelog" };
             for (int i = 0; i < names.Length; i++)
             {
                 int selected = i;
                 Button nav = Theme.Button(names[i], false);
-                nav.Location = new Point(16, 242 + i * 46); nav.Size = new Size(176, 40);
+                nav.Location = new Point(16, 242 + i * 44); nav.Size = new Size(176, 38);
                 nav.TextAlign = ContentAlignment.MiddleLeft; nav.Padding = new Padding(12, 0, 0, 0);
                 nav.FlatAppearance.BorderSize = 0;
                 nav.Click += delegate { SelectPage(selected); };
                 navigation.Add(nav); sidebar.Controls.Add(nav);
             }
             Button controls = Theme.Button("Keyboard & mouse", false);
-            controls.Location = new Point(16, 446); controls.Size = new Size(176, 36);
+            controls.Location = new Point(16, 480); controls.Size = new Size(176, 36);
             controls.Click += delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); };
             sidebar.Controls.Add(controls);
             Button uploadLogs = Theme.Button("Upload logs", false);
-            uploadLogs.Location = new Point(16, 492); uploadLogs.Size = new Size(176, 36);
+            uploadLogs.Location = new Point(16, 522); uploadLogs.Size = new Size(176, 36);
             uploadLogs.Click += delegate { using (UploadLogsForm f = new UploadLogsForm(store, card)) f.ShowDialog(this); };
             sidebar.Controls.Add(uploadLogs);
             Button creditsButton = Theme.Button("Credits", false);
-            creditsButton.Location = new Point(16, 550); creditsButton.Size = new Size(176, 34);
+            creditsButton.Location = new Point(16, 572); creditsButton.Size = new Size(176, 34);
             creditsButton.Click += delegate { ShowCredits(); }; sidebar.Controls.Add(creditsButton);
             Button follow = Theme.Button("Follow SpaYco on X", false);
-            follow.Location = new Point(16, 592); follow.Size = new Size(176, 34);
+            follow.Location = new Point(16, 612); follow.Size = new Size(176, 34);
             follow.Click += delegate { Process.Start("https://x.com/SpaYco"); }; sidebar.Controls.Add(follow);
             Label version = Theme.Label("Version " + Updates.Version, Theme.Small, Theme.Dim);
             version.Location = new Point(24, 690); sidebar.Controls.Add(version);
@@ -2352,6 +2352,7 @@ namespace OceanDrive
                 Location = new Point(0, 435), Font = Theme.Body, ForeColor = Theme.Text, Checked = store.Get("auto_updates", "1") == "1" };
             autoUpdates.CheckedChanged += delegate { store.Set("auto_updates", autoUpdates.Checked ? "1" : "0"); store.Save(); };
             pages[3].Controls.Add(autoUpdates);
+            BuildChangelog(pages[4]);
             Panel footer = new Panel { BackColor = Theme.Panel, Location = new Point(208, 630), Size = new Size(792, 110) };
             shellFooter = footer;
             status = new Label { Font = Theme.Small, ForeColor = Theme.Dim, Location = new Point(36, 20), Size = new Size(440, 68),
@@ -2405,10 +2406,63 @@ namespace OceanDrive
             shellSidebar.AutoScroll = true;
         }
 
+        static void BuildChangelog(Panel page)
+        {
+            string[][] releases = new string[][] {
+                new string[] {
+                    "v0.9.3",
+                    "Configuration & Live F10 Settings",
+                    "- Added 720p, 936p, 1080p (Series S), 1440p, and 4K (Series X) launcher resolutions wired directly to VICTORY_RESOLUTION.\n" +
+                    "- Fixed DLSS (DLAA, Ultra Performance, Streamline auto-discovery) and Frame Generation (2x/3x/4x, Off, automatic DLSS enable when turning on DLSS Frame Gen).\n" +
+                    "- Unlocked launcher-initialized options in the in-game F10 Settings menu so DLSS, Frame Generation, Reflex, and Sharpening can be changed live."
+                },
+                new string[] {
+                    "v0.9.2",
+                    "In-App Updater Compatibility",
+                    "- Moved packaged replacement shaders into D3D12/shader-replace/ so existing 0.1.x and 0.9.0 launchers update cleanly in-app.\n" +
+                    "- Updated runtime lookup and updater staging validation to accept both shader-replace/ and D3D12/shader-replace/."
+                },
+                new string[] {
+                    "v0.9.1",
+                    "Replacement Shaders & 0.9 Hybrid Engine",
+                    "- Bundled all 154 compiled DXR ray-tracing and water dark-block fix replacement shaders into release packages.\n" +
+                    "- Built on the 0.9.0 hybrid engine: hardware DXR ray tracing, D3D12MA memory/barrier engine, async world-geometry PSO compilation, automatic NVIDIA shader-heap nvprofile setup, keyboard keycap prompts, Series S TAAU fallback, and Ocean Drive themed in-game overlays & Benchmark HUD (F9)."
+                }
+            };
+            int y = 4;
+            Font titleFont = Scaling.Font("Segoe UI Semibold", 13f);
+            Font subFont = Scaling.Font("Segoe UI Semibold", 10.5f);
+            foreach (string[] entry in releases)
+            {
+                Panel card = new Panel { BackColor = Theme.Panel, Location = new Point(0, y), Width = 684 };
+                Label ver = Theme.Label(entry[0], titleFont, Theme.Accent);
+                ver.Location = new Point(18, 14);
+                card.Controls.Add(ver);
+                Label sub = Theme.Label(entry[1], subFont, Theme.Dim);
+                sub.Location = new Point(18 + ver.PreferredWidth + 10, 17);
+                card.Controls.Add(sub);
+                Label notes = new Label
+                {
+                    Text = entry[2],
+                    Font = Theme.Body,
+                    ForeColor = Theme.Text,
+                    Location = new Point(18, 46),
+                    MaximumSize = new Size(648, 0),
+                    AutoSize = true
+                };
+                card.Controls.Add(notes);
+                card.Height = notes.Location.Y + notes.PreferredHeight + 16;
+                page.Controls.Add(card);
+                y = card.Bottom + 14;
+            }
+            page.AutoScrollMinSize = new Size(0, y + 12);
+        }
+
         void SelectPage(int selected)
         {
             string[] subtitles = { "Your game, your settings. Ready when you are.", "Tune the picture, performance and runtime.",
-                "Keep your game, runtime and cache in the right place.", "New builds, without setting everything up again." };
+                "Keep your game, runtime and cache in the right place.", "New builds, without setting everything up again.",
+                "Recent changes and improvements in Ocean Drive." };
             for (int i = 0; i < pages.Count; i++)
             {
                 pages[i].Visible = i == selected;

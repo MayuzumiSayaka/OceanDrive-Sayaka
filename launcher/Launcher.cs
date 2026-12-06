@@ -2424,6 +2424,11 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.9",
+                    "Focus Mode Single-Key Binding",
+                    "- Pressing H alone on KBM now triggers Focus Mode directly (sending both stick clicks + INPUT_SPECIAL_ABILITY) without requiring Shift + H."
+                },
+                new string[] {
                     "v0.9.8",
                     "Controllers, Ray Tracing Settings & Wheel Heal Fix",
                     "- Bundled SDL3.dll (D3D12/SDL3.dll) for native PlayStation (DualShock 4 / DualSense / DualSense Edge) and non-XInput controller support, and disabled KBM bindings/mouselook when Launcher Input is set to Controller.\n" +
@@ -2436,13 +2441,6 @@ namespace OceanDrive
                     "v0.9.4",
                     "Launcher Changelog",
                     "- Added the Changelog tab to the launcher sidebar showing recent updates."
-                },
-                new string[] {
-                    "v0.9.3",
-                    "Configuration & Live F10 Settings",
-                    "- Added 720p, 936p, 1080p (Series S), 1440p, and 4K (Series X) launcher resolutions wired directly to VICTORY_RESOLUTION.\n" +
-                    "- Fixed DLSS (DLAA, Ultra Performance, Streamline auto-discovery) and Frame Generation (2x/3x/4x, Off, automatic DLSS enable when turning on DLSS Frame Gen).\n" +
-                    "- Unlocked launcher-initialized options in the in-game F10 Settings menu so DLSS, Frame Generation, Reflex, and Sharpening can be changed live."
                 }
             };
             int y = 4;

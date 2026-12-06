@@ -324,7 +324,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if waits_for_all() {
-            wait_for(p, frame);
+            if p.computes() || p.lasting() || wait_all_graphics() {
+                wait_for(p, frame);
+            }
         } else {
             wait(p, frame);
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -333,6 +335,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+fn wait_all_graphics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_PIPELINES").is_some_and(|v| v == "1"))
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,

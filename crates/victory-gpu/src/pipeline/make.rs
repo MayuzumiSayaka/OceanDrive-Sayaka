@@ -490,8 +490,20 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     if waited >= Duration::from_millis(50) {
+        let kind = if p.computes() {
+            "compute"
+        } else if p.lasting() {
+            "bake"
+        } else if p.graphics.as_deref().is_some_and(GraphicsState::is_depth_tested_geometry) {
+            "graphics_depth"
+        } else {
+            "graphics_no_depth"
+        };
+        let rts = p.graphics.as_deref().map_or(0, |g| g.targets.NumRenderTargets);
         tracing::info!(
             ms = waited.as_millis() as u64,
+            kind,
+            rts,
             made_here,
             frame,
             being_made = waiting(),

@@ -46,7 +46,7 @@ Yve, qlfu, Ethan Anderson, Wiktorxd-1, 0xkn0wh3r3,
 harrisotiropoulos-jpg, mint17, BE29ZZ, ToolxMaster,
 Miquella135, adrianmjim, Robotniq, Capt-Speed,
 henriazz10, shawn, Spexivus, joroyt, tightfall,
-Joshua Odom, Geckomacabre, cxy0072019-sketch and JokerAttack.
+Joshua Odom, Geckomacabre, cxy0072019-sketch, JokerAttack and CNF.
 
 holdmysocks / SixNG - RDS5/ETPF texture-store format research
 https://github.com/holdmysocks/SixNG

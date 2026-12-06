@@ -511,8 +511,10 @@ pub(super) static LAYOUT_CACHE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 1024;
 
-/// Target byte size per parallel copy task into upload memory.
+/// Target byte size per parallel copy task into upload memory for moderate transfers.
 const COPY_TASK_BYTES: usize = 128 << 10;
+/// Maximum byte size per parallel copy task when slicing multi-megabyte transfers.
+const COPY_TASK_MAX_BYTES: usize = 512 << 10;
 /// Minimum total long-run copy bytes to parallelize when there is no scatter work.
 const PARALLEL_COPY_MIN_BYTES: u64 = 64 << 10;
 /// Minimum copy length to bypass L3 cache with non-temporal AVX2 streaming
@@ -585,37 +587,37 @@ fn stream_fence() {
     }
 }
 
-/// Slices large copy runs into [`COPY_TASK_BYTES`] pieces and packs smaller runs
-/// into contiguous task ranges `(piece_start, piece_end)` of ~[`COPY_TASK_BYTES`]
+/// Slices large copy runs into `task_bytes` pieces and packs smaller runs
+/// into contiguous task ranges `(piece_start, piece_end)` of ~`task_bytes`
 /// so parallel workers fill upload memory concurrently without fine-grained
 /// claiming overhead.
-fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
+fn pack_copy_tasks(moves: &[(usize, usize, usize)], task_bytes: usize) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
     let mut pieces = Vec::with_capacity(moves.len());
     let mut tasks = Vec::new();
     let mut task_start = 0usize;
-    let mut task_bytes = 0usize;
+    let mut bytes = 0usize;
     for &(mut from, mut to, mut len) in moves {
-        while len > COPY_TASK_BYTES {
-            if task_bytes > 0 {
+        while len > task_bytes {
+            if bytes > 0 {
                 tasks.push((task_start, pieces.len()));
                 task_start = pieces.len();
-                task_bytes = 0;
+                bytes = 0;
             }
-            pieces.push((from, to, COPY_TASK_BYTES));
+            pieces.push((from, to, task_bytes));
             tasks.push((task_start, pieces.len()));
             task_start = pieces.len();
-            from += COPY_TASK_BYTES;
-            to += COPY_TASK_BYTES;
-            len -= COPY_TASK_BYTES;
+            from += task_bytes;
+            to += task_bytes;
+            len -= task_bytes;
         }
         if len > 0 {
-            if task_bytes > 0 && task_bytes + len > COPY_TASK_BYTES {
+            if bytes > 0 && bytes + len > task_bytes {
                 tasks.push((task_start, pieces.len()));
                 task_start = pieces.len();
-                task_bytes = 0;
+                bytes = 0;
             }
             pieces.push((from, to, len));
-            task_bytes += len;
+            bytes += len;
         }
     }
     if task_start < pieces.len() {
@@ -675,7 +677,8 @@ fn take_with_limit(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let stream = writeback() && !on_card();
     let parallelize_copies = !moves.is_empty() && (n_scatter != 0 || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
     if parallelize_copies {
-        let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
+        let task_bytes = ((total_run_bytes as usize) / 16).clamp(COPY_TASK_BYTES, COPY_TASK_MAX_BYTES);
+        let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves, task_bytes);
         let total_tasks = n_scatter + copy_tasks.len();
         let one = |i: usize| {
             if i < n_scatter {
@@ -1145,7 +1148,7 @@ mod tests {
             (0x10_0000, 0x20_0000, COPY_TASK_BYTES * 2 + 5000),
             (0x90_0000, 0xa0_0000, 1024),
         ];
-        let (pieces, tasks) = pack_copy_tasks(&moves);
+        let (pieces, tasks) = pack_copy_tasks(&moves, COPY_TASK_BYTES);
         assert!(tasks.len() >= 3);
         let mut covered = 0usize;
         let mut reconstructed = Vec::new();

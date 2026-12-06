@@ -14124,6 +14124,11 @@ impl Batch {
         let mut due = Vec::new();
         self.front_spans.begin(self.spans_at.len());
         #[cfg(feature = "diagnostics")]
+        let track_gaps = {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| crate::switch::on("VICTORY_GAPS"))
+        };
+        #[cfg(feature = "diagnostics")]
         let mut by: ByCopy<Vec<(usize, usize)>> = ByCopy::default();
         let mut part = 1;
         let compiled = compiled_refresh();
@@ -14138,9 +14143,11 @@ impl Batch {
             if let Some(plan) = deferred.refresh_plan.as_ref().filter(|_| compiled) {
                 // Gap diagnostics count original reads, including after writes.
                 #[cfg(feature = "diagnostics")]
-                for step in &deferred.copies {
-                    if let Step::Refresh(shadow, from, len) = step {
-                        by.entry(std::sync::Arc::as_ptr(shadow) as usize).or_default().push((*from, *from + *len));
+                if track_gaps {
+                    for step in &deferred.copies {
+                        if let Step::Refresh(shadow, from, len) = step {
+                            by.entry(std::sync::Arc::as_ptr(shadow) as usize).or_default().push((*from, *from + *len));
+                        }
                     }
                 }
                 let mut all_covered = true;
@@ -14165,7 +14172,9 @@ impl Batch {
                     Step::Refresh(shadow, at, len) => {
                         let copy = std::sync::Arc::as_ptr(shadow) as usize;
                         #[cfg(feature = "diagnostics")]
-                        by.entry(copy).or_default().push((*at, *at + *len));
+                        if track_gaps {
+                            by.entry(copy).or_default().push((*at, *at + *len));
+                        }
                         self.front_spans.touch(&self.spans_at, Touch::Refresh(copy, *at, *at + *len), part, split);
                     }
                     Step::GpuWrite(shadow, ..) => {
@@ -14183,7 +14192,7 @@ impl Batch {
         }
         // Diagnostics: how much of each copy's one span its refreshes really ask for (see `GAPS`).
         #[cfg(feature = "diagnostics")]
-        {
+        if track_gaps {
             const NEAR: usize = 64 << 10;
             let (mut span, mut exact, mut pieces) = (0u64, 0u64, 0u64);
             for ranges in by.values_mut() {
@@ -14213,7 +14222,10 @@ impl Batch {
         self.front = true;
         self.ahead_intact = true;
         self.ahead.reserve(cap);
-        let journal = (crate::watch::light() && journal_prefilter() && cap >= 8)
+        let journal = (crate::watch::light()
+            && journal_prefilter()
+            && cap >= 8
+            && (cap <= Self::SERIAL_REFRESH_LIMIT || !wide_refresh() || !prefilter_large()))
             .then(crate::watch::try_freshness)
             .flatten();
         let mut fast_fresh = 0u64;

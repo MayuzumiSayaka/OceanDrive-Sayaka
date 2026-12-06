@@ -91,6 +91,14 @@ impl Default for GraphicsState {
     }
 }
 
+impl GraphicsState {
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.targets.NumRenderTargets > 0
+    }
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(

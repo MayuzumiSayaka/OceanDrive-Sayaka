@@ -595,7 +595,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit_with_rules(&c, &native, &p, &st, &io, &res, rules)
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -607,7 +607,20 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    let emit_shader = || emit_program_with_wave_retries(c, native, p, st, io, res);
+    let rules = by_hash::rules_for_program(native.code.len(), by_hash::fnv1a_64(&native.code));
+    emit_with_rules(c, native, p, st, io, res, rules)
+}
+
+fn emit_with_rules(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    rules: &'static by_hash::Rules,
+) -> Result<HostShader, ShaderError> {
+    let emit_shader = || emit_program_with_wave_retries(c, native, p, st, io, res, rules);
     let attempted = || match emit_shader() {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(emit_shader)
@@ -631,10 +644,11 @@ fn emit_program_with_wave_retries(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    rules: &'static by_hash::Rules,
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    let original = emit_program(c, native, p, st, io, res);
+    let original = emit_program(c, native, p, st, io, res, rules);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -724,7 +738,7 @@ fn emit_program_with_wave_retries(
         ];
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
+                let again = emit_program(c, native, p, st, io, res, rules);
                 report(name, &again);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
@@ -791,7 +805,7 @@ fn emit_program_with_wave_retries(
         // (`without_skips` + group barriers) last as a fallback if local waves cannot lower it.
         if local_on && !exact_only {
             if idiom(p, st) {
-                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res, rules));
                 report("local waves (idiom)", &local);
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
@@ -801,7 +815,7 @@ fn emit_program_with_wave_retries(
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st)
                 {
-                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res, rules));
                     report(&format!("local waves (idiom), {name}"), &local);
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
@@ -823,7 +837,7 @@ fn emit_program_with_wave_retries(
                 Some(p),
             ];
             if let Some(base) = bases.into_iter().flatten().next() {
-                let again = widen(c, native, base, why, driver_loop, wide_on);
+                let again = widen(c, native, base, why, driver_loop, wide_on, rules);
                 report("wave-wide branches", &again);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
@@ -832,7 +846,7 @@ fn emit_program_with_wave_retries(
         }
         if local_on && !exact_only && !strict {
             if !idiom(p, st) {
-                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res, rules));
                 report("local waves (APPROXIMATE)", &local);
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
@@ -842,21 +856,21 @@ fn emit_program_with_wave_retries(
                 if let Some((p, st, io, res)) = f
                     && !idiom(p, st)
                 {
-                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res, rules));
                     report(&format!("local waves (APPROXIMATE), {name}"), &local);
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
-            let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+            let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res, rules));
             report("local waves (APPROXIMATE, any mask)", &local);
             if done(&local) {
                 return local.map(|(shader, _)| shader);
             }
             for (name, f) in &forms {
                 if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res, rules));
                     report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
@@ -866,7 +880,7 @@ fn emit_program_with_wave_retries(
         }
         let deep = deep.or_else(|| if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None });
         if let Some((p, st, io, res)) = &deep {
-            let again = emit_program(c, native, p, st, io, res);
+            let again = emit_program(c, native, p, st, io, res, rules);
             report("without skips, scalars followed", &again);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -882,10 +896,10 @@ fn emit_program_with_wave_retries(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false, rules);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                Err(_) => emit_program(c, native, p, st, io, res, rules),
             }
         }
         other => other,
@@ -914,7 +928,7 @@ fn emit_program_with_wave_retries(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+    emit_program(c, native, &p, &st, &io, &res, rules).and_then(supported)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -932,6 +946,7 @@ fn widen(
     why: bool,
     active_loop_only: bool,
     groups: bool,
+    rules: &'static by_hash::Rules,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -961,9 +976,9 @@ fn widen(
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = if pairs {
-            lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, &res))
+            lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, &res, rules))
         } else {
-            emit_program(c, native, p, &st, &io, &res)
+            emit_program(c, native, p, &st, &io, &res, rules)
         };
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
@@ -1069,8 +1084,9 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    rules: &'static by_hash::Rules,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let first = emit_program_plain(c, native, p, st, io, res);
+    let first = emit_program_plain(c, native, p, st, io, res, rules);
     let Ok((_, Some(wave))) = &first else {
         return first;
     };
@@ -1087,7 +1103,7 @@ fn emit_program(
     let needs = lower::take_needs();
     let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-        emit_program_plain(c, native, p, &st, io, &res)
+        emit_program_plain(c, native, p, &st, io, &res, rules)
     });
     let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
     match again {
@@ -1123,6 +1139,7 @@ fn emit_program_plain(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    rules: &'static by_hash::Rules,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -1200,6 +1217,7 @@ fn emit_program_plain(
         st,
         io,
         res,
+        rules,
         inputs,
         outputs,
         prims,
@@ -1702,6 +1720,7 @@ mod tests {
                 st: &st,
                 io: &io,
                 res: &res,
+                rules: &by_hash::DEFAULT_RULES,
                 inputs: vec![],
                 outputs,
                 prims: vec![],
@@ -2854,6 +2873,7 @@ mod tests {
             st: &st,
             io: &io,
             res: &res,
+            rules: &super::by_hash::DEFAULT_RULES,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -3011,6 +3031,7 @@ mod tests {
             st: &st,
             io: &io,
             res: &res,
+            rules: &super::by_hash::DEFAULT_RULES,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),

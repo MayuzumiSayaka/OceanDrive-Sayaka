@@ -32,15 +32,15 @@ struct Copied {
     /// Number of non-zero entries in `pages`; kept exact across every mutation
     /// so `all_copied()` runs in O(1).
     copied_pages: usize,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `pages`.
-    ranged: [(usize, usize, u64); 2],
+    /// Ranges of title memory taken whole (longest plus recent distinct
+    /// intervals) and the asking after which each was ([`Shadow::copy_stale`]).
+    /// A page a range holds in part cannot say so in `pages`.
+    ranged: [(usize, usize, u64); 8],
 }
 
 impl Copied {
     fn new(pages: usize) -> Self {
-        Self { pages: vec![0; pages], copied_pages: 0, ranged: [(0, 0, 0); 2] }
+        Self { pages: vec![0; pages], copied_pages: 0, ranged: [(0, 0, 0); 8] }
     }
 
     #[inline]
@@ -2120,7 +2120,7 @@ pub(crate) fn backing_changed(start: usize, len: usize) {
         if let Some(shadow) = target.upgrade() {
             let mut copied = shadow.copied.write().unwrap_or_else(|e| e.into_inner());
             copied.fill_pages(0);
-            copied.ranged = [(0, 0, 0); 2];
+            copied.ranged = [(0, 0, 0); 8];
             shadow.watched.store(RETRY_BACKING, Ordering::Release);
         }
     }
@@ -2180,7 +2180,7 @@ mod backing_tests {
         assert_eq!(shadow.watched.load(Ordering::Acquire), RETRY_BACKING);
         assert_ne!(token(&shadow), before);
         assert!(shadow.copied.read().unwrap().pages.iter().all(|&page| page == 0));
-        assert_eq!(shadow.copied.read().unwrap().ranged, [(0, 0, 0); 2]);
+        assert_eq!(shadow.copied.read().unwrap().ranged, [(0, 0, 0); 8]);
         let current = token(&shadow);
         await_backing(&shadow, Some(current));
         assert_eq!(shadow.watched.load(Ordering::Acquire), NOT_WATCHED);
@@ -5550,7 +5550,7 @@ impl Shadow {
 
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
-    fn ranged_in(ranged: &[(usize, usize, u64); 2], from: usize, to: usize) -> u64 {
+    fn ranged_in(ranged: &[(usize, usize, u64); 8], from: usize, to: usize) -> u64 {
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
 
@@ -5689,9 +5689,13 @@ impl Shadow {
         if crate::watch::light() {
             copied.promote_partials(from, to, start, end, now, written);
             // All of the range is in the copy as of this asking.
-            copied.ranged[0] = (from, to, now);
-            if to - from >= copied.ranged[1].1 - copied.ranged[1].0 {
-                copied.ranged[1] = (from, to, now);
+            if to - from >= copied.ranged[0].1 - copied.ranged[0].0 {
+                copied.ranged[0] = (from, to, now);
+            }
+            if let Some(slot) = copied.ranged[1..].iter_mut().find(|r| r.0 == from && r.1 == to) {
+                *slot = (from, to, now);
+            } else if let Some(slot) = copied.ranged[1..].iter_mut().min_by_key(|r| r.2) {
+                *slot = (from, to, now);
             }
             if runs.is_empty() && !self.has_pending.load(Ordering::Acquire) {
                 self.publish_fast_clean(from, to, now);

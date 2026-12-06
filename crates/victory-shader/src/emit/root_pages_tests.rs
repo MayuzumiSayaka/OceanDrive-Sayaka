@@ -65,6 +65,7 @@ fn shader(load: &str) -> HostShader {
     let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = crate::io::raise(&p, &native).unwrap();
     let l = lower::lower(&lower::Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+        rules: &super::by_hash::DEFAULT_RULES,
         inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 }).unwrap();
     let mut dxil = l.dxil;
     let mut v = validator::Validator::load(validator::Validator::default_path().as_deref()).unwrap();

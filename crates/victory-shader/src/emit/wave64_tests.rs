@@ -125,6 +125,7 @@ fn lowered_counted(
         st: &st,
         io: &io,
         res: &res,
+        rules: &super::by_hash::DEFAULT_RULES,
         inputs: Vec::new(),
         outputs: Vec::new(),
         prims: Vec::new(),
@@ -263,6 +264,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         st: &st,
         io: &io,
         res: &res,
+        rules: &super::by_hash::DEFAULT_RULES,
         inputs: Vec::new(),
         outputs: Vec::new(),
         prims: Vec::new(),
@@ -753,6 +755,7 @@ fn lowered_with_wave(
         st: &st,
         io: &io,
         res: &res,
+        rules: &super::by_hash::DEFAULT_RULES,
         inputs: Vec::new(),
         outputs: Vec::new(),
         prims: Vec::new(),
@@ -842,9 +845,9 @@ fn host_loop_retry_keeps_the_blocks_that_need_guest_wave_widening() {
 
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     lower::take_needs();
-    let first = super::emit_program(&c, &native, &p, &st, &io, &res);
+    let first = super::emit_program(&c, &native, &p, &st, &io, &res, &super::by_hash::DEFAULT_RULES);
     let needs = lower::take_needs();
-    let widened = super::widen(&c, &native, &p, false, false, true);
+    let widened = super::widen(&c, &native, &p, false, false, true, &super::by_hash::DEFAULT_RULES);
     lower::TEST_HOST_WAVE.set(was);
 
     assert_eq!(first.expect("initial attempt").1, Some(64));

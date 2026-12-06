@@ -76,6 +76,7 @@ pub(crate) struct Parts<'a> {
     pub st: &'a Structured,
     pub io: &'a Io,
     pub res: &'a Resources,
+    pub rules: &'static super::by_hash::Rules,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     pub prims: Vec<SigElement>,
@@ -1869,7 +1870,7 @@ impl<'a> Lower<'a> {
                                 !lds(b, k, inst) || all.get(b).copied().unwrap_or(false)
                             })
                         });
-                        let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
+                        let mut lds_ok = x.rules.own_barriers || !(s.lds_dwords > 0 && group > 32) || ok;
                         if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, &lds_order.unordered) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
@@ -1887,7 +1888,7 @@ impl<'a> Lower<'a> {
                         }
                         if lds_ok {
                             wave = 32;
-                            split_lds = s.lds_dwords > 0 && group > 32;
+                            split_lds = !x.rules.own_barriers && s.lds_dwords > 0 && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through exchange dwords past the program's LDS
@@ -14261,6 +14262,7 @@ mod tests {
             st: &st,
             io: &io,
             res: &res,
+            rules: &crate::emit::by_hash::DEFAULT_RULES,
             inputs: vec![],
             outputs: vec![],
             prims: vec![],
@@ -14311,6 +14313,7 @@ mod tests {
             st: &st,
             io: &io,
             res: &res,
+            rules: &crate::emit::by_hash::DEFAULT_RULES,
             inputs: vec![],
             outputs: vec![],
             prims: vec![],
@@ -14481,6 +14484,7 @@ mod tests {
             st: &st,
             io: &io,
             res: &res,
+            rules: &crate::emit::by_hash::DEFAULT_RULES,
             inputs: vec![],
             outputs: vec![],
             prims: vec![],

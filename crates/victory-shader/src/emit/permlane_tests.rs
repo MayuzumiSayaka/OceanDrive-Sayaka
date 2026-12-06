@@ -89,6 +89,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
         st: &st,
         io: &io,
         res: &res,
+        rules: &super::by_hash::DEFAULT_RULES,
         inputs: Vec::new(),
         outputs: Vec::new(),
         prims: Vec::new(),

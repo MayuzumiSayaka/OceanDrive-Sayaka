@@ -58,6 +58,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         st: &st,
         io: &io,
         res: &res,
+        rules: &super::by_hash::DEFAULT_RULES,
         inputs: Vec::new(),
         outputs: Vec::new(),
         prims: Vec::new(),

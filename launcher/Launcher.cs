@@ -479,6 +479,10 @@ namespace OceanDrive
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
+                new Opt("raytracing", "Ray Tracing", false, "auto",
+                    new string[] { "auto", "ultra", "high", "low" },
+                    new string[] { "Auto (console profile default)", "Ultra (max RT shadows & BVH)", "High (RT shadows on)", "Low (lighter RT shadows & BVH)" },
+                    "Hardware DXR ray-tracing shadows and BVH quality. Auto leaves the console profile's own settings (Series X has full RT enabled). Can also be fine-tuned live in the F10 Settings menu."),
                 new Opt("display", "Display", false, "fullscreen",
                     new string[] { "fullscreen", "borderless", "windowed" },
                     new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
@@ -618,6 +622,7 @@ namespace OceanDrive
             "VICTORY_TEXTURE_REUSE_FULL",
             "VICTORY_PERF_OVERLAY",
             "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "VICTORY_UPSCALER_SCALE", "VICTORY_FRAME_GENERATION", "VICTORY_FRAME_GENERATOR",
+            "VICTORY_BVH_QUALITY", "VICTORY_RT_DIRECTIONAL_SHADOWS", "VICTORY_RT_LOCAL_SHADOWS", "VICTORY_RT_LOD_LIGHT_SHADOWS", "VICTORY_RT_DYNAMIC_SHADOWS",
             "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
         };
 
@@ -704,6 +709,15 @@ namespace OceanDrive
                 env["VICTORY_FRAMEGEN"] = "0";
             }
             if (s.Get("perf_overlay", "0") == "1") env["VICTORY_PERF_OVERLAY"] = "1";
+            string rt = s.Get("raytracing", "auto");
+            if (rt == "ultra" || rt == "high" || rt == "low")
+            {
+                env["VICTORY_BVH_QUALITY"] = rt;
+                env["VICTORY_RT_DIRECTIONAL_SHADOWS"] = rt;
+                env["VICTORY_RT_LOCAL_SHADOWS"] = rt;
+                env["VICTORY_RT_LOD_LIGHT_SHADOWS"] = rt == "low" ? "off" : "on";
+                env["VICTORY_RT_DYNAMIC_SHADOWS"] = rt == "low" ? "off" : "on";
+            }
             double limit;
             if (double.TryParse(s.Get("vram", "auto"), out limit)) env["VICTORY_VRAM_BUDGET_MB"] = ((int)(limit * 1024)).ToString();
             string textures = s.Get("textures", "auto");
@@ -2485,7 +2499,8 @@ namespace OceanDrive
             settingsSummary.Text = (card.Name.Length > 0 ? card.Name : "Graphics adapter not detected") + "\r\n" +
                 store.Get("resolution", "1080") + (store.Get("resolution", "1080") == "4k" ? "" : "p") +
                 "  /  DLSS: " + store.Get("dlss", "balanced") + "  /  Frame generation: " +
-                (store.Get("framegen", "1") == "0" ? "off" : store.Get("framegen", "1") == "1" ? "2x" : store.Get("framegen", "1") == "3" ? "3x" : store.Get("framegen", "1") == "4" ? "4x" : store.Get("framegen", "1"));
+                (store.Get("framegen", "1") == "0" ? "off" : store.Get("framegen", "1") == "1" ? "2x" : store.Get("framegen", "1") == "3" ? "3x" : store.Get("framegen", "1") == "4" ? "4x" : store.Get("framegen", "1")) +
+                "  /  RT: " + store.Get("raytracing", "auto");
         }
 
         TextBox PathRow(string label, int x, int y, int w, Action pick, Control parent)

@@ -799,8 +799,14 @@ const MOUSE_AXIS_X: u32 = AXIS_BASE + AXIS_COUNT as u32;
 const MOUSE_AXIS_Y: u32 = MOUSE_AXIS_X + 1;
 const KEY_WORDS: usize = 4;
 const SOURCE_WORDS: usize = KEY_WORDS + (AXIS_COUNT + 2).div_ceil(64);
-const MOUSE_SCALE: f32 = 0.08;
-const MOUSE_DEADZONE: f32 = 0.16;
+/// Counts per second that reach full look deflection at sensitivity 1.0.
+const MOUSE_FULL_CPS: f32 = 1200.0;
+/// Radial deadzone lift to clear RAGE's internal camera stick deadzone without distorting angles.
+const MOUSE_DEADZONE: f32 = 0.14;
+/// Exponential smoothing time constant (seconds) for velocity stability across uneven poll intervals.
+const MOUSE_SMOOTH_S: f32 = 0.014;
+/// Idle timeout after which velocity snaps cleanly to zero.
+const MOUSE_IDLE_MS: u64 = 18;
 
 static MOUSE_DELTA: [std::sync::atomic::AtomicI32; 2] = [
     std::sync::atomic::AtomicI32::new(0),
@@ -913,6 +919,8 @@ struct HostKeys {
     delivered_axes: [i8; AXIS_COUNT],
     mouse: [f32; 2],
     delivered_mouse: [f32; 2],
+    mouse_vel: [f32; 2],
+    mouse_poll: Option<Instant>,
     mouse_at: Option<Instant>,
     pending: Vec<Event>,
 }
@@ -924,6 +932,8 @@ static HOST_KEYS: Mutex<HostKeys> = Mutex::new(HostKeys {
     delivered_axes: [0; AXIS_COUNT],
     mouse: [0.0; 2],
     delivered_mouse: [0.0; 2],
+    mouse_vel: [0.0; 2],
+    mouse_poll: None,
     mouse_at: None,
     pending: Vec::new(),
 });
@@ -988,8 +998,21 @@ impl HostKeys {
     }
 }
 
-/// Accumulates raw host mouse deltas for delivery once per game frame
-/// in [`deliver_host_keys`], avoiding 8ms poll-thread zeroing between frames.
+/// Maps smoothed mouse velocity (counts/sec) radially into `[-1.0, 1.0]`
+/// preserving exact 360-degree movement angles while clearing RAGE's deadzone.
+fn mouse_velocity_to_axis(vx: f32, vy: f32, sensitivity: f32, invert_y: bool) -> [f32; 2] {
+    let sx = vx * sensitivity / MOUSE_FULL_CPS;
+    let sy = (if invert_y { -vy } else { vy }) * sensitivity / MOUSE_FULL_CPS;
+    let r = sx.hypot(sy);
+    if r < 1e-4 {
+        return [0.0, 0.0];
+    }
+    let mag = (MOUSE_DEADZONE + r.min(1.0) * (1.0 - MOUSE_DEADZONE)).min(1.0);
+    let scale = mag / r;
+    [(sx * scale).clamp(-1.0, 1.0), (sy * scale).clamp(-1.0, 1.0)]
+}
+/// Accumulates raw host mouse deltas for time-normalized velocity delivery
+/// in [`deliver_host_keys`].
 pub fn sample_host_mouse(dx: i32, dy: i32, sensitivity: f32, invert_y: bool) {
     if !TITLE_MOD.load(Relaxed) || !ready() {
         return;
@@ -1048,46 +1071,51 @@ pub fn deliver_host_keys() {
     };
     let events = {
         let mut host = HOST_KEYS.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let dt = host
+            .mouse_poll
+            .map_or(0.008, |prev| now.duration_since(prev).as_secs_f32())
+            .clamp(0.0005, 0.05);
+        host.mouse_poll = Some(now);
         let dx = MOUSE_DELTA[0].swap(0, Relaxed);
         let dy = MOUSE_DELTA[1].swap(0, Relaxed);
         if dx != 0 || dy != 0 {
-            let packed = MOUSE_CONFIG.load(Relaxed);
-            let sensitivity = if packed == 0 {
-                1.0
-            } else {
-                (packed & 0x7fff_ffff) as f32 / 100.0
-            };
-            let invert_y = (packed >> 31) != 0;
-            let map_delta = |delta: i32, invert: bool| -> f32 {
-                if delta == 0 {
-                    return 0.0;
-                }
-                let raw = (delta as f32 * MOUSE_SCALE * sensitivity) * if invert { -1.0 } else { 1.0 };
-                let mag = (MOUSE_DEADZONE + raw.abs() * (1.0 - MOUSE_DEADZONE)).min(1.0);
-                raw.signum() * mag
-            };
-            let next_mouse = [
-                if title_bindings::linked(MOUSE_AXIS_X) {
-                    map_delta(dx, false)
-                } else {
-                    0.0
-                },
-                if title_bindings::linked(MOUSE_AXIS_Y) {
-                    map_delta(dy, invert_y)
-                } else {
-                    0.0
-                },
-            ];
-            host.mouse_at = Some(Instant::now());
-            if host.mouse != next_mouse {
-                host.queue_mouse(next_mouse);
-            }
-        } else if host.mouse != [0.0; 2]
-            && host
-                .mouse_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_millis(2))
+            host.mouse_at = Some(now);
+        }
+        let idle = host
+            .mouse_at
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(MOUSE_IDLE_MS));
+        if idle {
+            host.mouse_vel = [0.0, 0.0];
+        } else {
+            let alpha = (dt / MOUSE_SMOOTH_S).min(1.0);
+            let inst_vx = dx as f32 / dt;
+            let inst_vy = dy as f32 / dt;
+            host.mouse_vel[0] += (inst_vx - host.mouse_vel[0]) * alpha;
+            host.mouse_vel[1] += (inst_vy - host.mouse_vel[1]) * alpha;
+        }
+        let packed = MOUSE_CONFIG.load(Relaxed);
+        let sensitivity = if packed == 0 {
+            1.0
+        } else {
+            (packed & 0x7fff_ffff) as f32 / 100.0
+        };
+        let invert_y = (packed >> 31) != 0;
+        let [mx, my] = mouse_velocity_to_axis(
+            host.mouse_vel[0],
+            host.mouse_vel[1],
+            sensitivity,
+            invert_y,
+        );
+        let next_mouse = [
+            if title_bindings::linked(MOUSE_AXIS_X) { mx } else { 0.0 },
+            if title_bindings::linked(MOUSE_AXIS_Y) { my } else { 0.0 },
+        ];
+        if (host.mouse[0] - next_mouse[0]).abs() > 1e-4
+            || (host.mouse[1] - next_mouse[1]).abs() > 1e-4
+            || (next_mouse == [0.0; 2] && host.mouse != [0.0; 2])
         {
-            host.queue_mouse([0.0; 2]);
+            host.queue_mouse(next_mouse);
         }
         if host.pending.is_empty() {
             return;
@@ -1332,5 +1360,15 @@ mod tests {
         assert_eq!(down.0, joaat("INPUT_MOVE_UD"));
         assert_eq!(up.1, down.1);
         assert_eq!(up.2, 2);
+    }
+
+    #[test]
+    fn radial_mouse_velocity_preserves_angle_and_clears_deadzone() {
+        let [x, y] = mouse_velocity_to_axis(300.0, 100.0, 1.0, false);
+        assert!(x > 0.0 && y > 0.0);
+        // Exact 3:1 angle preserved (no per-axis square deadzone distortion).
+        assert!((x / y - 3.0).abs() < 1e-4);
+        assert!(x.hypot(y) > MOUSE_DEADZONE);
+        assert_eq!(mouse_velocity_to_axis(0.0, 0.0, 1.0, false), [0.0, 0.0]);
     }
 }

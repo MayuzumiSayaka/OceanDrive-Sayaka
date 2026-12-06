@@ -358,7 +358,11 @@ fn bvh_builder(image: &victory_loader::LoadedImage, hash: &str) -> Result<()> {
 /// the two missing is said, and with neither the title is left as it is.
 fn dlss(hash: &str, image: &victory_loader::LoadedImage) -> Result<()> {
     use victory_hle::dlss;
+    let mode = victory_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
+        if let Some(mode) = mode {
+            crate::hooks::upscaler_fallback(image.base(), &mode);
+        }
         return Ok(());
     }
     let not_used = |why: &str| {
@@ -366,7 +370,7 @@ fn dlss(hash: &str, image: &victory_loader::LoadedImage) -> Result<()> {
         dlss::not_used(why);
     };
     const DLL: &str = "amd_fidelityfx_loader_xbox";
-    let Some(mode) = victory_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
+    let Some(mode) = mode else {
         not_used("no hooks for this build (the upscaler's pick)");
         return Ok(());
     };
@@ -395,6 +399,7 @@ fn dlss(hash: &str, image: &victory_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
+        crate::hooks::upscaler_fallback(image.base(), &mode);
         not_used("neither DLSS nor FSR is there");
         return Ok(());
     }

@@ -24,6 +24,8 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod hid;
+#[cfg(windows)]
+pub(crate) mod menumouse;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -421,6 +423,30 @@ fn merged(a: PadState, b: PadState) -> PadState {
     }
 }
 
+/// Merge multiple hardware gamepads by vector-magnitude stick displacement so
+/// slight idle drift on one controller does not hijack one axis of another.
+fn merged_pads(a: PadState, b: PadState) -> PadState {
+    let stick = |ax: f32, ay: f32, bx: f32, by: f32| {
+        if bx * bx + by * by > ax * ax + ay * ay {
+            (bx, by)
+        } else {
+            (ax, ay)
+        }
+    };
+    let further = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
+    let (left_x, left_y) = stick(a.left_x, a.left_y, b.left_x, b.left_y);
+    let (right_x, right_y) = stick(a.right_x, a.right_y, b.right_x, b.right_y);
+    PadState {
+        buttons: a.buttons | b.buttons,
+        left_trigger: further(a.left_trigger, b.left_trigger),
+        right_trigger: further(a.right_trigger, b.right_trigger),
+        left_x,
+        left_y,
+        right_x,
+        right_y,
+    }
+}
+
 /// Whether the title sees one pad that is always there, fed by the keyboard
 /// and by every host pad (on by default; `VICTORY_ONE_PAD=0` shows each host
 /// pad as a device of its own, and the stand-in only while there is none).
@@ -704,10 +730,29 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         let c = controls();
-        let (pads, keys, mouse) = {
+        let (pads, keys, mut mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys(), source.mouse(&c))
+        };
+        #[cfg(windows)]
+        let pads = {
+            let ui_mode = crate::mouselook::ui_mode();
+            if ui_mode != menumouse::UiMode::None {
+                mouse.x = 0.0;
+                mouse.y = 0.0;
+                let held = mouse.buttons.iter().fold(0u32, |mask, &vk| mask | (1u32 << vk));
+                let ui_pad = menumouse::pad(ui_mode, held);
+                let mut out = pads;
+                if let Some(first) = out.iter_mut().find(|s| s.is_some()) {
+                    *first = first.map(|p| merged(p, ui_pad));
+                } else {
+                    out[0] = Some(ui_pad);
+                }
+                out
+            } else {
+                pads
+            }
         };
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys, &mouse, &c);
         self.deliver(events);
@@ -881,7 +926,8 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(keyboard, merged);
+            let hw = pads.into_iter().flatten().reduce(merged_pads);
+            let pad = hw.map_or(keyboard, |p| merged(keyboard, p));
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -1699,18 +1745,23 @@ mod host {
             let now = Instant::now();
             let dt = self.mouse.2.map_or(0.008, |t| now.duration_since(t).as_secs_f32()).clamp(0.001, 0.1);
             self.mouse.2 = Some(now);
-            if super::script_input_only() || !focused() {
+            if super::script_input_only()
+                || !focused()
+                || crate::mouselook::ui_mode() != menumouse::UiMode::None
+            {
                 self.mouse.0 = 0.0;
                 self.mouse.1 = 0.0;
                 victory_loader::action_keys::sample_host_mouse(0, 0, c.sensitivity, c.invert_y);
-                return Mouse::default();
+                if !focused() || super::script_input_only() {
+                    return Mouse::default();
+                }
             }
             let buttons = [0x01_u8, 0x02, 0x04, 0x05, 0x06]
                 .into_iter()
                 // SAFETY: plain queries.
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect();
-            if !c.mouse {
+            if !c.mouse || crate::mouselook::ui_mode() != menumouse::UiMode::None {
                 return Mouse { buttons, ..Default::default() };
             }
             // Smoothed over about 25 ms: the title reads the pad once a frame.

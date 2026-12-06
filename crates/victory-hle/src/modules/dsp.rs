@@ -247,11 +247,13 @@ pub extern "system" fn XDspSubmitCommand(
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
-        convolver.process(input, output, command.gains[0] * gain());
+        convolver.process(input, output, [command.gains[0] * gain(), command.gains[1] * gain()]);
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
     }
+    // Ensure output samples are visible before the status completion word updates.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
     // SAFETY: the status block is read by title code on other threads.

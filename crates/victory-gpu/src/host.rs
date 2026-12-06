@@ -1187,6 +1187,8 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
         }
+        // Apply the NVIDIA Windows shader-heap profile before D3D12CreateDevice.
+        crate::nvprofile::apply();
         let mut device: Option<ID3D12Device> = None;
         // Whether the device is on a software adapter, which may advertise a
         // feature it does not enforce.
@@ -16121,7 +16123,8 @@ impl Host {
             // A first start's frames that lack the pipelines being made: the
             // last whole picture stays (`crate::pipeline::hold_present`).
             if !crate::pipeline::hold_present() {
-                // Frame generation: the frame's markers, constants and tags.
+                // Frame generation & Reflex: the frame's markers, constants and tags.
+                let rframe = crate::reflex::present_begin();
                 let presenting = crate::streamline::present_begins(
                     frame,
                     crate::streamline::Planes {
@@ -16144,6 +16147,7 @@ impl Host {
                 }
                 crate::streamline::present_returned(called);
                 crate::streamline::present_ends(presenting);
+                crate::reflex::present_end(rframe);
             }
             showing.next("the frame meter");
             drop(measured_present);

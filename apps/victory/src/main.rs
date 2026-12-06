@@ -225,6 +225,9 @@ enum Command {
         #[arg(long)]
         present: bool,
     },
+    /// Write the NVIDIA Windows driver profile shader-heap setting for this executable.
+    #[cfg(windows)]
+    Nvprofile,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -329,6 +332,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(windows)]
+        Command::Nvprofile => std::process::exit(victory_hle::nvprofile::command()),
     }
 }
 

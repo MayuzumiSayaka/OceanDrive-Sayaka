@@ -117,6 +117,14 @@ pub fn apply_patches(code: &mut [u8], patches: &[CodePatch], wave32_host: bool) 
 }
 
 impl NativeProgram {
+    /// Apply pre-decode GFX10 water patches that match `(code.len(), fnv1a_64(&code))`
+    /// before `water_light_writers` mutates instruction words.
+    pub fn apply_water_fnv_patches(&mut self, wave32_host: bool) -> usize {
+        let len = self.code.len();
+        let hash = fnv1a_64(&self.code);
+        apply_fnv_patches(&mut self.code, len, hash, wave32_host)
+    }
+
     /// Apply pre-decode GFX10 code patches for this shader's `(code_len, fnv1a_64)` entry.
     pub fn apply_hash_patches(&mut self, wave32_host: bool) -> &'static Rules {
         let hash = fnv1a_64(&self.code);
@@ -126,6 +134,110 @@ impl NativeProgram {
         }
         rules
     }
+}
+
+/// Byte-range GFX10 machine-code patch indexed by `(code_len, fnv1a_64)`.
+#[derive(Clone, Copy, Debug)]
+struct FnvPatch {
+    from: usize,
+    to: usize,
+    words: &'static [u32],
+    wave32_only: bool,
+}
+
+const S_NOP: u32 = 0xBF80_0000;
+
+/// Water dark-blocks fixes ported from upstream `by_hash/code.rs`:
+/// - `CS_TV_Tiled` (`5dc3b25986622949`, len 14528)
+/// - `TV_Tiled_LocalLights` (`6f225b641c5b0708`, len 22592)
+/// - `CS_TransmissionVolumetrics` (`6871d6e4b3ac9a10`, len 44800)
+/// - `CS_TransmissionVolumetrics_VolumePortalsOnly` (`a10179ab7eda0dc3`, len 44032)
+/// - `VS_WaterResolveTiled_Variant` (`24abbd85477b8da6`, len 704)
+const WATER_FNV_TABLE: &[(usize, u64, &[FnvPatch])] = &[
+    (
+        14528,
+        0xdd96_a4a9_16a1_62b7,
+        &[FnvPatch { from: 0x224, to: 0x228, words: &[S_NOP], wave32_only: false }],
+    ),
+    (
+        22592,
+        0x8ea4_3934_218a_8a8f,
+        &[
+            FnvPatch { from: 0x238, to: 0x23c, words: &[S_NOP], wave32_only: false },
+            FnvPatch {
+                from: 0x3030,
+                to: 0x3044,
+                words: &[0xBED8_0300, 0xBF82_0002, 0xBED8_0306],
+                wave32_only: true,
+            },
+        ],
+    ),
+    (
+        44800,
+        0x19f9_5310_bb6c_3a94,
+        &[
+            FnvPatch { from: 0x1c0, to: 0x1c4, words: &[S_NOP], wave32_only: false },
+            FnvPatch { from: 0x58b8, to: 0x58bc, words: &[S_NOP], wave32_only: false },
+        ],
+    ),
+    (
+        44032,
+        0x3167_8bb5_96b1_579e,
+        &[
+            FnvPatch { from: 0x1c0, to: 0x1c4, words: &[S_NOP], wave32_only: false },
+            FnvPatch { from: 0x5728, to: 0x572c, words: &[S_NOP], wave32_only: false },
+        ],
+    ),
+    (
+        704,
+        0x38bf_6bf8_a176_2414,
+        &[FnvPatch {
+            from: 0x1a4,
+            to: 0x1dc,
+            words: &[
+                0x7E0A_540F,
+                0x7E02_0D01,
+                0x7E04_0D02,
+                0x2C06_0682,
+                0x1608_0686,
+                0x4C06_0900,
+                0x7E08_540E,
+                0x4A06_0681,
+                0x2C06_0681,
+                0x3606_0682,
+                0x4A00_0700,
+                0x0E08_08FF,
+                0x4380_0000,
+            ],
+            wave32_only: false,
+        }],
+    ),
+];
+
+fn apply_fnv_patches(code: &mut [u8], len: usize, hash: u64, wave32_host: bool) -> usize {
+    let Some((_, _, patches)) = WATER_FNV_TABLE.iter().find(|&&(l, h, _)| l == len && h == hash) else {
+        return 0;
+    };
+    let mut applied = 0;
+    for p in *patches {
+        if p.wave32_only && !wave32_host {
+            continue;
+        }
+        if p.from >= p.to || p.to > code.len() || (p.to - p.from) % 4 != 0 || p.words.len() * 4 > p.to - p.from {
+            continue;
+        }
+        let mut cursor = p.from;
+        for &w in p.words {
+            code[cursor..cursor + 4].copy_from_slice(&w.to_le_bytes());
+            cursor += 4;
+        }
+        while cursor < p.to {
+            code[cursor..cursor + 4].copy_from_slice(&S_NOP.to_le_bytes());
+            cursor += 4;
+        }
+        applied += 1;
+    }
+    applied
 }
 
 #[cfg(test)]
@@ -166,5 +278,24 @@ mod tests {
 
         // Re-applying fails safely because expected bytes no longer match.
         assert_eq!(apply_patches(&mut buf, &[patch], true), 0);
+    }
+
+    #[test]
+    fn water_fnv_patches_apply_and_pad_trailing_nops() {
+        // VS_WaterResolveTiled_Variant entry: 704 bytes, 13 words written into a 14-word range.
+        let mut code = vec![0u8; 704];
+        assert_eq!(apply_fnv_patches(&mut code, 704, 0x38bf_6bf8_a176_2414, false), 1);
+        assert_eq!(u32::from_le_bytes(code[0x1a4..0x1a8].try_into().unwrap()), 0x7E0A_540F);
+        assert_eq!(u32::from_le_bytes(code[0x1d4..0x1d8].try_into().unwrap()), 0x4380_0000);
+        assert_eq!(u32::from_le_bytes(code[0x1d8..0x1dc].try_into().unwrap()), S_NOP);
+
+        // TV_Tiled_LocalLights has one every-host patch and one wave32-only patch.
+        let mut local_w64 = vec![0u8; 22592];
+        assert_eq!(apply_fnv_patches(&mut local_w64, 22592, 0x8ea4_3934_218a_8a8f, false), 1);
+        let mut local_w32 = vec![0u8; 22592];
+        assert_eq!(apply_fnv_patches(&mut local_w32, 22592, 0x8ea4_3934_218a_8a8f, true), 2);
+        assert_eq!(u32::from_le_bytes(local_w32[0x3030..0x3034].try_into().unwrap()), 0xBED8_0300);
+        assert_eq!(u32::from_le_bytes(local_w32[0x303c..0x3040].try_into().unwrap()), S_NOP);
+        assert_eq!(u32::from_le_bytes(local_w32[0x3040..0x3044].try_into().unwrap()), S_NOP);
     }
 }

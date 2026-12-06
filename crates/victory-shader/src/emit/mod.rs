@@ -570,6 +570,11 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             water_tile_append::local_to_plain(&mut native)?;
         }
     }
+    if lower::host_max_wave() == 32 {
+        native.apply_water_fnv_patches(true);
+    } else {
+        native.apply_water_fnv_patches(false);
+    }
     if lower::host_max_wave() == 32 && water_light_writers::on() {
         water_light_writers::rewrite(&c.digest, &mut native);
     }

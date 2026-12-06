@@ -595,9 +595,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
-    // Frame generation's latency markers: the frame's render submission.
+    // Frame generation & Reflex latency markers: simulation ends, render submission begins.
     #[cfg(windows)]
-    crate::streamline::title_submits(FRAMES.load(Ordering::Relaxed));
+    {
+        crate::reflex::tick_end();
+        crate::reflex::submit_begin();
+        crate::streamline::title_submits(FRAMES.load(Ordering::Relaxed));
+    }
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.

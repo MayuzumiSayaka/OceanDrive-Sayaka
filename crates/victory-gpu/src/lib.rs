@@ -106,6 +106,10 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+pub mod nvprofile;
+#[cfg(windows)]
+pub mod reflex;
+#[cfg(windows)]
 pub mod stream_retire;
 #[cfg(windows)]
 mod shadow;

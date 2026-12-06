@@ -418,6 +418,7 @@ fn keep_cursor(hwnd: HWND) {
         if wm::GetForegroundWindow() != hwnd || wm::IsIconic(hwnd) != 0
             || crate::modules::gameinput::script_input_only()
             || !crate::modules::gameinput::controls().mouse
+            || crate::mouselook::ui_mode() != crate::modules::gameinput::menumouse::UiMode::None
         {
             release_cursor(hwnd);
             return;
@@ -478,8 +479,18 @@ extern "system" fn window_proc(
             return 0;
         }
     }
+    let ui_mode = crate::mouselook::ui_mode();
+    if ui_mode != crate::modules::gameinput::menumouse::UiMode::None
+        && crate::modules::gameinput::menumouse::window_message(ui_mode, hwnd, message, wparam, lparam)
+    {
+        return 0;
+    }
     match message {
-        wm::WM_INPUT => raw_mouse(lparam),
+        wm::WM_INPUT => {
+            if ui_mode == crate::modules::gameinput::menumouse::UiMode::None {
+                raw_mouse(lparam);
+            }
+        }
         // Low word: WA_INACTIVE is 0.
         wm::WM_ACTIVATE if wparam & 0xFFFF != 0 => {
             CURSOR_YIELD_UNTIL.set(None);
@@ -487,9 +498,10 @@ extern "system" fn window_proc(
             display_later(hwnd);
         }
         wm::WM_ACTIVATE | wm::WM_KILLFOCUS | wm::WM_NCDESTROY => release_cursor(hwnd),
-        // No cursor over the picture while the mouse turns the camera.
+        // No cursor over the picture while the mouse turns the camera; show it on pause/menus/map.
         wm::WM_SETCURSOR if lparam & 0xFFFF == wm::HTCLIENT as isize && !crate::modules::gameinput::script_input_only()
-            && crate::modules::gameinput::controls().mouse => {
+            && crate::modules::gameinput::controls().mouse
+            && ui_mode == crate::modules::gameinput::menumouse::UiMode::None => {
             // SAFETY: a plain call.
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return 1;

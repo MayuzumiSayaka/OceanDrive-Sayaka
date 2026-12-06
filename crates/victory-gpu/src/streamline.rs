@@ -320,6 +320,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
 
@@ -850,6 +851,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
         functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
@@ -863,7 +865,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                     base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
                     mode: abi::REFLEX_LOW_LATENCY,
                     frame_limit_us: 0,
-                    use_markers_to_optimize: false,
+                    use_markers_to_optimize: true,
                     virtual_key: 0,
                     id_thread: 0,
                 };
@@ -1873,6 +1875,52 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "DLSS Frame Generation: a present failed");
 }
 
+/// Whether Streamline Reflex & PCL are initialised on this device.
+pub(crate) fn reflex_active() -> bool {
+    FG_READY.load(Acquire)
+        && FUNCTIONS
+            .get()
+            .is_some_and(|f| f.reflex_set_options.is_some() && f.pcl_set_marker.is_some())
+}
+
+pub(crate) fn reflex_mode(mode: u32) -> bool {
+    let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else {
+        return false;
+    };
+    let options = abi::ReflexOptions {
+        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+        mode,
+        frame_limit_us: 0,
+        use_markers_to_optimize: true,
+        virtual_key: 0,
+        id_thread: 0,
+    };
+    // SAFETY: filled options.
+    unsafe { set(&options) == 0 }
+}
+
+pub(crate) fn reflex_sleep(frame: u64) -> bool {
+    let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else {
+        return false;
+    };
+    let Some(token) = frame_token(sl, frame as u32) else {
+        return false;
+    };
+    // SAFETY: a token Streamline gave.
+    unsafe { sleep(token) == 0 }
+}
+
+pub(crate) fn pcl_marker(kind: u32, frame: u64) -> bool {
+    let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else {
+        return false;
+    };
+    let Some(token) = frame_token(sl, frame as u32) else {
+        return false;
+    };
+    // SAFETY: a marker and token Streamline gave.
+    unsafe { marker(kind, token) == 0 }
+}
+
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
@@ -1915,6 +1963,33 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                     status = format_args!("{:#x}", state.status),
                     "DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
                 );
+            }
+            // Recover automatically if DLSS-G stays stuck showing only 1 frame per present.
+            static STUCK: AtomicU32 = AtomicU32::new(0);
+            static TRIES: AtomicU32 = AtomicU32::new(0);
+            const SL_STUCK_AFTER: u32 = 90;
+            const SL_STUCK_TRIES: u32 = 3;
+            if state.num_frames_actually_presented >= 2 {
+                STUCK.store(0, Relaxed);
+                TRIES.store(0, Relaxed);
+            } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
+                let stuck = STUCK.fetch_add(1, Relaxed) + 1;
+                if stuck >= SL_STUCK_AFTER {
+                    STUCK.store(0, Relaxed);
+                    let tries = TRIES.fetch_add(1, Relaxed) + 1;
+                    if let Some(set_options) = functions.dlssg_set_options {
+                        let off = abi::DlssgOptions::new(abi::DLSSG_OFF);
+                        // SAFETY: valid viewport and options.
+                        unsafe { set_options(&viewport, &off) };
+                        calls.framegen_on = false;
+                    }
+                    tracing::warn!(
+                        presents = SL_STUCK_AFTER,
+                        tries,
+                        status = format_args!("{:#x}", state.status),
+                        "DLSS Frame Generation showed one frame a present for 90 frames; reset to restart on next frame"
+                    );
+                }
             }
         }
     }

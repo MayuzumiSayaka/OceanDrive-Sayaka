@@ -18,6 +18,8 @@ pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 pub mod modules;
+#[cfg(windows)]
+pub mod mouselook;
 mod registry;
 pub mod runtime;
 
@@ -29,6 +31,8 @@ pub use victory_gpu::list::{native_compute_root_entries, native_direct_draw_entr
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;
+#[cfg(windows)]
+pub use victory_gpu::{nvprofile, reflex};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

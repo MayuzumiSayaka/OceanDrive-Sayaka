@@ -199,8 +199,16 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
-    // patched image goes to a folder of its own, beside the stock one.
+    // `VICTORY_RESOLUTION` supports standard resolutions (3840x2160, 2560x1440,
+    // 1920x1080, 1664x936, 1280x720) by updating display enumeration and writing
+    // offsets 0x654/0x658 inside the 0x6F8-byte `frame_settings_mgr_apply` block.
+    let resolution = requested_resolution();
+    if let Some((w, h)) = resolution
+        && std::env::var_os("VICTORY_DISPLAY_MODE").is_none()
+    {
+        // SAFETY: nothing else runs yet; display enumeration reads this later.
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{w}x{h}")) };
+    }
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
     let mut prepared_upscaler = None;
@@ -494,6 +502,12 @@ pub fn run(
         return Ok(());
     }
     #[cfg(windows)]
+    if let Some((w, h)) = resolution {
+        install_resolution_hook(&hash, image.base(), w, h);
+    }
+    #[cfg(windows)]
+    victory_hle::mouselook::install_menus_for(&hash, image.base());
+    #[cfg(windows)]
     if let Some(file) = action_keys {
         victory_loader::action_keys::start(image.base(), file)
             .context("loading the launcher game action bindings")?;
@@ -628,6 +642,87 @@ fn timers(base: usize, size: usize) {
             );
         }
     });
+}
+
+#[cfg(windows)]
+static RESOLUTION_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static SETTINGS_APPLY_ORIGINAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn requested_resolution() -> Option<(u32, u32)> {
+    let raw = std::env::var("VICTORY_RESOLUTION").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = match trimmed.to_ascii_lowercase().as_str() {
+        "4k" | "2160p" => Some((3840, 2160)),
+        "1440p" | "2k" => Some((2560, 1440)),
+        "1080p" => Some((1920, 1080)),
+        "936p" => Some((1664, 936)),
+        "720p" => Some((1280, 720)),
+        _ => trimmed
+            .split_once(['x', 'X'])
+            .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))),
+    };
+    match parsed {
+        Some((w, h)) if matches!((w, h), (3840, 2160) | (2560, 1440) | (1920, 1080) | (1664, 936) | (1280, 720)) => {
+            Some((w, h))
+        }
+        other => {
+            tracing::warn!(
+                value = trimmed,
+                parsed = ?other,
+                "VICTORY_RESOLUTION expects 3840x2160, 2560x1440, 1920x1080, 1664x936, or 1280x720"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+extern "system" fn resolution_settings_applied(manager: usize, settings: *mut u8, flag: u32) -> u64 {
+    use std::sync::atomic::Ordering::Acquire;
+    let packed = RESOLUTION_TARGET.load(Acquire);
+    if packed != 0 && !settings.is_null() {
+        let w = (packed >> 32) as u32;
+        let h = packed as u32;
+        // SAFETY: `frame_settings_mgr_apply` receives the 0x6F8-byte settings block;
+        // offsets 0x654 and 0x658 hold video output width and height.
+        unsafe {
+            settings.add(0x654).cast::<u32>().write_unaligned(w);
+            settings.add(0x658).cast::<u32>().write_unaligned(h);
+        }
+    }
+    // SAFETY: `SETTINGS_APPLY_ORIGINAL` holds the relocated prologue trampoline.
+    let original: extern "system" fn(usize, *mut u8, u32) -> u64 =
+        unsafe { std::mem::transmute(SETTINGS_APPLY_ORIGINAL.load(Acquire)) };
+    original(manager, settings, flag)
+}
+
+#[cfg(windows)]
+fn install_resolution_hook(hash: &str, base: usize, width: u32, height: u32) {
+    const FRAME_SETTINGS_MGR_APPLY_RVA: usize = 0x1D7_0C40;
+    const FRAME_SETTINGS_MGR_APPLY_PROLOGUE: [u8; 12] =
+        [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+    if hash != native_1440p::RETAIL_BUILD {
+        tracing::warn!("VICTORY_RESOLUTION: settings apply detour only known for retail build {}", native_1440p::RETAIL_BUILD);
+        return;
+    }
+    RESOLUTION_TARGET.store(((width as u64) << 32) | (height as u64), std::sync::atomic::Ordering::Release);
+    // SAFETY: verified retail image base, before title threads run.
+    match unsafe {
+        victory_loader::detour(
+            base + FRAME_SETTINGS_MGR_APPLY_RVA,
+            &FRAME_SETTINGS_MGR_APPLY_PROLOGUE,
+            &[],
+            resolution_settings_applied as *const () as usize,
+            &SETTINGS_APPLY_ORIGINAL,
+        )
+    } {
+        Ok(()) => println!("display        VICTORY_RESOLUTION={width}x{height} (frame_settings_mgr_apply hooked)"),
+        Err(e) => tracing::warn!("VICTORY_RESOLUTION: frame_settings_mgr_apply hook failed: {e}"),
+    }
 }
 
 /// Debugging aid (every build): `VICTORY_SETTINGS_DUMP=<file>` appends the title's

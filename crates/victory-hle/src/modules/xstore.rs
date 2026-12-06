@@ -142,17 +142,42 @@ extern "system" fn license_for_package_async(
     license_for(ours, block)
 }
 /// The user owns no durables: their licences are not valid.
+/// The store ids of add-ons the user owns (`VICTORY_OWNED`: comma-separated
+/// store ids such as `9PN4LLBR8RCH`, the Ultimate Edition Upgrade).
+fn owned_ids() -> &'static [String] {
+    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OWNED.get_or_init(|| {
+        let ids: Vec<String> = std::env::var("VICTORY_OWNED")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !ids.is_empty() {
+            tracing::info!(owned = ?ids, "store: add-ons the user owns (VICTORY_OWNED)");
+        }
+        ids
+    })
+}
+
+/// A durable's licence is valid if it is named in `VICTORY_OWNED`.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = owned_ids().iter().any(|o| o.eq_ignore_ascii_case(&id));
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    if !id.is_empty() {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
+            seen.push(id.clone());
+            tracing::info!(store_id = %id, owned, "store: durable license asked");
+        }
+    }
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)

@@ -2424,6 +2424,12 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.10",
+                    "Async Depth-Only & Quad-Mask PSO Compilation",
+                    "- Expanded async background PSO compilation to depth-only/shadow-map passes and quad-masked world-geometry variants (Pending::quad_of), cutting runtime gameplay stutters while keeping lighting/sky/LUT and compute passes synchronous.\n" +
+                    "- Added pipeline category (kind and rts) logging to >50 ms compile stalls for diagnostics."
+                },
+                new string[] {
                     "v0.9.9",
                     "Focus Mode Single-Key Binding",
                     "- Pressing H alone on KBM now triggers Focus Mode directly (sending both stick clicks + INPUT_SPECIAL_ABILITY) without requiring Shift + H."
@@ -2436,11 +2442,6 @@ namespace OceanDrive
                     "- Added Ray Tracing preset (Auto/Ultra/High/Low) in the launcher and promoted all 5 Ray Tracing controls to the in-game F10 Picture settings page.\n" +
                     "- Fixed the Benchmark HUD (F9) Resolution row to display the game's 3D render resolution instead of the 4K UI plane size.\n" +
                     "- Updated the game window title to OceanDrive by SpaYco."
-                },
-                new string[] {
-                    "v0.9.4",
-                    "Launcher Changelog",
-                    "- Added the Changelog tab to the launcher sidebar showing recent updates."
                 }
             };
             int y = 4;

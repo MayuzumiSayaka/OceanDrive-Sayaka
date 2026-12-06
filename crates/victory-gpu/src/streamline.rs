@@ -385,9 +385,74 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     }
 }
 
+fn allow_unsigned() -> bool {
+    std::env::var_os("VICTORY_FG_UNLOCKER").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_ALLOW_UNSIGNED_STREAMLINE").is_some_and(|v| v == "1")
+}
+
+/// Loads `dlssg-to-fsr3` / `OptiScaler` before `sl.interposer.dll` so older RTX
+/// 20/30-series GPUs can use DLSS Frame Generation via the unlocker.
+fn load_fg_unlocker(streamline_dir: &std::path::Path) {
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    if !std::env::var_os("VICTORY_FG_UNLOCKER").is_some_and(|v| v == "1") {
+        return;
+    }
+    let mut folders = Vec::new();
+    if let Some(custom) = std::env::var_os("VICTORY_FG_UNLOCKER_PATH").filter(|p| !p.is_empty()) {
+        let p = std::path::PathBuf::from(custom);
+        if p.is_file() {
+            let w = wide(p.as_os_str());
+            // SAFETY: terminated full path to the configured unlocker DLL.
+            let module = unsafe { LoadLibraryW(w.as_ptr()) };
+            if !module.is_null() {
+                tracing::info!(path = %p.display(), "Streamline: loaded FG unlocker");
+            } else {
+                tracing::warn!(path = %p.display(), error = %std::io::Error::last_os_error(), "Streamline: FG unlocker failed to load");
+            }
+            return;
+        }
+        folders.push(p);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        // A user-placed override beside victory.exe wins over the bundled folder and survives in-app updates.
+        folders.push(exe_dir.to_path_buf());
+        folders.push(exe_dir.join("streamline").join("unlocker"));
+    }
+    if let Some(parent) = streamline_dir.parent().and_then(|p| p.parent()) {
+        folders.push(parent.join("unlocker"));
+    }
+    folders.push(streamline_dir.join("unlocker"));
+    folders.push(streamline_dir.to_path_buf());
+
+    for dir in folders {
+        for dll in ["dlssg_to_fsr3_amd_is_better.dll", "OptiScaler.dll"] {
+            let candidate = dir.join(dll);
+            if !candidate.is_file() {
+                continue;
+            }
+            let w = wide(candidate.as_os_str());
+            // SAFETY: terminated full path to an unlocker DLL.
+            let module = unsafe { LoadLibraryW(w.as_ptr()) };
+            if !module.is_null() {
+                tracing::info!(path = %candidate.display(), "Streamline: loaded FG unlocker");
+                return;
+            }
+            tracing::warn!(
+                path = %candidate.display(),
+                error = %std::io::Error::last_os_error(),
+                "Streamline: FG unlocker failed to load"
+            );
+        }
+    }
+    tracing::warn!("Streamline: VICTORY_FG_UNLOCKER=1 set but no dlssg_to_fsr3_amd_is_better.dll or OptiScaler.dll was found");
+}
+
 fn load(device: &ID3D12Device) -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let dir = folder().ok_or("no folder for its files")?;
+    load_fg_unlocker(&dir);
     let interposer = dir.join("sl.interposer.dll");
     if !interposer.is_file() {
         return Err(format!("no {}", interposer.display()));
@@ -599,6 +664,14 @@ fn verify_signature(path: &std::path::Path) -> Result<(), String> {
         status
     };
     if status != 0 {
+        if allow_unsigned() {
+            tracing::warn!(
+                path = %path.display(),
+                status = format_args!("{:#010x}", status as u32),
+                "Streamline: allowing custom or unsigned library"
+            );
+            return Ok(());
+        }
         return Err(format!("{} is not validly signed (WinVerifyTrust {:#010x})", path.display(), status as u32));
     }
     Ok(())

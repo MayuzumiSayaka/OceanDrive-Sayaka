@@ -331,6 +331,8 @@ namespace OceanDrive
                 {
                     string name = Relative(file.Substring(stage.Length + 1));
                     string destination = Path.Combine(target, name);
+                    if (string.Equals(name, "streamline\\unlocker\\OptiScaler.ini", StringComparison.OrdinalIgnoreCase) && File.Exists(destination))
+                        continue;
                     Directory.CreateDirectory(Path.GetDirectoryName(destination));
                     changed.Add(name);
                     File.Copy(file, destination, true);

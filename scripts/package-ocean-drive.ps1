@@ -164,6 +164,16 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $package 'streamline\bin\x64') -Force | Out-Null
     foreach ($name in $dlls) { Copy-Item -LiteralPath (Join-Path $bin $name) -Destination (Join-Path $package 'streamline\bin\x64') }
     foreach ($name in $licenses) { Copy-Item -LiteralPath (Join-Path $streamline $name) -Destination (Join-Path $package (Join-Path 'streamline' $name)) }
+    $unlocker = Join-Path $repo 'target\optiscaler'
+    $unlockerDll = Join-Path $unlocker 'streamline\unlocker\dlssg_to_fsr3_amd_is_better.dll'
+    if (-not (Test-Path -LiteralPath $unlockerDll)) {
+        & (Join-Path $PSScriptRoot 'get-optiscaler.ps1') -Dir $unlocker
+    }
+    $unlockerDst = Join-Path $package 'streamline\unlocker'
+    New-Item -ItemType Directory -Path $unlockerDst -Force | Out-Null
+    Get-ChildItem -LiteralPath (Join-Path $unlocker 'streamline\unlocker') -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $unlockerDst -Force
+    }
     $sdl3 = Join-Path $repo 'target\sdl3-runtime'
     $sdl3Dll = Join-Path $sdl3 'D3D12\SDL3.dll'
     if (-not (Test-Path -LiteralPath $sdl3Dll)) {

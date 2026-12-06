@@ -474,11 +474,15 @@ namespace OceanDrive
                     card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
                     card.Rtx50
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation)", "4x (Multi Frame Generation)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
-                        : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
+                        : new string[] { "Off", "On (RTX 40+ or FG Unlocker, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
                     "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. " +
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
+                new Opt("fg_unlocker", "FG Unlocker (RTX 20/30)", false, "0",
+                    new string[] { "0", "1" },
+                    new string[] { "Off (native NVIDIA)", "On (dlssg-to-fsr3 / OptiScaler)" },
+                    "Enables Frame Generation on older RTX 20/30-series GPUs (and allows custom/unsigned Streamline or OptiScaler DLLs) via the bundled open-source dlssg-to-fsr3 runtime. Off keeps native NVIDIA Streamline untouched for RTX 40/50 cards."),
                 new Opt("raytracing", "Ray Tracing", false, "auto",
                     new string[] { "auto", "ultra", "high", "low" },
                     new string[] { "Auto (console profile default)", "Ultra (max RT shadows & BVH)", "High (RT shadows on)", "Low (lighter RT shadows & BVH)" },
@@ -682,6 +686,11 @@ namespace OceanDrive
             }
             string dlss = s.Get("dlss", "balanced");
             string fg = s.Get("framegen", "1");
+            if (s.Get("fg_unlocker", "0") == "1")
+            {
+                env["VICTORY_FG_UNLOCKER"] = "1";
+                env["VICTORY_ALLOW_UNSIGNED_STREAMLINE"] = "1";
+            }
             if (dlss != "off" && DlssUsable(s, card))
             {
                 env["VICTORY_DLSS"] = "1";

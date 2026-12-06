@@ -2664,7 +2664,12 @@ impl Module {
             match &self.insts[id as usize].op {
                 Op::Bin(_, a, b) | Op::Cmp(_, a, b) => is_u(*a) && is_u(*b),
                 Op::Cast(_, v) | Op::Extract(v, _) => is_u(*v),
-                Op::Select(c, t, f) => is_u(*c) && is_u(*t) && is_u(*f),
+                Op::Select(c, t, f) => {
+                    (is_u(*t) && is_u(*f))
+                        && (is_u(*c)
+                            || self.wave_rlf_arg(*t) == Some(*f)
+                            || self.wave_rlf_arg(*f) == Some(*t))
+                }
                 Op::Phi(incoming) => {
                     let Some(ref tree) = tree else {
                         return false;
@@ -2869,6 +2874,17 @@ impl Module {
         }
         if let Some(arg) = self.wave_rlf_arg(rlf_v) {
             return self.strip_rlf_eq(in_hdr, arg, inv_v, depth + 1);
+        }
+        if let V::Inst(ri) = rlf_v
+            && let Op::Select(_, t, f) = &self.insts[ri as usize].op
+            && (self.wave_rlf_arg(*t) == Some(*f) || self.wave_rlf_arg(*f) == Some(*t))
+        {
+            let inner = if self.wave_rlf_arg(*t) == Some(*f) {
+                *f
+            } else {
+                *t
+            };
+            return self.strip_rlf_eq(in_hdr, inner, inv_v, depth + 1);
         }
         if let (Some(ka), Some(kb)) = (self.int_k(rlf_v), self.int_k(inv_v)) {
             return ka == kb;
@@ -6589,5 +6605,51 @@ mod tests {
         };
         assert_eq!(heap_nu_flag(u_join), Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
         assert_eq!(heap_nu_flag(d_join), Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
+    }
+
+    #[test]
+    fn wave_uniform_and_rlf_fold_collapse_helper_lane_select() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k8 = m.i32(8);
+
+        let lp = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(lp));
+
+        let idx = m.phi(lp, i32t);
+        let rlf = m.emit_dx_op(lp, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[idx]);
+        let helper = m.emit_dx_op(lp, "isHelperLane.i1", Attr::ReadNone, i1t, 221, &[]);
+        let sel = m.select(lp, helper, idx, rlf);
+        let next = m.bin(lp, Bin::Add, sel, k1);
+        m.set_phi(idx, vec![(k0, entry), (next, lp)]);
+        let done = m.cmp(lp, pred::IULT, next, k8);
+        m.terminate(lp, Term::CondBr(done, lp, exit));
+
+        let _w = m.call(exit, writes, vec![next, k0]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+
+        for b in [entry, lp, exit] {
+            for &id in &m.blocks[b].body {
+                if let Op::Call(f, _) = &m.insts[id as usize].op {
+                    let name = &m.funcs[*f as usize].name;
+                    assert!(
+                        !name.starts_with("dx.op.waveReadLaneFirst"),
+                        "uniform helper-lane RLF select should fold away, found {name}"
+                    );
+                    assert_ne!(name, "dx.op.isHelperLane.i1", "isHelperLane guard should fold away");
+                }
+            }
+        }
     }
 }

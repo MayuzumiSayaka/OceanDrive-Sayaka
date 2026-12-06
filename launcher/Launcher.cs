@@ -749,11 +749,11 @@ namespace OceanDrive
                 env["VICTORY_HELPER_PRIORITY"] = "0";
                 if (!env.ContainsKey("VICTORY_VRAM_BUDGET_MB") && card.Gb > 4) env["VICTORY_VRAM_BUDGET_MB"] = ((int)((card.Gb - 2.5) * 1024)).ToString();
             }
-            env["VICTORY_LAUNCHER_KEYS"] = "1";
-            if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
-            env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
             if (s.Get("input", "kbm") != "controller")
             {
+                env["VICTORY_LAUNCHER_KEYS"] = "1";
+                if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
+                env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
                 env["VICTORY_PC_CONTROLS"] = "1";
                 ActionBindings.EnsureFile();
                 env["VICTORY_ACTION_KEYS_FILE"] = ActionBindings.FilePath;

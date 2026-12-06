@@ -164,8 +164,17 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $package 'streamline\bin\x64') -Force | Out-Null
     foreach ($name in $dlls) { Copy-Item -LiteralPath (Join-Path $bin $name) -Destination (Join-Path $package 'streamline\bin\x64') }
     foreach ($name in $licenses) { Copy-Item -LiteralPath (Join-Path $streamline $name) -Destination (Join-Path $package (Join-Path 'streamline' $name)) }
+    $sdl3 = Join-Path $repo 'target\sdl3-runtime'
+    $sdl3Dll = Join-Path $sdl3 'D3D12\SDL3.dll'
+    if (-not (Test-Path -LiteralPath $sdl3Dll)) {
+        & (Join-Path $PSScriptRoot 'get-sdl3.ps1') -Dir $sdl3
+    }
     New-Item -ItemType Directory -Path (Join-Path $package 'D3D12') -Force | Out-Null
-    Copy-Item -LiteralPath $agilityDll, (Join-Path $agility 'D3D12\LICENSE.txt') -Destination (Join-Path $package 'D3D12')
+    Copy-Item -LiteralPath $agilityDll, (Join-Path $agility 'D3D12\LICENSE.txt'), $sdl3Dll -Destination (Join-Path $package 'D3D12')
+    $sdl3License = Join-Path $sdl3 'D3D12\SDL3-LICENSE.txt'
+    if (Test-Path -LiteralPath $sdl3License) {
+        Copy-Item -LiteralPath $sdl3License -Destination (Join-Path $package 'D3D12')
+    }
     $shaderReplaceSrc = Join-Path $buildRepo 'target\shader-replace'
     if (-not (Test-Path -LiteralPath $shaderReplaceSrc -PathType Container)) {
         throw "Compiled shader-replace directory missing: $shaderReplaceSrc"

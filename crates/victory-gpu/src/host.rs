@@ -11646,21 +11646,32 @@ impl HostList {
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
         // frame between 20,000 refreshes: summed here and added once.
-        let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
+        let mut bytes = 0u64;
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         let deferred = self.deferred();
         let plan = deferred.refresh_plan.as_ref().filter(|_| batch.front && compiled_refresh() && compiled_refresh_runs());
         let run_checks = plan.map_or(&[][..], |p| p.run_checks.as_slice());
         let mut runs = plan.map_or(&[][..], |p| p.runs.as_slice()).iter().peekable();
+        let mut next_run_start = runs.peek().map_or(usize::MAX, |run| run.steps.start);
         let mut steps = deferred.copies.iter().enumerate();
         let mut skipped = 0;
         let mut scratch_snapshots = ByCopy::<crate::watch::PublishedRevision>::default();
         let reuse_scratch = !deferred.scratch_reuse.is_empty();
+        let loop_started = std::time::Instant::now();
+        let mut excluded = std::time::Duration::ZERO;
+        let flush_fills = |batch: &mut Batch, excluded: &mut std::time::Duration| {
+            if !batch.fills.is_empty() {
+                let s = std::time::Instant::now();
+                batch.fill();
+                *excluded += s.elapsed();
+            }
+        };
         while let Some((i, step)) = steps.next() {
-            if runs.peek().is_some_and(|run| run.steps.start == i)
+            if i == next_run_start
                 && let Some(run) = runs.next()
             {
+                next_run_start = runs.peek().map_or(usize::MAX, |r| r.steps.start);
                 let skip = (batch.ahead_intact && list_covered)
                     || run_checks[run.checks.clone()].iter().all(|&(key, from, to)| batch.covers(key, from, to));
                 if skip {
@@ -11685,14 +11696,13 @@ impl HostList {
                 }
                 continue;
             }
-            let (started, copied) = match step {
+            let copied = match step {
                 &Step::Copy(dst, src, len) => {
-                    let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
                     }
-                    batch.fill();
+                    flush_fills(batch, &mut excluded);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -11705,7 +11715,7 @@ impl HostList {
                     if send::own() {
                         crate::shadow::send_copied(dst, len);
                     }
-                    (started, len)
+                    len
                 }
                 &Step::Fill(dst, src, len, _) => {
                     #[cfg(feature = "diagnostics")]
@@ -11714,7 +11724,6 @@ impl HostList {
                     }
                     crate::port::filled(src, len);
                     if reuse_scratch && let Some(fill) = deferred.scratch_reuse.get(&dst) {
-                        let started = std::time::Instant::now();
                         let previous = fill.previous.and_then(|from| {
                             scratch_snapshots.remove(&from).map(|before| (from, before))
                         });
@@ -11738,7 +11747,6 @@ impl HostList {
                             scratch_snapshots.insert(dst, revision);
                         }
                         bytes += len as u64;
-                        us += started.elapsed();
                         continue;
                     }
                     if wide_fills() {
@@ -11746,21 +11754,19 @@ impl HostList {
                         bytes += len as u64;
                         continue;
                     }
-                    let started = std::time::Instant::now();
                     fill_upload_bytes(dst as *mut u8, src, len);
-                    (started, len)
+                    len
                 }
                 Step::Placed(p) => {
-                    let started = std::time::Instant::now();
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
+                    flush_fills(batch, &mut excluded);
                     if let Some(bytes) = p.prepare(free, batch) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
-                    (started, p.len)
+                    p.len
                 }
                 Step::Refresh(shadow, address, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -11772,27 +11778,27 @@ impl HostList {
                     continue;
                 }
                 &Step::Move(dst, src, len) => {
-                    batch.fill();
-                    let started = std::time::Instant::now();
+                    flush_fills(batch, &mut excluded);
                     if batch.move_title(dst, src, len) {
                         if send::own() {
                             crate::shadow::send_copied(dst, len);
                         }
-                        (started, len)
+                        len
                     } else {
                         continue;
                     }
                 }
                 Step::Host(work, _) => {
-                    batch.fill();
-                    #[cfg(feature = "diagnostics")]
+                    flush_fills(batch, &mut excluded);
                     let started = std::time::Instant::now();
                     let _step = crate::timeline::span("a step of ours");
                     work();
+                    let took = started.elapsed();
+                    excluded += took;
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
-                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                        add(C::RunUs, took.as_micros() as u64);
                     }
                     continue;
                 }
@@ -11802,6 +11808,7 @@ impl HostList {
                     // the next flush of all (flushing all of them at every
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
+                    let started = std::time::Instant::now();
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
@@ -11814,31 +11821,38 @@ impl HostList {
                         add(C::GpuWrites, 1);
                         add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
                     }
+                    excluded += started.elapsed();
                     continue;
                 }
                 Step::Texture(staging, complete) => {
+                    let started = std::time::Instant::now();
                     batch.prepare_texture(staging, complete.as_ref());
+                    excluded += started.elapsed();
                     continue;
                 }
                 Step::NativeTexture(refresh) => {
+                    let started = std::time::Instant::now();
                     if let Some(upload) = refresh.stage() {
                         let staging = upload.staging();
                         batch.prepare_texture(&staging, None);
                         batch.native_uploads.push(upload);
                     }
+                    excluded += started.elapsed();
                     continue;
                 }
                 Step::Plane((_, len), fill) => {
                     let started = std::time::Instant::now();
                     fill();
-                    PREPARING[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    let took = started.elapsed();
+                    excluded += took;
+                    PREPARING[2].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
                     PREPARING[3].fetch_add(*len as u64, Ordering::Relaxed);
                     continue;
                 }
             };
-            us += started.elapsed();
             bytes += copied as u64;
         }
+        let us = loop_started.elapsed().saturating_sub(excluded);
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
@@ -12304,6 +12318,8 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: ByCopy<usize>,
+    /// 1-entry MRU cache of `(shadow_key, refreshes_index)` invalidated whenever `index` changes.
+    last_refresh: Option<(usize, usize)>,
     /// Staging buffers, their title source spans, and whether they are queued.
     textures: ByCopy<((usize, usize), bool)>,
     /// Those due ([`Batch::refresh_textures`]).
@@ -13107,6 +13123,7 @@ impl Batch {
         self.refreshes.clear();
         self.split_refreshes.clear();
         self.index.clear();
+        self.last_refresh = None;
         self.textures.clear();
         self.due.clear();
         self.texture_completions.clear();
@@ -13229,11 +13246,17 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.covers(key, address, end) {
+        if !self.ahead.is_empty() && self.covers(key, address, end) {
             return;
         }
-        match self.index.get(&key) {
-            Some(&at) => {
+        let at = if let Some((last_key, at)) = self.last_refresh && last_key == key {
+            Some(at)
+        } else {
+            self.index.get(&key).copied()
+        };
+        match at {
+            Some(at) => {
+                self.last_refresh = Some((key, at));
                 let r = &mut self.refreshes[at];
                 if disjoint_refresh_front() {
                     const GAP: usize = 64 << 10;
@@ -13248,8 +13271,10 @@ impl Batch {
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
             }
             None => {
-                self.index.insert(key, self.refreshes.len());
+                let at = self.refreshes.len();
+                self.index.insert(key, at);
                 self.refreshes.push((shadow.clone(), address, end));
+                self.last_refresh = Some((key, at));
             }
         }
     }
@@ -13284,6 +13309,7 @@ impl Batch {
         let Some(at) = self.index.remove(&key) else {
             return;
         };
+        self.last_refresh = None;
         let (shadow, from, to) = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -13603,6 +13629,7 @@ impl Batch {
 
     /// Flush the pending reads that overlap an ordered set of title writes.
     fn flush_written_reads(&mut self, writes: &[(usize, usize)]) {
+        self.last_refresh = None;
         let split = &self.split_refreshes;
         let index = &mut self.index;
         let mut retained = 0;
@@ -14405,6 +14432,7 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        self.last_refresh = None;
         Self::flush_refreshes(&mut self.refreshes, &mut self.split_refreshes);
     }
 

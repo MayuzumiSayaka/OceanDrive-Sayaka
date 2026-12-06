@@ -3865,6 +3865,7 @@ struct RefreshPlan {
     textures: Vec<usize>,
     runs: Vec<RefreshRun>,
     run_checks: Vec<(usize, usize, usize)>,
+    has_writes: bool,
 }
 
 /// Adjacent refreshes before any GPU write to their copy. Submission can skip
@@ -3891,6 +3892,7 @@ impl RefreshPlan {
             textures: Vec::new(),
             runs: Vec::new(),
             run_checks: Vec::new(),
+            has_writes: false,
         };
         let mut found: ByCopy<usize> = ByCopy::default();
         let mut run: Option<RefreshRun> = None;
@@ -3899,12 +3901,22 @@ impl RefreshPlan {
         for (step_index, step) in steps.iter().enumerate() {
             let (shadow, read) = match step {
                 Step::Refresh(shadow, at, len) => (shadow, Some((*at, *at + *len))),
-                Step::GpuWrite(shadow, ..) => (shadow, None),
+                Step::GpuWrite(shadow, ..) => {
+                    result.has_writes = true;
+                    (shadow, None)
+                }
                 Step::Texture(..) => {
                     if let Some(r) = run.take() {
                         result.runs.push(r);
                     }
                     result.textures.push(step_index);
+                    continue;
+                }
+                Step::Copy(..) | Step::Move(..) | Step::Placed(..) | Step::Host(..) => {
+                    result.has_writes = true;
+                    if let Some(r) = run.take() {
+                        result.runs.push(r);
+                    }
                     continue;
                 }
                 _ => {
@@ -8743,8 +8755,10 @@ impl Host {
         // below; it is waited for where it was made before.
         let land_seq_before = landed_writes_seq();
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
-            batch.copy_spans(runs, disjoint_watch_ranges() && disjoint_refresh_front() && refresh_front());
-            let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
+            let disjoint = disjoint_watch_ranges() && disjoint_refresh_front() && refresh_front();
+            batch.copy_spans(runs, disjoint);
+            batch.watch_ranges(disjoint);
+            let ranges = batch.ranges.clone();
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
             let first = crate::watch::ask_first(ranges);
             ahead.part(0);
@@ -8876,11 +8890,12 @@ impl Host {
                 // the generated prelude can add reads before this point.
                 if let Some(own) = &own {
                     batch.append_copy_spans(&[own.list()], disjoint);
+                    batch.watch_ranges(disjoint);
                 }
             } else {
                 batch.copy_spans(runs, disjoint);
+                batch.watch_ranges(disjoint);
             }
-            batch.watch_ranges(disjoint);
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             match asked_first {
@@ -14132,7 +14147,9 @@ impl Batch {
         let mut by: ByCopy<Vec<(usize, usize)>> = ByCopy::default();
         let mut part = 1;
         let compiled = compiled_refresh();
+        let compile_runs = compiled_refresh_runs();
         let split = disjoint_refresh_front();
+        let mut any_writes = false;
         self.front_lists_covered.clear();
         self.front_lists_covered.resize(runs.len(), false);
         for (n, list) in runs.iter().enumerate() {
@@ -14141,6 +14158,7 @@ impl Batch {
             }
             let deferred = list.deferred();
             if let Some(plan) = deferred.refresh_plan.as_ref().filter(|_| compiled) {
+                any_writes |= plan.has_writes || !compile_runs;
                 // Gap diagnostics count original reads, including after writes.
                 #[cfg(feature = "diagnostics")]
                 if track_gaps {
@@ -14167,6 +14185,7 @@ impl Batch {
                 }
                 continue;
             }
+            any_writes = true;
             for step in &deferred.copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
@@ -14219,9 +14238,12 @@ impl Batch {
         let cap = self.front_spans.order.len();
         let mut spans = Vec::with_capacity(cap);
         let mut split_spans = Vec::new();
+        let need_ahead = any_writes || self.front_lists_covered.iter().any(|&c| !c);
         self.front = true;
         self.ahead_intact = true;
-        self.ahead.reserve(cap);
+        if need_ahead {
+            self.ahead.reserve(cap);
+        }
         let journal = (crate::watch::light()
             && journal_prefilter()
             && cap >= 8
@@ -14231,8 +14253,10 @@ impl Batch {
         let mut fast_fresh = 0u64;
         for (index, ranges) in self.front_spans.due() {
             let shadow = &self.spans[index].0;
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            self.ahead.insert(key, ranges.clone());
+            if need_ahead {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                self.ahead.insert(key, ranges.clone());
+            }
             if let &[(from, to)] = ranges.pieces() {
                 if let Some(j) = &journal
                     && shadow.fresh_in_journal(from, to - from, j, true) == Some(true)

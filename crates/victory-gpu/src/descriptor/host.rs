@@ -6538,11 +6538,6 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
-    if let Some((cast_target, _fmt)) =
-        crate::formatviews::cast_at(texture, DXGI_FORMAT(desc[0] as i32))
-    {
-        return Some(View::Shader(cast_target as usize, desc[..10].try_into().ok()));
-    }
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 

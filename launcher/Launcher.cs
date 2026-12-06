@@ -2424,23 +2424,25 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.8",
+                    "Controllers, Ray Tracing Settings & Wheel Heal Fix",
+                    "- Bundled SDL3.dll (D3D12/SDL3.dll) for native PlayStation (DualShock 4 / DualSense / DualSense Edge) and non-XInput controller support, and disabled KBM bindings/mouselook when Launcher Input is set to Controller.\n" +
+                    "- Fixed weapon/item wheel healing so pressing Tab + X or LMB sends gamepad X instead of RT.\n" +
+                    "- Added Ray Tracing preset (Auto/Ultra/High/Low) in the launcher and promoted all 5 Ray Tracing controls to the in-game F10 Picture settings page.\n" +
+                    "- Fixed the Benchmark HUD (F9) Resolution row to display the game's 3D render resolution instead of the 4K UI plane size.\n" +
+                    "- Updated the game window title to OceanDrive by SpaYco."
+                },
+                new string[] {
+                    "v0.9.4",
+                    "Launcher Changelog",
+                    "- Added the Changelog tab to the launcher sidebar showing recent updates."
+                },
+                new string[] {
                     "v0.9.3",
                     "Configuration & Live F10 Settings",
                     "- Added 720p, 936p, 1080p (Series S), 1440p, and 4K (Series X) launcher resolutions wired directly to VICTORY_RESOLUTION.\n" +
                     "- Fixed DLSS (DLAA, Ultra Performance, Streamline auto-discovery) and Frame Generation (2x/3x/4x, Off, automatic DLSS enable when turning on DLSS Frame Gen).\n" +
                     "- Unlocked launcher-initialized options in the in-game F10 Settings menu so DLSS, Frame Generation, Reflex, and Sharpening can be changed live."
-                },
-                new string[] {
-                    "v0.9.2",
-                    "In-App Updater Compatibility",
-                    "- Moved packaged replacement shaders into D3D12/shader-replace/ so existing 0.1.x and 0.9.0 launchers update cleanly in-app.\n" +
-                    "- Updated runtime lookup and updater staging validation to accept both shader-replace/ and D3D12/shader-replace/."
-                },
-                new string[] {
-                    "v0.9.1",
-                    "Replacement Shaders & 0.9 Hybrid Engine",
-                    "- Bundled all 154 compiled DXR ray-tracing and water dark-block fix replacement shaders into release packages.\n" +
-                    "- Built on the 0.9.0 hybrid engine: hardware DXR ray tracing, D3D12MA memory/barrier engine, async world-geometry PSO compilation, automatic NVIDIA shader-heap nvprofile setup, keyboard keycap prompts, Series S TAAU fallback, and Ocean Drive themed in-game overlays & Benchmark HUD (F9)."
                 }
             };
             int y = 4;

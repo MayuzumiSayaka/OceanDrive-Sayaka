@@ -454,7 +454,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    if claim(p) {
+    let made_here = claim(p);
+    if made_here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
@@ -476,6 +477,15 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    if waited >= Duration::from_millis(50) {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            made_here,
+            frame,
+            being_made = waiting(),
+            "pipeline: stall on draw/dispatch"
+        );
+    }
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;

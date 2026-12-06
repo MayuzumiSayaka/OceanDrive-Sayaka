@@ -1153,7 +1153,7 @@ pub fn deliver_host_keys() {
         unsafe { (buffer.handler)(buffer.object as *mut c_void, &event) };
         if count < 48 {
             sent.store(count + 1, Relaxed);
-            tracing::info!(source = event.source >> 8, kind = event.kind, value = event.value, ?before, after = ?pending(), "host key delivered to RAGE input buffer");
+            tracing::trace!(source = event.source >> 8, kind = event.kind, value = event.value, ?before, after = ?pending(), "host key delivered to RAGE input buffer");
         }
     }
 }

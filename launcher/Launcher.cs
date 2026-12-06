@@ -2859,12 +2859,44 @@ namespace OceanDrive
             Ui(delegate { if (loading != null) loading.Show_(stage, detail, done, total); });
         }
 
+        void EnsureNvProfile()
+        {
+            if (!card.Nvidia || !File.Exists(Victory)) return;
+            try
+            {
+                ProcessStartInfo check = new ProcessStartInfo(Victory, "nvprofile");
+                check.UseShellExecute = false;
+                check.CreateNoWindow = true;
+                check.WorkingDirectory = here;
+                int code = -1;
+                using (Process p = Process.Start(check))
+                {
+                    if (p != null && p.WaitForExit(5000)) code = p.ExitCode;
+                }
+                if (code == 2)
+                {
+                    Stage("Setting NVIDIA driver shader heap profile", "Windows may ask for administrator permission once.", -1, 0);
+                    ProcessStartInfo elev = new ProcessStartInfo(Victory, "nvprofile");
+                    elev.UseShellExecute = true;
+                    elev.Verb = "runas";
+                    elev.WorkingDirectory = here;
+                    using (Process p = Process.Start(elev))
+                    {
+                        if (p != null) p.WaitForExit(15000);
+                    }
+                }
+            }
+            catch (System.ComponentModel.Win32Exception) { }
+            catch (Exception) { }
+        }
+
         // (Worker thread.) Shaders, pipelines, then the title.
         void Prepare(string exe, string console, Dictionary<string, string> env, bool fetchD3d12)
         {
             try
             {
                 Directory.CreateDirectory(Store.LogDir);
+                EnsureNvProfile();
                 if (fetchD3d12)
                 {
                     Stage("Fetching Microsoft's Direct3D 12 runtime", "Windows 10 needs it: about 20 MB from nuget.org, once.", -1, 0);

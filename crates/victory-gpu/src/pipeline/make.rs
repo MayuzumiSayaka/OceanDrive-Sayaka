@@ -205,9 +205,15 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
+    fn graphics_state(&self) -> Option<&GraphicsState> {
+        self.graphics
+            .as_deref()
+            .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
+    }
+
     fn is_async_geometry(&self) -> bool {
         !self.lasting()
-            && self.graphics.as_deref().is_some_and(GraphicsState::is_depth_tested_geometry)
+            && self.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry)
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -494,12 +500,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             "compute"
         } else if p.lasting() {
             "bake"
-        } else if p.graphics.as_deref().is_some_and(GraphicsState::is_depth_tested_geometry) {
+        } else if p.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry) {
             "graphics_depth"
         } else {
             "graphics_no_depth"
         };
-        let rts = p.graphics.as_deref().map_or(0, |g| g.targets.NumRenderTargets);
+        let rts = p.graphics_state().map_or(0, |g| g.targets.NumRenderTargets);
         tracing::info!(
             ms = waited.as_millis() as u64,
             kind,

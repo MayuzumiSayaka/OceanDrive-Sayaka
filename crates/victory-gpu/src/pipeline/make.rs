@@ -994,23 +994,30 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it.
+/// The progress panel: the count, and a bar under it, styled in Ocean Drive's palette.
 fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
+    const COLUMNS: u16 = 32;
     let count = format!("{made} / {of}");
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
     Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
-                band: Band::Plain,
+                band: Band::Title,
                 spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
+                    Span { column: 0, text: "OCEAN DRIVE".into(), tone: Tone::Value },
+                    Span { column: 13, text: "Compiling pipelines".into(), tone: Tone::Text },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row {
+                band: Band::Plain,
+                spans: vec![
+                    Span { column: 0, text: "Pipelines".into(), tone: Tone::Dim },
+                    Span { column: COLUMNS.saturating_sub(count.len() as u16), text: count, tone: Tone::Value },
+                ],
+            },
+            Row { band: Band::Meter { parts: vec![(filled, [255, 82, 142])], mark: None, thick: 4 }, spans: Vec::new() },
         ],
     }
 }

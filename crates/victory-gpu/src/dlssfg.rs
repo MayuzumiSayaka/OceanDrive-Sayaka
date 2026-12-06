@@ -1192,6 +1192,17 @@ pub(crate) fn present(
                 switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
             }
         }
+        // Guard against Streamline queries on a destroyed window during shutdown.
+        let valid_hwnd = unsafe {
+            swap_chain
+                .GetHwnd()
+                .ok()
+                .is_none_or(|hwnd| windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool())
+        };
+        if !valid_hwnd {
+            window_closed();
+            return false;
+        }
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
     // FSR, shown by the layer; Streamline's goes off first.
@@ -1680,6 +1691,28 @@ fn streamline_frame(
         }
     }
     false
+}
+
+/// Frame generation multiplier and backend label for the benchmark HUD.
+pub(crate) fn hud_status() -> (u32, &'static str) {
+    let each = generated_each();
+    if each == 0 {
+        return (1, "Off");
+    }
+    let backend = match RUNNING.load(Relaxed) {
+        1 => "DLSS",
+        2 => "FSR",
+        _ => "On",
+    };
+    (each + 1, backend)
+}
+
+/// Turns Streamline DLSS-G off cleanly when the window is closing so
+/// Streamline stops querying `getRefreshRate` on a destroyed HWND.
+pub(crate) fn window_closed() {
+    if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
+        streamline_off();
+    }
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours

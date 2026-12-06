@@ -262,6 +262,25 @@ pub fn resetting() {
     }
 }
 
+/// Active upscaler label, render scale, and last (render, upscale) sizes for the benchmark HUD.
+pub(crate) fn hud_info() -> (&'static str, f32, Option<([u32; 2], [u32; 2])>) {
+    let taken = taken();
+    let upscaler = upscaler_of(taken);
+    let scale = f32::from_bits(taken as u32);
+    let rw = SIZES[0].load(Relaxed);
+    let rh = SIZES[1].load(Relaxed);
+    let uw = SIZES[2].load(Relaxed);
+    let uh = SIZES[3].load(Relaxed);
+    let sizes = (rw > 0 && rh > 0 && uw > 0 && uh > 0).then_some(([rw, rh], [uw, uh]));
+    let kind = match upscaler {
+        DLSS => "DLSS",
+        FSR => "FSR",
+        _ if crate::sharpen::strength() > 0.0 => "NIS",
+        _ => "Native",
+    };
+    (kind, scale, sizes)
+}
+
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
@@ -649,8 +668,25 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own.
-    let model = std::env::var("VICTORY_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    // The model's folder, searched after the program's own (including
+    // bundled Streamline folders when `VICTORY_DLSS_PATH` is unset).
+    let model = std::env::var("VICTORY_DLSS_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            let mut candidates = Vec::new();
+            if let Some(dir) = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|d| !d.is_empty()) {
+                candidates.push(std::path::PathBuf::from(dir));
+            }
+            if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) {
+                candidates.push(exe_dir.join("streamline"));
+                candidates.push(exe_dir.join("streamline").join("bin").join("x64"));
+            }
+            candidates
+                .into_iter()
+                .find(|d| d.join("nvngx_dlss.dll").is_file())
+                .map(|d| d.to_string_lossy().into_owned())
+        });
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),

@@ -9,4 +9,5 @@ fps=title
 profile=1
 priority=normal
 build=release
+perf_overlay=0
 log=full

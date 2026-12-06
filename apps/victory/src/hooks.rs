@@ -1386,6 +1386,9 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`victory_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// When neither DLSS nor FSR answers and the title picked FidelityFX (7,
+/// Series S's `FFX_FSR4`), fall back to its own temporal upscaler (6) so
+/// unsupported Xbox FSR4 ACO shaders do not fail or stall pipeline compilation.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -1393,7 +1396,13 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && victory_hle::dlss::answers() { 7 } else { picked };
+    let answered = if picked == 6 && caps & 0x40 != 0 && victory_hle::dlss::answers() {
+        7
+    } else if picked == 7 && !victory_hle::dlss::answers() {
+        6
+    } else {
+        picked
+    };
     victory_hle::dlss::mode_picked(picked, answered);
     answered
 }

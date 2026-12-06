@@ -197,9 +197,9 @@ impl Look {
         Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
     }
 
-    /// The corner panel's: closer set, with no line around it.
+    /// The corner panel's: closer set, with Ocean Drive's subtle border.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 12, row: 20, border: true }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -208,22 +208,23 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+const BACKGROUND: [u8; 3] = [17, 16, 22];
+const BORDER: [u8; 3] = [101, 77, 101];
+const TITLE_BAND: [u8; 3] = [33, 27, 42];
+const SELECTED_BAND: [u8; 3] = [50, 39, 61];
+const ACCENT: [u8; 3] = [255, 82, 142];
+const RULE: [u8; 3] = [61, 43, 67];
+const MARK: [u8; 3] = [248, 237, 244];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [248, 237, 244],
+        Tone::Text => [248, 237, 244],
+        Tone::Dim => [191, 176, 194],
+        Tone::Value => [255, 82, 142],
+        Tone::Fixed => [240, 190, 110],
+        Tone::Now => [120, 200, 130],
+        Tone::Later => [216, 168, 132],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -304,7 +305,12 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
             Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Selected => {
+                let left = px(look.margin / 2);
+                let stripe = px(3).max(one);
+                fill(left, y0, width - left, y1, SELECTED_BAND);
+                fill(left, y0, (left + stripe).min(width), y1, ACCENT);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
@@ -569,10 +575,17 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        let mut corner_right = None;
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| {
+                let (buf, right) = record_one(host, list, back, format, texel, width, height, place, corner_right)?;
+                if place == Place::Corner {
+                    corner_right = Some(right);
+                }
+                Some(buf)
+            })
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -588,7 +601,8 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+        corner_right: Option<u32>,
+    ) -> Option<(ID3D12Resource, u32)> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
@@ -636,7 +650,12 @@ mod copy {
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Top => {
+                let centered = (width - f.Width) / 2;
+                let min_x = corner_right.map_or(inset, |r| r + inset);
+                let max_x = width.saturating_sub(f.Width + inset);
+                (centered.max(min_x).min(max_x), inset)
+            }
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -654,6 +673,6 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some((buffer.clone(), x + f.Width))
     }
 }

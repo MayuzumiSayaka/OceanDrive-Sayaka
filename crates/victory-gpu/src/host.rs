@@ -12042,7 +12042,7 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -12338,6 +12338,12 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // Stop presenting / calling Streamline once the window has been destroyed.
+        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p.hwnd)).as_bool() } {
+            crate::dlssfg::window_closed();
+            return None;
+        }
+        crate::overlay::perf::set_output(p.width, p.height);
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -12433,9 +12439,16 @@ impl Host {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
+            if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+            }
+            // The layer's panel over the frame, if one shows (recorded before
+            // capture read-back so `VICTORY_CAPTURE` reflects any active HUD/menu).
+            let overlay =
+                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
             let capture = crate::capture::wanted(frame)
                 .then(|| {
-                    if drawn {
+                    if drawn || overlay.is_some() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, &back)
                     } else {
@@ -12443,19 +12456,13 @@ impl Host {
                     }
                 })
                 .flatten();
-            if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-            }
-            // The layer's panel over the frame, if one shows.
-            let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {

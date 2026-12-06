@@ -354,7 +354,16 @@ fn folder() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|d| !d.is_empty()) {
         return Some(dir.into());
     }
-    Some(std::env::current_exe().ok()?.parent()?.join("streamline"))
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let direct = exe_dir.join("streamline");
+    if direct.join("sl.interposer.dll").is_file() {
+        return Some(direct);
+    }
+    let nested = direct.join("bin").join("x64");
+    if nested.join("sl.interposer.dll").is_file() {
+        return Some(nested);
+    }
+    Some(direct)
 }
 
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {

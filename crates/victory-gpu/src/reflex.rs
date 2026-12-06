@@ -494,6 +494,18 @@ pub(crate) fn present_end(frame: u64) {
     }
 }
 
+/// Short Reflex state label for the benchmark HUD.
+pub(crate) fn hud_label() -> &'static str {
+    if !ACTIVE.load(Relaxed) {
+        return "Off";
+    }
+    match WANTED.load(Relaxed) {
+        2 => "Boost",
+        1 => "On",
+        _ => "Off",
+    }
+}
+
 /// The log's line of what was counted since the last, while the mode is on.
 pub(crate) fn line() {
     if !ACTIVE.load(Relaxed) {

@@ -515,6 +515,10 @@ namespace OceanDrive
                     new string[] { "release", "diag" },
                     new string[] { "Release", "Diagnostics (slower; F2 saves the frame)" },
                     "Diagnostics: for finding faults. Needs victory-diag.exe beside the launcher (built from the source with the diagnostics feature; not in the release). While playing, F2 saves the frame being drawn, with everything needed to look at it later, under %LOCALAPPDATA%\\OceanDrive\\captures (several GB each)."),
+                new Opt("perf_overlay", "Performance Overlay", false, "0",
+                    new string[] { "0", "1" },
+                    new string[] { "Off (toggle in-game with F9)", "On (top-left benchmark HUD, F9)" },
+                    "Shows the Ocean Drive top-left performance and benchmark HUD (FPS, Frame Gen, 1%/0.1% lows, CPU, GPU temp/power, RAM, VRAM, resolution, upscaler, Reflex). Toggle any time in-game with F9."),
                 new Opt("log", "Log", false, "full",
                     new string[] { "full", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
@@ -612,6 +616,7 @@ namespace OceanDrive
             "VICTORY_STREAM_UPLOADS",
             "VICTORY_STREAM_TIMING",
             "VICTORY_TEXTURE_REUSE_FULL",
+            "VICTORY_PERF_OVERLAY",
             "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
         };
 
@@ -666,6 +671,11 @@ namespace OceanDrive
                     if (fg != "1" && card.Rtx50) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
                 }
             }
+            else if (dlss == "off")
+            {
+                env["VICTORY_DLSS"] = "0";
+            }
+            if (s.Get("perf_overlay", "0") == "1") env["VICTORY_PERF_OVERLAY"] = "1";
             double limit;
             if (double.TryParse(s.Get("vram", "auto"), out limit)) env["VICTORY_VRAM_BUDGET_MB"] = ((int)(limit * 1024)).ToString();
             string textures = s.Get("textures", "auto");

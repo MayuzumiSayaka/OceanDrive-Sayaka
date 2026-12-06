@@ -3,17 +3,17 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-#[cfg(windows)]
 mod agility;
-mod assets;
-mod geometry_convert;
-mod texture_convert;
 mod census;
+mod copyback;
+mod heap_events;
+mod hooks;
 mod inspect;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod replay;
+mod mips;
+mod pieces;
 mod run;
 mod shader;
+mod subrender;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -36,47 +36,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Verify and prepare texture and geometry packages in one external directory.
-    PrepareNativeAssets {
-        /// A texture store, a directory of stores, or a verified native texture package.
-        texture_input: PathBuf,
-        /// A geometry capture, a directory of captures, or a verified native geometry package.
-        geometry_capture: PathBuf,
-        game_dir: PathBuf,
-        output: PathBuf,
-    },
-    /// Convert captured vertex and index data outside the source tree.
-    ConvertGeometry {
-        /// One geometry capture or a directory of captures.
-        capture: PathBuf,
-        game_dir: PathBuf,
-        output: PathBuf,
-        /// Read back all exported payloads and indexes before sealing the package.
-        #[arg(long)]
-        verify: bool,
-    },
-    /// Convert a .ttpf store or directory of stores to one native texture package.
-    ConvertTextureStore {
-        input: PathBuf,
-        output: PathBuf,
-        /// Maximum metadata entries per store (zero converts the complete store).
-        #[arg(long, default_value_t = 0)]
-        limit: usize,
-        /// Compare exported texels and reconstructed CPU bytes with the source.
-        #[arg(long)]
-        verify: bool,
-    },
-    /// Combine verified native texture packages on the same volume without copying payloads.
-    MergeTexturePackages {
-        output: PathBuf,
-        #[arg(required = true, num_args = 2..=16)]
-        inputs: Vec<PathBuf>,
-    },
-    /// Inspect standalone texture-store metadata with bounded memory; no game execution.
-    TextureStores {
-        #[arg(required = true)]
-        paths: Vec<PathBuf>,
-    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -88,8 +47,8 @@ enum Command {
         exports: bool,
     },
     /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the configured
-    /// game and test-title directories.
+    /// show which ones our runtime covers. Defaults to the game directory
+    /// (`VICTORY_GAME_DIR`).
     Census {
         paths: Vec<PathBuf>,
         /// Do not count host pass-through as covered.
@@ -134,42 +93,29 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
-        /// Warm the run's shader cache: a file of shader hashes (the 16
-        /// hex digits a run's log names a shader by, anywhere in a line);
-        /// the containers with those hashes are translated into the
-        /// cache and nothing else is done. Set `VICTORY_HOST_WAVE` and
-        /// `VICTORY_VIEW_LIMIT` to what the run's log says of the host.
-        #[arg(long)]
-        warm: Option<PathBuf>,
     },
-    /// Translate every shader found (as `translate` finds them) into the
-    /// shader cache, so that no run has to: a few minutes, once per change
-    /// of the translator.
+    /// Translate and prepare the title's shaders for the launcher.
     Shaders {
         paths: Vec<PathBuf>,
-        /// Worker threads (default: every logical core).
+        /// Worker threads (default: one per logical core).
         #[arg(long)]
         jobs: Option<usize>,
     },
-    /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
+    /// Launcher pipeline-warm compatibility check.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Worker processes.
         #[arg(long)]
         jobs: Option<usize>,
-        /// At most this many pipelines.
+        /// Maximum pipelines to prepare.
         #[arg(long)]
         limit: Option<usize>,
-        /// Those made before too.
+        /// Rebuild already-warmed entries.
         #[arg(long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with.
+        /// Only pipelines used in earlier runs.
         #[arg(long)]
         used: bool,
-        /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
     },
@@ -185,48 +131,39 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// Prepare and save the selected Windows image without mapping or running the title.
+        /// Prepare and cache the selected executable without mapping or running the title.
         #[arg(long, conflicts_with = "execute")]
         prepare_image: bool,
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// The title's budget for streamed memory (texture levels and
+        /// geometry) in MB, in place of the one it sets for the console it
+        /// sees: for a card with less memory than that console. Lower
+        /// only; the title drops levels to fit.
+        #[arg(long, value_name = "MB")]
+        stream_budget: Option<u64>,
+        /// The budget of the card's memory the layer goes by, in MB, in
+        /// place of the system's where it is lower: for a card other
+        /// programs share, or to run as a smaller card.
+        #[arg(long, value_name = "MB")]
+        card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Run a captured frame's GPU work again (diagnostics builds; see
-    /// docs/replay.md).
-    #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(Box<replay::Replay>),
-    /// Show the resolved configuration and check it.
+    /// Show the paths the environment gives (`VICTORY_GAME_DIR`,
+    /// `VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR`) and check them.
     Config,
     /// Fetch Microsoft's D3D12 Agility SDK runtime (`D3D12Core.dll`, from
     /// nuget.org, kept only when Microsoft signed it) into `D3D12` beside
-    /// this program: Windows 10 needs it (see agility.rs).
+    /// this program: Windows 10 needs it.
     #[cfg(windows)]
     GetD3d12,
-    /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
-    /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
-    /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
-    /// --device, the host device handed over and DLSS run three times on
-    /// stand-in textures; with --present too, three seconds of presents with
-    /// frame generation in a window of ours.
-    #[cfg(windows)]
-    UpscalerCheck {
-        /// The output size, `<width>x<height>`.
-        #[arg(long, default_value = "2560x1440")]
-        output: String,
-        /// Make the host device and run DLSS on it.
-        #[arg(long)]
-        device: bool,
-        /// Present for three seconds with frame generation (with --device).
-        #[arg(long)]
-        present: bool,
-    },
-    /// Write the NVIDIA Windows driver profile shader-heap setting for this executable.
-    #[cfg(windows)]
+    /// Put NVIDIA's shader heap setting into this program's driver profile
+    /// (`victory-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
+    /// administrator rights, 3 nothing to do here.
     Nvprofile,
 }
 
@@ -243,24 +180,13 @@ enum Console {
 }
 
 fn main() -> Result<()> {
-    // Before anything uses Direct3D 12: the Agility SDK version it reads (agility.rs).
     #[cfg(windows)]
     agility::match_d3d12_core();
-    victory_core::logging::init("info");
-    // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if victory_hle::modules::audio::capture::child() {
-        return Ok(());
-    }
+    victory_core::logging::init();
+    victory_tracy::thread_name("victory-main");
+    victory_tracy::wait_for_profiler();
     let cli = Cli::parse();
     match cli.command {
-        Command::PrepareNativeAssets { texture_input, geometry_capture, game_dir, output } => {
-            prepare_native_assets(texture_input, geometry_capture, game_dir, output)
-        }
-        Command::ConvertGeometry { capture, game_dir, output, verify } => geometry_convert::run(capture, game_dir, output, verify),
-        Command::TextureStores { paths } => assets::run(paths),
-        Command::ConvertTextureStore { input, output, limit, verify } => texture_convert::run(input, output, limit, verify),
-        Command::MergeTexturePackages { output, inputs } => texture_convert::merge::run(&output, &inputs),
         Command::Inspect {
             file,
             imports,
@@ -283,18 +209,11 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
-            warm,
         } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+            // there, with the end of the title's slots that follows from it.
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
-                victory_shader::emit::set_view_heap_limit(n);
-            }
-            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
-                victory_shader::emit::set_host_max_wave(n);
-            }
-            if let Some(file) = warm {
-                return translate::warm(paths, &file, jobs);
+                victory_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
@@ -308,92 +227,33 @@ fn main() -> Result<()> {
             execute,
             prepare_image,
             console,
+            stream_budget,
+            card_budget,
             title_args,
         } => {
-            if !prepare_image {
-                victory_hle::runtime::set_title_args(title_args);
+            if execute && !prepare_image {
                 load_mods();
             }
-            run::run(&exe, unimplemented, strict, execute, prepare_image, console)
+            run::run(&exe, unimplemented, strict, execute, prepare_image, console, stream_budget, card_budget, &title_args)
         }
-        #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
         #[cfg(windows)]
         Command::GetD3d12 => agility::get_d3d12(),
-        #[cfg(windows)]
-        Command::UpscalerCheck { output, device, present } => {
-            let size = output
-                .split_once(['x', 'X'])
-                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
-                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
-            for line in victory_hle::streamline::check(size, device || present, present) {
-                println!("{line}");
-            }
-            Ok(())
-        }
-        #[cfg(windows)]
         Command::Nvprofile => std::process::exit(victory_hle::nvprofile::command()),
     }
 }
 
-fn prepare_native_assets(texture_input: PathBuf, geometry_capture: PathBuf, game_dir: PathBuf, output: PathBuf) -> Result<()> {
-    use std::io::Write;
-
-    victory_core::ensure_outside_repo(&output)?;
-    std::fs::create_dir(&output)?;
-    let textures = output.join("textures");
-    if texture_input.join("source-index.bin").is_file() {
-        texture_convert::merge::run(&textures, &[texture_input])?;
-    } else {
-        texture_convert::run(texture_input, textures, 0, true)?;
-    }
-    let geometry = output.join("geometry");
-    if geometry_capture.join(victory_formats::pc_geometry::COMPLETE).is_file() {
-        geometry_convert::reuse_verified(&geometry_capture, &geometry)?;
-    } else {
-        geometry_convert::run(geometry_capture, game_dir, geometry, true)?;
-    }
-
-    // The launcher admits the pair only after both verified conversions
-    // return. A partial run leaves its reports but no completion marker.
-    let pending = output.join("native-assets.pending");
-    let completed = output.join("native-assets.complete");
-    {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&pending)?;
-        file.write_all(b"Ocean Drive native assets 1\n")?;
-        file.sync_all()?;
-    }
-    std::fs::rename(pending, completed)?;
-    println!("Verified native assets prepared at {}", output.display());
-    Ok(())
-}
-
 fn show_config() -> Result<()> {
     let cfg = victory_core::Config::load()?;
-    let status = |p: &Option<PathBuf>| match p {
+    let game = match &cfg.game_dir {
         Some(p) if p.exists() => format!("{}", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     };
-    println!(
-        "config file : {}",
-        cfg.source
-            .as_ref()
-            .map_or("(none)".into(), |p| p.display().to_string())
-    );
-    println!("game_dir    : {}", status(&cfg.game_dir));
+    println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
-    for t in &cfg.test_titles {
-        println!("test_title  : {}", status(&Some(t.clone())));
-    }
-    for p in cfg
-        .game_dir
-        .iter()
-        .chain(&cfg.test_titles)
-        .chain([&cfg.cache_dir, &cfg.data_dir])
-    {
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
         if let Err(e) = victory_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
@@ -401,23 +261,17 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
-/// Paths given on the command line, or the configured game + test titles.
+/// Paths given on the command line, or the game directory (`VICTORY_GAME_DIR`).
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if !paths.is_empty() {
         return Ok(paths);
     }
-    let cfg = victory_core::Config::load()?;
-    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
-    anyhow::ensure!(
-        !all.is_empty(),
-        "no paths given and none configured (see victory.example.toml)"
-    );
-    Ok(all)
+    let game = victory_core::Config::load()?.game_dir;
+    anyhow::ensure!(game.is_some(), "no paths given and VICTORY_GAME_DIR is not set");
+    Ok(game.into_iter().collect())
 }
 
-/// Loads every DLL of `%LOCALAPPDATA%\victory\mods`, by name, before the title runs: a mod's own
-/// way in, with no system DLL impersonated and nothing injected from outside. Each is named
-/// whether it loaded or not, and one that does not load costs the run nothing.
+/// Loads every DLL of `%LOCALAPPDATA%\victory\mods`, by name, before the title runs.
 #[cfg(windows)]
 fn load_mods() {
     use std::os::windows::ffi::OsStrExt;
@@ -425,20 +279,17 @@ fn load_mods() {
         fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
     }
     let Some(dir) = std::env::var_os("LOCALAPPDATA")
-        .map(|d| std::path::PathBuf::from(d).join("victory").join("mods"))
+        .map(|d| PathBuf::from(d).join("victory").join("mods"))
     else {
         return;
     };
     let Ok(listed) = std::fs::read_dir(&dir) else {
         return;
     };
-    let mut dlls: Vec<std::path::PathBuf> = listed
+    let mut dlls: Vec<PathBuf> = listed
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-        })
+        .filter(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
         .collect();
     dlls.sort();
     for dll in dlls {

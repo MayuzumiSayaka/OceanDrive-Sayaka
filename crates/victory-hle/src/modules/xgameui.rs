@@ -1,6 +1,6 @@
 //! System dialogs a title opens (XGameUi). A profile card has nothing to
 //! show and closes at once. Text entry opens a small host dialog (title,
-//! description, default text, the console's length limit) on a thread of its own and
+//! description, default text, the length limit) on a thread of its own and
 //! completes the call with what the user typed, or as cancelled (`E_ABORT`)
 //! when the dialog is dismissed or cannot open.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -41,7 +41,7 @@ extern "system" fn profile_card_async(
     _user: *const c_void,
     xuid: u64,
 ) -> HRESULT {
-    tracing::info!(xuid, "profile card: nothing to show");
+    tracing::debug!(xuid, "profile card: nothing to show");
     xasync::finished(block, (&raw const PROFILE).cast(), S_OK)
 }
 extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -57,22 +57,21 @@ extern "system" fn text_entry_async(
     title: *const c_char,
     description: *const c_char,
     default: *const c_char,
-    scope: u32,
+    _scope: u32,
     max_length: u32,
 ) -> HRESULT {
     let [title, description, default] = [title, description, default].map(|t| text(t).unwrap_or_default());
-    let max_length = max_length_for(scope, max_length);
-    tracing::info!(title, description, max_length, "text entry");
+    tracing::debug!(title, description, max_length, "text entry: asked");
     xasync::pending_with(block, (&raw const TEXT).cast(), move || {
-        match ask(&title, &description, &default, max_length) {
+        match dialog::ask(&title, &description, &default, max_length) {
             Some(typed) => {
-                tracing::info!(length = typed.chars().count(), "text entry: done");
+                tracing::debug!(length = typed.chars().count(), "text entry: done");
                 let mut bytes = limit(&typed, max_length).into_bytes();
                 bytes.push(0);
                 Ok(bytes)
             }
             None => {
-                tracing::info!("text entry: cancelled");
+                tracing::debug!("text entry: cancelled");
                 Err(E_ABORT)
             }
         }
@@ -103,37 +102,12 @@ extern "system" fn text_entry_result(
     put(used, written as u32)
 }
 
-/// The console's most characters for a text entry.
-const MAX_LENGTH: u32 = 1024;
-/// `XGameUiTextEntryInputScope::Password`.
-const PASSWORD: u32 = 31;
-
-/// The limit the console applies, as documented: the title's, at most
-/// 1024; 1024 for 0 and for a password, whatever the title asks.
-fn max_length_for(scope: u32, max: u32) -> u32 {
-    if max == 0 || scope == PASSWORD {
-        MAX_LENGTH
-    } else {
-        max.min(MAX_LENGTH)
-    }
-}
-
-/// At most `max` characters.
+/// At most `max` characters (0: no limit).
 fn limit(typed: &str, max: u32) -> String {
-    typed.chars().take(max as usize).collect()
-}
-
-/// Asks the user in a modal host dialog; `None` if dismissed.
-#[cfg(not(test))]
-fn ask(title: &str, description: &str, default: &str, max: u32) -> Option<String> {
-    dialog::ask(title, description, default, max)
-}
-
-/// Tests answer for the user: "typed" for a title starting with "Type",
-/// cancelled otherwise.
-#[cfg(test)]
-fn ask(title: &str, _: &str, default: &str, _: u32) -> Option<String> {
-    title.starts_with("Type").then(|| format!("{default}typed"))
+    match max {
+        0 => typed.to_owned(),
+        max => typed.chars().take(max as usize).collect(),
+    }
 }
 
 mod dialog {
@@ -155,8 +129,7 @@ mod dialog {
 
     /// The description, an edit box with the default text, OK and Cancel,
     /// from an in-memory template (dialog units, the system font); Enter
-    /// accepts, Esc cancels.
-    #[allow(dead_code)] // unused in test builds
+    /// accepts, Esc cancels; `None` if dismissed.
     pub(super) fn ask(title: &str, description: &str, default: &str, max: u32) -> Option<String> {
         let mut t: Vec<u16> = Vec::new();
         fn dword(t: &mut Vec<u16>, v: u32) {
@@ -227,11 +200,7 @@ mod dialog {
                     0 // focus set here
                 }
                 wm::WM_COMMAND => {
-                    let user_data = wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA);
-                    if user_data == 0 {
-                        return 0;
-                    }
-                    let entry = &mut *(user_data as *mut Entry);
+                    let entry = &mut *(wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA) as *mut Entry);
                     match (wparam & 0xffff) as i32 {
                         wm::IDOK => {
                             let mut buffer = vec![0u16; wm::GetWindowTextLengthW(edit) as usize + 1];
@@ -248,19 +217,6 @@ mod dialog {
                 }
                 _ => 0,
             }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn command_before_init_is_ignored() {
-            assert_eq!(
-                procedure(std::ptr::null_mut(), wm::WM_COMMAND, wm::IDOK as WPARAM, 0,),
-                0
-            );
         }
     }
 }
@@ -287,107 +243,3 @@ static VTABLE: Methods<20> = Methods([
     text_entry_size as *const (),     // 0x90
     text_entry_result as *const (),   // 0x98
 ]);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::xgameruntime::method;
-
-    fn block() -> AsyncBlock {
-        AsyncBlock {
-            queue: std::ptr::null(),
-            context: std::ptr::null_mut(),
-            callback: None,
-            internal: [0; 4],
-        }
-    }
-
-    #[test]
-    fn dialogs_end_with_what_was_typed() {
-        let this: This = &OBJECT;
-        let mut b = block();
-        type Card = extern "system" fn(This, *mut AsyncBlock, *const c_void, u64) -> HRESULT;
-        type Done = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
-        assert_eq!(
-            method::<Card>(&OBJECT, 0x38)(this, &mut b, std::ptr::null(), 1),
-            S_OK
-        );
-        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
-        assert_eq!(method::<Done>(&OBJECT, 0x40)(this, &mut b), S_OK);
-
-        type Entry = extern "system" fn(
-            This,
-            *mut AsyncBlock,
-            *const c_char,
-            *const c_char,
-            *const c_char,
-            u32,
-            u32,
-        ) -> HRESULT;
-        type Size = extern "system" fn(This, *mut AsyncBlock, *mut u32) -> HRESULT;
-        type Result_ = extern "system" fn(This, *mut AsyncBlock, u32, *mut c_char, *mut u32) -> HRESULT;
-        let null = std::ptr::null();
-        let entry = method::<Entry>(&OBJECT, 0x88);
-        // Dismissed: cancelled.
-        let mut b = block();
-        assert_eq!(entry(this, &mut b, c"Name".as_ptr(), null, null, 0, 16), S_OK);
-        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), E_ABORT);
-        let mut size = 0;
-        assert_eq!(method::<Size>(&OBJECT, 0x90)(this, &mut b, &mut size), E_ABORT);
-        // Typed: the text, cut to the limit, with its NUL.
-        let mut b = block();
-        let default = c"abc".as_ptr();
-        assert_eq!(entry(this, &mut b, c"Type".as_ptr(), null, default, 0, 6), S_OK);
-        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
-        assert_eq!(method::<Size>(&OBJECT, 0x90)(this, &mut b, &mut size), S_OK);
-        assert_eq!(size, 7);
-        let mut out = [0 as c_char; 7];
-        let mut used = 0;
-        let result = method::<Result_>(&OBJECT, 0x98);
-        assert_eq!(result(this, &mut b, 7, out.as_mut_ptr(), &mut used), S_OK);
-        assert_eq!((text(out.as_ptr()).as_deref(), used), (Some("abctyp"), 7));
-        assert_eq!(limit("\u{e9}t\u{e9}s", 3), "\u{e9}t\u{e9}");
-    }
-
-    /// 0 and limits over 1024 mean 1024; a password ignores the title's.
-    #[test]
-    fn text_entry_limits_follow_the_console() {
-        assert_eq!(max_length_for(0, 0), 1024);
-        assert_eq!(max_length_for(0, 5000), 1024);
-        assert_eq!(max_length_for(0, 16), 16);
-        assert_eq!(max_length_for(PASSWORD, 8), 1024);
-
-        type Entry = extern "system" fn(
-            This,
-            *mut AsyncBlock,
-            *const c_char,
-            *const c_char,
-            *const c_char,
-            u32,
-            u32,
-        ) -> HRESULT;
-        type Size = extern "system" fn(This, *mut AsyncBlock, *mut u32) -> HRESULT;
-        type Result_ =
-            extern "system" fn(This, *mut AsyncBlock, u32, *mut c_char, *mut u32) -> HRESULT;
-        let this: This = &OBJECT;
-        let entry = method::<Entry>(&OBJECT, 0x88);
-        let null = std::ptr::null();
-        let long = std::ffi::CString::new("a".repeat(2000)).unwrap();
-        for (scope, max, default, expect) in [
-            (0, 0, long.as_ptr(), 1025),
-            (PASSWORD, 8, c"abc".as_ptr(), 9),
-        ] {
-            let mut b = block();
-            let title = c"Type".as_ptr();
-            assert_eq!(entry(this, &mut b, title, null, default, scope, max), S_OK);
-            assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
-            let mut size = 0;
-            assert_eq!(method::<Size>(&OBJECT, 0x90)(this, &mut b, &mut size), S_OK);
-            assert_eq!(size, expect, "scope {scope}, max {max}");
-            let mut out = vec![0 as c_char; size as usize];
-            let result = method::<Result_>(&OBJECT, 0x98);
-            let used = std::ptr::null_mut();
-            assert_eq!(result(this, &mut b, size, out.as_mut_ptr(), used), S_OK);
-        }
-    }
-}

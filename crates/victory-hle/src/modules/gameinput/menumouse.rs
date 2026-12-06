@@ -1,4 +1,5 @@
-//! The mouse on the title's menus and map: the system cursor shows and points.
+//! The mouse on the title's menus and map, ported from Darner's
+//! `gameinput.rs` (v2026.12.04.01): the system cursor shows and points.
 //!
 //! On a menu the item under the cursor is selected (`mouselook`'s screen
 //! hook), left click is A, right click B, the wheel the d-pad's up and
@@ -6,6 +7,10 @@
 //! own: dragging with the left (or middle) button pans it 1:1, the wheel
 //! zooms about the cursor, a left click (no drag) is A (a waypoint), right
 //! click B, a middle click X.
+//!
+//! The window's thread feeds it (`window_message`), the poll takes the pad
+//! it makes (`pad`), the title's map and menu threads take the cursor, drag
+//! and zoom (`mouselook`).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -19,15 +24,18 @@ use super::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
 /// What the mouse is for now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UiMode {
-    /// The world (or no hooks): not the menus'.
+    /// The world (or F10, or no hooks): not the menus'.
     #[default]
     None,
     Menu,
     Map,
 }
 
+/// Drag past this (squared pixels) before the map pans.
 const DRAG_THRESHOLD_SQ: i32 = 16;
+/// How long a click's button is pressed.
 const PULSE: Duration = Duration::from_millis(80);
+/// A wheel notch on a menu: pressed this long, then let go this long.
 const WHEEL_PULSE: Duration = Duration::from_millis(70);
 const WHEEL_GAP: Duration = Duration::from_millis(40);
 
@@ -55,10 +63,7 @@ fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
 
 /// The cursor, normalized to the client area (0..1 each way).
 pub fn cursor_norm() -> [f32; 2] {
-    [
-        f32::from_bits(CURSOR_X.load(Ordering::Relaxed)),
-        f32::from_bits(CURSOR_Y.load(Ordering::Relaxed)),
-    ]
+    [f32::from_bits(CURSOR_X.load(Ordering::Relaxed)), f32::from_bits(CURSOR_Y.load(Ordering::Relaxed))]
 }
 
 /// The cursor, if it moved since a menu last took it.
@@ -67,6 +72,7 @@ pub fn take_hover_if_moved() -> Option<[f32; 2]> {
     (HOVER_TAKEN.swap(seq, Ordering::AcqRel) != seq).then(cursor_norm)
 }
 
+/// The map's cursor follows the mouse (it moved, clicked or scrolled on the map).
 pub fn map_cursor_active() -> bool {
     MAP_CURSOR_ACTIVE.load(Ordering::Relaxed)
 }
@@ -75,10 +81,12 @@ pub fn set_map_cursor_active(on: bool) {
     MAP_CURSOR_ACTIVE.store(on, Ordering::Relaxed);
 }
 
+/// The wheel's delta on the map since it was last taken (positive: in).
 pub fn take_zoom_wheel() -> i32 {
     ZOOM_WHEEL.swap(0, Ordering::AcqRel)
 }
 
+/// The drag since it was last taken.
 pub fn take_drag() -> Option<DragStep> {
     lock(&DRAG).take()
 }
@@ -100,16 +108,10 @@ struct Held {
 
 impl Held {
     fn press(&mut self, at: (i32, i32), norm: [f32; 2]) {
-        *self = Held {
-            down: true,
-            origin: at,
-            last: at,
-            origin_norm: norm,
-            last_norm: norm,
-            dragged: false,
-        };
+        *self = Held { down: true, origin: at, last: at, origin_norm: norm, last_norm: norm, dragged: false };
     }
 
+    /// The pixels moved and the step's start, `None` short of a drag.
     fn moved(&mut self, at: (i32, i32), norm: [f32; 2]) -> Option<((i32, i32), [f32; 2])> {
         if !self.down {
             return None;
@@ -141,28 +143,15 @@ struct Ui {
     pulses: Vec<(u32, Instant)>,
     wheel_steps: i32,
     wheel_rest: i32,
+    /// The wheel's press: up or down, and since when; then a gap until.
     wheel_now: Option<(bool, Instant)>,
     wheel_free_at: Option<Instant>,
 }
 
 static UI: Mutex<Ui> = Mutex::new(Ui {
     mode: UiMode::None,
-    lmb: Held {
-        down: false,
-        origin: (0, 0),
-        last: (0, 0),
-        origin_norm: [0.5; 2],
-        last_norm: [0.5; 2],
-        dragged: false,
-    },
-    mmb: Held {
-        down: false,
-        origin: (0, 0),
-        last: (0, 0),
-        origin_norm: [0.5; 2],
-        last_norm: [0.5; 2],
-        dragged: false,
-    },
+    lmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
+    mmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
     rmb: false,
     xb1: false,
     xb2: false,
@@ -179,12 +168,11 @@ impl Ui {
         self.pulses.push((button, Instant::now()));
     }
 
+    /// Follows the mode: a new mode starts clean (a button held across
+    /// the change is never a click in it).
     fn sync(&mut self, mode: UiMode) {
         if self.mode != mode {
-            *self = Ui {
-                mode,
-                ..Default::default()
-            };
+            *self = Ui { mode, ..Default::default() };
             clear_map_inputs();
             if mode != UiMode::Map {
                 set_map_cursor_active(false);
@@ -194,42 +182,26 @@ impl Ui {
 }
 
 fn client(hwnd: *mut std::ffi::c_void) -> Option<(i32, i32)> {
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a plain query on a window of this process.
     (unsafe { wm::GetClientRect(hwnd, &mut rect) } != 0 && rect.right > 0 && rect.bottom > 0)
         .then_some((rect.right, rect.bottom))
 }
 
 fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
-    [
-        (x as f32 / size.0 as f32).clamp(0.0, 1.0),
-        (y as f32 / size.1 as f32).clamp(0.0, 1.0),
-    ]
+    [(x as f32 / size.0 as f32).clamp(0.0, 1.0), (y as f32 / size.1 as f32).clamp(0.0, 1.0)]
 }
 
 /// A window message while the mouse is the menus' (`mode` not `None`):
-/// the cursor's position, clicks, drags and the wheel.
-pub(crate) fn window_message(
-    mode: UiMode,
-    hwnd: *mut std::ffi::c_void,
-    message: u32,
-    wparam: usize,
-    lparam: isize,
-) -> bool {
+/// the cursor's position, clicks, drags and the wheel. Returns whether it
+/// was taken (the bindings do not see it).
+pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let mut ui = lock(&UI);
     ui.sync(mode);
     if mode == UiMode::None {
         return false;
     }
-    let at = (
-        (lparam & 0xffff) as u16 as i16 as i32,
-        ((lparam >> 16) & 0xffff) as u16 as i16 as i32,
-    );
+    let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
     let size = client(hwnd);
     let norm = size.map_or_else(cursor_norm, |s| norm_at(at.0, at.1, s));
     let place = |norm: [f32; 2]| {
@@ -257,14 +229,7 @@ pub(crate) fn window_message(
                             s.dx_px = s.dx_px.saturating_add(dx);
                             s.dy_px = s.dy_px.saturating_add(dy);
                         }
-                        None => {
-                            *drag = Some(DragStep {
-                                prev_norm: prev,
-                                cur_norm: norm,
-                                dx_px: dx,
-                                dy_px: dy,
-                            });
-                        }
+                        None => *drag = Some(DragStep { prev_norm: prev, cur_norm: norm, dx_px: dx, dy_px: dy }),
                     }
                 }
             }
@@ -306,11 +271,8 @@ pub(crate) fn window_message(
         wm::WM_RBUTTONUP => ui.rmb = false,
         wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
             let down = message == wm::WM_XBUTTONDOWN;
-            let (held, button) = if (wparam >> 16) & 0xffff == 2 {
-                (&mut ui.xb2, RIGHT_SHOULDER)
-            } else {
-                (&mut ui.xb1, LEFT_SHOULDER)
-            };
+            let (held, button) =
+                if (wparam >> 16) & 0xffff == 2 { (&mut ui.xb2, RIGHT_SHOULDER) } else { (&mut ui.xb1, LEFT_SHOULDER) };
             *held = down;
             if down {
                 ui.pulse(button);
@@ -333,7 +295,9 @@ pub(crate) fn window_message(
     true
 }
 
-/// The pad state contributed by the mouse on menus or map (`buttons_held` bitmask of VKs).
+/// The pad the mouse makes on the menus now; `buttons` the mouse buttons
+/// held now (bits by virtual key, as `GetAsyncKeyState` has them), so a
+/// release the window missed lets go.
 pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     let mut ui = lock(&UI);
     ui.sync(mode);
@@ -371,6 +335,7 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     if ui.xb2 {
         buttons |= RIGHT_SHOULDER;
     }
+    // The wheel: one press per notch, a gap between.
     if let Some((_, since)) = ui.wheel_now
         && now.duration_since(since) >= WHEEL_PULSE
     {
@@ -382,13 +347,11 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
         ui.wheel_steps -= if up { 1 } else { -1 };
         ui.wheel_now = Some((up, now));
     }
-    let mut pad = PadState {
-        buttons,
-        ..Default::default()
-    };
+    let mut pad = PadState { buttons, ..Default::default() };
     if let Some((up, _)) = ui.wheel_now {
         match mode {
             UiMode::Menu => pad.buttons |= if up { UP } else { DOWN },
+            // The map without the zoom hook: the triggers zoom.
             _ => {
                 if up {
                     pad.right_trigger = 1.0;

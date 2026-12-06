@@ -11,27 +11,12 @@ publish.workspace = true
 blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
+victory-tracy.workspace = true
 anyhow.workspace = true
 victory-formats.workspace = true
 victory-pipeline.workspace = true
-victory-shader = { workspace = true, features = ["host"] }
-
-[build-dependencies]
-blake3.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
-
-[features]
-# Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
-
-[lints]
-workspace = true
-
-[target.'cfg(windows)'.dependencies]
-mimalloc.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Environment", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+victory-shader.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
@@ -44,3 +29,16 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+[build-dependencies]
+cc = "1"
+
+[features]
+# Debugging switches (frame capture, the host debug layer, per-draw data).
+diagnostics = []
+# NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
+aftermath = []
+
+[lints]
+workspace = true

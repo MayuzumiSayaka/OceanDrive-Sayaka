@@ -1,5 +1,5 @@
-//! The DXIL validator in `dxil.dll` (`IDxcValidator`), for tests and the
-//! offline batch. Translated shaders do not need it: they carry the
+//! The DXIL validator in `dxil.dll` (`IDxcValidator`), for the offline
+//! batch. Translated shaders do not need it: they carry the
 //! container hash we compute (`container::hash`).
 //!
 //! The DLL is found at `VICTORY_DXIL` if set, else the newest Windows SDK's

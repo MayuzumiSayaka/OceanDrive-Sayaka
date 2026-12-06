@@ -8,15 +8,12 @@
 //!
 //! The version is not a constant: a version above Windows' own runtime makes
 //! Direct3D 12 insist on the redistributable, and without the folder the start
-//! fails with `D3D12_ERROR_INVALID_REDIST` (Windows 11, readmet3xt-lab/foxhound#26).
-//! So [`match_d3d12_core`] sets it before Direct3D 12 is first used: the
-//! version of the `D3D12Core.dll` in the folder when there is one, else
-//! Windows' own (System32's `D3D12Core.dll`, at most 614), so Windows 11
-//! keeps its own runtime. `d3d12.dll` is delay-loaded (`build.rs`) so that it
-//! reads the version set here and not the static's first value.
-//!
-//! The version matching follows trustno1-coder/VIctory-NVIDIA (apps/victory/src/main.rs,
-//! GPL-3.0-or-later), where the same Windows 11 case was solved.
+//! fails with `D3D12_ERROR_INVALID_REDIST`. So [`match_d3d12_core`] sets it
+//! before Direct3D 12 is first used: the version of the `D3D12Core.dll` in
+//! the folder when there is one (such as 620 for `ID3D12Device15`), else
+//! Windows' own (`System32\D3D12Core.dll`, at most 614), so Windows 11 keeps
+//! its own runtime when no redistributable folder is present. `d3d12.dll` is
+//! delay-loaded (`build.rs`) so that it reads the version set here.
 
 #![allow(non_upper_case_globals)]
 
@@ -38,7 +35,8 @@ unsafe impl Sync for SdkPath {}
 #[used]
 pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
 
-/// The highest version asked for Windows' own runtime: the one this is tested with.
+/// The highest version asked for Windows' own runtime when no local
+/// Agility SDK folder is present.
 const TESTED: u32 = 614;
 
 /// The Agility SDK version of a `D3D12Core.dll` (file version `1.<sdk>.<patch>.0`,
@@ -120,7 +118,7 @@ pub fn get_d3d12() -> anyhow::Result<()> {
     use anyhow::Context;
     let program = std::env::current_exe().context("this program's own path")?;
     let dir = program.parent().context("this program's folder")?.to_path_buf();
-    let script = std::env::temp_dir().join(format!("victory-get-d3d12-{}.ps1", std::process::id()));
+    let script = std::env::temp_dir().join(format!("ocean-drive-get-d3d12-{}.ps1", std::process::id()));
     std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])

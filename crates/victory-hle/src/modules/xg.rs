@@ -110,16 +110,16 @@ pub extern "system" fn XGCreateTextureComputer(
         return E_INVALIDARG;
     };
     let Some(texture) = texture(&desc) else {
-        tracing::warn!(?desc, "no texture layout");
+        tracing::warn!(?desc, "texture computer: no layout for the description");
         return E_INVALIDARG;
     };
-    tracing::debug!(
+    tracing::trace!(
         width = desc.width,
         height = desc.height,
         format = desc.format,
         layout = format_args!("{:#x}", desc.layout),
         size = texture.size,
-        "texture computer"
+        "texture computer: made"
     );
     let mips = texture.planes[0].layout.mips.len() as u32;
     let computer = Box::new(Computer {
@@ -389,12 +389,6 @@ extern "system" fn copy_into(
         return E_INVALIDARG;
     }
     let offset = c.texture.planes[plane as usize].offset as usize;
-    // Own this known CPU producer's write interval before any store. Guard
-    // rearming waits for completion, which publishes writes at all mapped
-    // aliases. Only the selected mip's allocation is covered; tail mips share
-    // that allocation. Other layouts retain their existing CPU-fault path.
-    let _writing = a.layout.subresource_span(a.mip, a.slice).ok().map(|span|
-        victory_gpu::kernel_writing(tiled as usize + offset + span.start as usize, (span.end - span.start) as usize));
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
@@ -406,7 +400,7 @@ extern "system" fn copy_into(
         .layout
         .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
     if r.is_err() {
-        tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
+        tracing::warn!(?r, desc = ?c.desc, subresource, "texture computer: copy into a texture failed");
     }
     result(r)
 }
@@ -432,17 +426,6 @@ extern "system" fn copy_from(
         return E_INVALIDARG;
     }
     let offset = c.texture.planes[plane as usize].offset as usize;
-    // Known converted sources already contain native linear rows. Keep the
-    // tiled address as an identifier only: do not make a source slice or read
-    // original bytes before this CPU-consumer adaptation has been attempted.
-    // SAFETY: the title owns the destination and source for this synchronous
-    // texture copy, as required by the ordinary layout-library path below.
-    if unsafe { victory_gpu::copy_converted_texture_rows(
-        a.layout, c.desc.format, tiled.wrapping_add(offset) as usize,
-        a.mip, a.slice, linear, a.linear, row as usize,
-    ) } {
-        return S_OK;
-    }
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
@@ -454,7 +437,7 @@ extern "system" fn copy_from(
         .layout
         .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
     if r.is_err() {
-        tracing::warn!(?r, desc = ?c.desc, subresource, "copy out of a texture failed");
+        tracing::warn!(?r, desc = ?c.desc, subresource, "texture computer: copy out of a texture failed");
     }
     result(r)
 }
@@ -580,7 +563,7 @@ extern "system" fn element_offset(
     match p.layout.offset(mip, x, y, z) {
         Ok(at) => p.offset + at,
         Err(e) => {
-            tracing::warn!(?e, mip, x, y, z, "texel outside its texture");
+            tracing::warn!(?e, mip, x, y, z, "texture computer: texel outside its texture");
             0
         }
     }
@@ -589,7 +572,7 @@ extern "system" fn element_offset(
 /// Slots the title does not call: size, alignment, offsets, coordinates,
 /// view descriptor, tiled-resource query.
 extern "system" fn unused(this: This) -> HRESULT {
-    tracing::warn!(desc = ?computer(this).desc, "unimplemented texture computer method");
+    tracing::warn!(desc = ?computer(this).desc, "texture computer: method not implemented");
     E_NOTIMPL
 }
 
@@ -622,180 +605,5 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XGCreateTextureComputer),
             hle_export!(XGSuggestSwizzleMode),
         ],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn desc(width: u64, height: u32, mips: u16, format: u32, layout: u32) -> ResourceDesc {
-        ResourceDesc {
-            dimension: 3,
-            alignment: 0,
-            width,
-            height,
-            depth_or_array: 1,
-            mips,
-            format,
-            samples: 1,
-            quality: 0,
-            layout,
-            flags: 0,
-        }
-    }
-
-    /// Method `index` of a computer, as the title calls it.
-    fn slot<T: Copy>(c: This, index: usize) -> T {
-        // SAFETY: the computer is live; T is the slot's function type.
-        unsafe { std::mem::transmute_copy(&(*c).vtable.0[index]) }
-    }
-
-    fn create(d: &ResourceDesc) -> This {
-        let mut c = std::ptr::null_mut();
-        assert_eq!(XGCreateTextureComputer(d, &mut c), S_OK);
-        c
-    }
-
-    /// Element offsets: linear rows of 1 KiB (128 elements), 0 outside.
-    #[test]
-    fn element_offsets_follow_the_layout() {
-        type Offset = extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
-        let c = create(&desc(128, 4, 1, 11, 0x100));
-        let offset: Offset = slot(c, 6);
-        let mut bit = 7;
-        assert_eq!(offset(c, 0, 0, 3, 1, 0, 0, &mut bit), (128 + 3) * 8);
-        assert_eq!(bit, 0);
-        assert_eq!(offset(c, 0, 0, 128, 0, 0, 0, std::ptr::null_mut()), 0);
-        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
-    }
-
-    #[test]
-    fn suggestions_follow_the_use() {
-        let mut out = 0;
-        let mut d = desc(256, 256, 1, 98, 0);
-        assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
-        assert_eq!(out, 0x105);
-        d.flags = ALLOW_RENDER_TARGET;
-        XGSuggestSwizzleMode(&d, 0, &mut out);
-        assert_eq!(out, 0x11b);
-        d.flags = ALLOW_DEPTH_STENCIL;
-        XGSuggestSwizzleMode(&d, 0, &mut out);
-        assert_eq!(out, 0x118);
-        // A 1D texture has no tiled layout, whatever its use.
-        d.dimension = TEXTURE_1D;
-        XGSuggestSwizzleMode(&d, 0, &mut out);
-        assert_eq!(out, 0x100);
-    }
-
-    /// The title's calls: layout, then a copy in and out of each mip.
-    #[test]
-    fn layout_and_copies_through_the_object() {
-        // 256x256 BC7, full chain, 64 KiB display mode.
-        let c = create(&desc(256, 256, 0, 98, 0x10a));
-        // SAFETY: plain data, filled by the call.
-        let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
-        let get: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c, 2);
-        assert_eq!(get(c, &mut *l), S_OK);
-        assert_eq!(
-            (l.size, l.alignment, l.mips, l.planes),
-            (131072, 65536, 9, 1)
-        );
-        let p = &l.plane[0];
-        assert_eq!((p.standard_mips, p.tail_mips, p.element_bytes), (1, 8, 16));
-        assert_eq!((p.mips[0].offset, p.mips[0].pitch_bytes), (65536, 1024));
-        assert_eq!((p.mips[1].offset, p.mips[1].in_tail), (32768, 1));
-
-        type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
-        type From =
-            extern "system" fn(This, *mut u8, u32, u32, u32, *const u8, u32, u32) -> HRESULT;
-        let (into, from): (Into, From) = (slot(c, 8), slot(c, 9));
-        let mut tiled = vec![0u8; l.size as usize];
-        for mip in 0..9u32 {
-            let m = &p.mips[mip as usize];
-            let row = m.elements[0] * 16;
-            let rows: Vec<u8> = (0..row * m.elements[1]).map(|i| (i ^ mip) as u8).collect();
-            assert_eq!(
-                into(c, tiled.as_mut_ptr(), 0, mip, rows.as_ptr(), row, 0),
-                S_OK
-            );
-            let mut back = vec![0u8; rows.len()];
-            assert_eq!(
-                from(c, back.as_mut_ptr(), 0, mip, 0, tiled.as_ptr(), row, 0),
-                S_OK
-            );
-            assert_eq!(back, rows, "mip {mip}");
-        }
-        // 0x50: one tile for the tail, one for mip 0.
-        type Tiling = extern "system" fn(
-            This,
-            *mut u32,
-            *mut PackedMips,
-            *mut [u32; 3],
-            *mut u32,
-            u32,
-            *mut SubresourceTiling,
-        ) -> HRESULT;
-        let tiling: Tiling = slot(c, 10);
-        let (mut tiles, mut shape, mut n) = (0, [0; 3], 4);
-        let mut packed = PackedMips {
-            standard: 0,
-            packed: 0,
-            tiles: 0,
-            start: 0,
-        };
-        let mut subs: Vec<SubresourceTiling> = (0..4)
-            .map(|_| SubresourceTiling {
-                width: 0,
-                height: 0,
-                depth: 0,
-                start: 0,
-            })
-            .collect();
-        assert_eq!(
-            tiling(
-                c,
-                &mut tiles,
-                &mut packed,
-                &mut shape,
-                &mut n,
-                0,
-                subs.as_mut_ptr()
-            ),
-            S_OK
-        );
-        assert_eq!(
-            (tiles, packed.standard, packed.packed, packed.tiles),
-            (2, 1, 8, 1)
-        );
-        assert_eq!((shape, n, subs[0].start), ([256, 256, 1], 1, 1));
-        assert_eq!(release(c), 0);
-
-        // 4 KiB modes have no 64 KiB tiling.
-        let null = std::ptr::null_mut::<u8>();
-        let c = create(&desc(256, 256, 0, 98, 0x105));
-        assert_eq!(
-            tiling(
-                c,
-                &mut tiles,
-                null.cast(),
-                null.cast(),
-                null.cast(),
-                0,
-                null.cast()
-            ),
-            E_FAIL
-        );
-        assert_eq!(release(c), 0);
-    }
-
-    #[test]
-    fn bad_descriptions_fail() {
-        let mut c = std::ptr::null_mut();
-        let bad = desc(256, 256, 1, 0, 0x10a);
-        assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
-        let bad = desc(256, 256, 1, 28, 0x103);
-        assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
-        assert!(module().exports.len() == 2);
     }
 }

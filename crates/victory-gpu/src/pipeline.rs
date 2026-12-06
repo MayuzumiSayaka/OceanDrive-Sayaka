@@ -60,66 +60,10 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    #[cfg(windows)]
-    archive_hash: [u8; 32],
-    container: std::sync::RwLock<Option<Vec<u8>>>,
-    size: usize,
-    #[cfg(windows)]
-    archive: OnceLock<ArchivedContainer>,
-    #[cfg(windows)]
-    builder: OnceLock<bool>,
-    #[cfg(windows)]
-    name_hints: [OnceLock<bool>; 2],
-    /// Its part in the stand-in for the indirect light.
-    #[cfg(windows)]
-    pub(crate) ambient: Option<crate::ambient::Role>,
-    #[cfg(windows)]
+    container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
-    #[cfg(windows)]
-    cached_at: std::sync::atomic::AtomicU64,
-}
-
-#[cfg(windows)]
-struct ArchivedContainer {
-    path: Arc<std::path::PathBuf>,
-    offset: u64,
-}
-
-impl Shader {
-    fn with_container<T>(&self, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
-        let resident = self.container.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(bytes) = resident.as_ref() {
-            return Some(read(bytes));
-        }
-        #[cfg(windows)]
-        {
-            use std::io::{Read, Seek, SeekFrom};
-            drop(resident);
-            let source = self.archive.get()?;
-            let mut file = std::fs::File::open(source.path.as_ref()).ok()?;
-            let mut bytes = vec![0; self.size];
-            file.seek(SeekFrom::Start(source.offset)).ok()?;
-            file.read_exact(&mut bytes).ok()?;
-            return (blake3::hash(&bytes).as_bytes() == &self.archive_hash).then(|| read(&bytes));
-        }
-        #[cfg(not(windows))]
-        None
-    }
-
-    #[cfg(windows)]
-    fn note_archive(&self, path: Arc<std::path::PathBuf>, offset: u64) {
-        let _ = self.archive.set(ArchivedContainer { path, offset });
-        self.retire_container();
-    }
-
-    #[cfg(windows)]
-    fn retire_container(&self) {
-        if self.archive.get().is_none() || !self.translated.get().is_some_and(Option::is_some) { return; }
-        let bytes = self.container.write().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(bytes) = bytes {
-            KEPT[1].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
+    /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
+    quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -128,234 +72,355 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-type ShaderKey = ([u8; 32], &'static str);
-/// Containers are shared by full hash and declared pipeline stage.
-static SHADERS: Mutex<Option<HashMap<ShaderKey, Arc<Shader>>>> = Mutex::new(None);
-
-/// Cold archive reads of the same stage and container share one loader.
-/// The index retains neither the shader nor a completed load.
-#[cfg(windows)]
-static ARCHIVE_READS: Mutex<Option<HashMap<ShaderKey, std::sync::Weak<Mutex<()>>>>> = Mutex::new(None);
+/// Every container seen, by full content hash.
+static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code.
+/// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-#[cfg(windows)]
-pub(crate) fn benchmark_warm_blobs() { library::benchmark_warm_blobs(); }
-
-/// What the shader table and the pipeline library keep in memory:
-/// containers and their bytes, translations and their bytes, the bytes of
-/// the library's file (kept whole while the library lives) and what its
-/// last save wrote.
-#[cfg(windows)]
+/// What the shader table keeps in memory: containers and their bytes,
+/// translations and their bytes.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn kept() -> [u64; 7] {
+pub(crate) fn kept() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
     [
         KEPT[0].load(Relaxed),
         KEPT[1].load(Relaxed),
         KEPT[2].load(Relaxed),
         KEPT[3].load(Relaxed),
-        library::BLOB.load(Relaxed),
-        library::SAVED.load(Relaxed),
-        library::TRIMMED_BYTES.load(Relaxed),
     ]
 }
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    intern_shader(stage, blake3::hash(bytes), std::borrow::Cow::Borrowed(bytes))
-}
-
-fn intern_shader(stage: &'static str, full: blake3::Hash, bytes: std::borrow::Cow<'_, [u8]>) -> Arc<Shader> {
+    let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    let shader = shaders
+    shaders
         .get_or_insert_with(HashMap::new)
-        .entry((*full.as_bytes(), stage))
+        .entry(*full.as_bytes())
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                #[cfg(windows)]
-                archive_hash: *full.as_bytes(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(&bytes)).flatten(),
-                #[cfg(windows)]
+                container: bytes.to_vec(),
                 translated: OnceLock::new(),
-                #[cfg(windows)]
-                cached_at: std::sync::atomic::AtomicU64::new(0),
-                size: bytes.len(),
-                container: std::sync::RwLock::new(Some(bytes.into_owned())),
-                #[cfg(windows)]
-                archive: OnceLock::new(),
-                #[cfg(windows)]
-                builder: OnceLock::new(),
-                #[cfg(windows)]
-                name_hints: Default::default(),
+                quad: OnceLock::new(),
             })
-        });
-    #[cfg(windows)]
-    shader.cached_at.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
-    shader.clone()
-}
-
-impl Drop for Shader {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        KEPT[0].fetch_sub(1, Relaxed);
-        let bytes = self.container.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Vec::len);
-        KEPT[1].fetch_sub(bytes as u64, Relaxed);
-        #[cfg(windows)]
-        if let Some(Some(translated)) = self.translated.get() {
-            KEPT[2].fetch_sub(1, Relaxed);
-            KEPT[3].fetch_sub(translated.host.dxil.len() as u64, Relaxed);
-        }
-    }
-}
-
-/// An archive entry identifies exact container bytes. Match the identity before
-/// any I/O, and verify a cold file read before moving its allocation into the
-/// shared table. A corrupted entry cannot register under the expected hash.
-#[cfg(windows)]
-fn archived_shader(stage: &'static str, hash: &[u8; 32], read: impl FnOnce() -> Option<Vec<u8>>) -> Option<Arc<Shader>> {
-    let key = (*hash, stage);
-    let cached = || {
-        let shader = SHADERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-            .and_then(|shaders| shaders.get(&key)).cloned()?;
-        shader.cached_at.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
-        Some(shader)
-    };
-    if let Some(shader) = cached() { return Some(shader); }
-    let loading = {
-        let mut reads = ARCHIVE_READS.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = reads.get_or_insert_with(HashMap::new).entry(key).or_default();
-        if let Some(loading) = slot.upgrade() {
-            loading
-        } else {
-            let loading = Arc::new(Mutex::new(()));
-            *slot = Arc::downgrade(&loading);
-            loading
-        }
-    };
-    let result = {
-        let _loading = loading.lock().unwrap_or_else(|e| e.into_inner());
-        cached().or_else(|| {
-            let bytes = read()?;
-            let actual = blake3::hash(&bytes);
-            (actual.as_bytes() == hash).then(|| intern_shader(stage, actual, std::borrow::Cow::Owned(bytes)))
         })
-    };
-    let mut reads = ARCHIVE_READS.lock().unwrap_or_else(|e| e.into_inner());
-    if Arc::strong_count(&loading) == 1 {
-        reads.as_mut().unwrap().remove(&key);
-    }
-    drop(loading);
-    result
+        .clone()
 }
 
 /// A translated shader and the console resources its code reads.
-#[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
-    /// A compute program's threads in a group.
-    pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
-    pub(crate) tables: crate::draw::TablePlan,
-    pub(crate) bindings: host::ShaderBindings,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]).
+    /// Whether it can store through raw addresses ([`stores_by_address`]);
+    /// true when its code is not known.
     pub(crate) stores_by_address: bool,
-    builder: bool,
-    /// Whether it stores through a view it picks from the heap by an index,
-    /// once asked (`crate::picked`).
-    pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Whether it can store to textures through unordered access
+    /// ([`stores_images`]); true when its code is not known.
+    pub(crate) stores_images: bool,
+    /// A compute program's thread-group size on the console (`numthreads`;
+    /// a host group runs one console group, whatever its own size).
+    pub(crate) threads: Option<[u32; 3]>,
+    /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
+    pub(crate) replaced: bool,
 }
 
-#[cfg(windows)]
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        if let Some(translated) = self.translated.get() { return translated.as_ref(); }
-        let translated = self.translated.get_or_init(|| {
-            let done = self.with_container(|container| {
-                let done = translate(container);
+        timed(
+            &self.translated,
+            || {
+                let zone = victory_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
+                let mut done = translate(&self.container, false);
+                drop(zone);
+                // A program that does not translate, with a replacement whose interface is made
+                // from the console layout (`shader_replace::without_translation`).
+                let mut without = false;
+                if let Err(e) = &done
+                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                {
+                    tracing::debug!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: does not translate, its replacement is used without a translation"
+                    );
+                    done = Ok(t);
+                    without = true;
+                }
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
                 }
-                done
-            }).unwrap_or_else(|| Err("original shader container is unavailable".into()));
-            if let Ok(t) = &done {
-                KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                let _ = self.builder.set(t.builder);
-            }
-            match &done {
-                Ok(t) => tracing::info!(
-                    stage = self.stage,
-                    hash = %self.hash,
-                    user_data = t.host.user_data.len(),
-                    samplers = t.host.samplers.len(),
-                    "shader translated"
-                ),
-                Err(e) => tracing::warn!(
-                    stage = self.stage,
-                    hash = %self.hash,
-                    error = %e,
-                    "shader does not translate; its pipelines' draws are dropped"
-                ),
-            }
-            done.ok()
-        });
-        self.retire_container();
-        translated.as_ref()
+                // Our own code for the program in place of the translation's, its bindings the
+                // translation's (`shader_replace`); after the save, which keeps the translator's
+                // output.
+                match &mut done {
+                    Ok(t) => {
+                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        t.replaced = applied.is_some();
+                        if without && applied.is_none() {
+                            done = Err("it does not translate, and its replacement was refused".to_owned());
+                        }
+                    }
+                    Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
+                }
+                if let Ok(t) = &done {
+                    crate::halves::translated(&self.hash, self.stage, &t.host);
+                    #[cfg(feature = "diagnostics")]
+                    if let [made, left] = t.host.lds_meetings
+                        && made + left > 0
+                    {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        LDS_MEETINGS[0].fetch_add(1, Relaxed);
+                        LDS_MEETINGS[1].fetch_add(u64::from(made), Relaxed);
+                        LDS_MEETINGS[2].fetch_add(u64::from(left), Relaxed);
+                        tracing::debug!(
+                            hash = %self.hash,
+                            made,
+                            left,
+                            "console waves in two host waves: LDS meetings made, and left out where no LDS write lies \
+                             since they met"
+                        );
+                    }
+                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                match &done {
+                    Ok(t) => tracing::trace!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        user_data = t.host.user_data.len(),
+                        samplers = t.host.samplers.len(),
+                        "shader: translated"
+                    ),
+                    Err(e) => tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: does not translate, its pipelines' draws are dropped"
+                    ),
+                }
+                if let Some(e) = victory_shader::emit::live_quads_fell_back() {
+                    tracing::debug!(
+                        hash = %self.hash,
+                        error = %e,
+                        "killed lanes: leave at the kill in this program, which does not translate with them going on \
+                         with their quad"
+                    );
+                }
+                #[cfg(feature = "diagnostics")]
+                if done.is_ok() && self.stage == "pixel" {
+                    let kills = victory_shader::emit::live_quad_kills(&self.container);
+                    if kills > 0 {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        LIVE_QUADS[0].fetch_add(1, Relaxed);
+                        LIVE_QUADS[1].fetch_add(kills as u64, Relaxed);
+                        tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if done.is_ok() {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    for (k, n) in victory_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                        if n > 0 {
+                            LANE_READS[2 * k].fetch_add(1, Relaxed);
+                            LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
+                        }
+                    }
+                }
+                done.ok()
+            },
+        )
+    }
+
+    /// A pixel program's quad mask variant, made on first use: its translation
+    /// that begins by killing the pixels the draw's quad sample mask leaves out
+    /// and is depth-tested after it runs
+    /// (`victory_shader::emit::translate_quad_masked`). None for other stages, for
+    /// a program that does not translate, and for one whose code is a
+    /// replacement's (a replacement has no variant): its draws with a quad
+    /// sample mask are drawn whole. Each is said once.
+    pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+        timed(
+            &self.quad,
+            || {
+                if self.stage != "pixel" || self.translated()?.replaced {
+                    if self.stage == "pixel" {
+                        tracing::warn!(
+                            hash = %self.hash,
+                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                             mask are drawn whole"
+                        );
+                    }
+                    return None;
+                }
+                let zone = victory_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
+                let done = translate(&self.container, true);
+                drop(zone);
+                match done {
+                    Ok(t) => {
+                        let first = depth_first(&self.container);
+                        let stores = t.stores || t.stores_images;
+                        tracing::trace!(
+                            hash = %self.hash,
+                            depth_tested_first_on_the_console = first,
+                            stores,
+                            "quad mask variant: translated"
+                        );
+                        #[cfg(feature = "diagnostics")]
+                        crate::draw::quad_variant_translated(first, stores);
+                        Some(t)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            hash = %self.hash,
+                            error = %e,
+                            "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
+                        );
+                        None
+                    }
+                }
+            },
+        )
     }
 }
 
-#[cfg(windows)]
-impl Shader {
-    /// The console programs of the container; `None` if they are not known.
-    pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
-        use victory_shader::{Container, FourCC};
-        self.with_container(|container| {
-            let c = Container::parse(container).ok()?;
-            let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
-            victory_shader::native_programs(part.data).ok()
-        }).flatten()
+/// The time taken to have a shader's translation (or its quad mask
+/// variant's), in ns since the start: by the thread that made it (with the
+/// cache's read and the console program's parse; a variant's includes its
+/// program's translation where that was made for it), and by threads that
+/// waited for another's to be made. Read by the "host pipelines: all made" line.
+pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `cell`'s translation, made by `init` on first use, its time counted in
+/// [`TRANSLATION_NS`] unless it was there already.
+fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+    if let Some(t) = cell.get() {
+        return t.as_ref();
     }
+    let began = std::time::Instant::now();
+    let mut made_here = false;
+    let t = cell.get_or_init(|| {
+        made_here = true;
+        init()
+    });
+    let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    t.as_ref()
 }
 
-#[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
+/// Whether the console depth-tests the pixel program of `container` before it
+/// runs (its depth control's test-before-the-program bit, 12, with no depth,
+/// stencil or coverage export, bits 0 to 2 and 8). For the diagnostics'
+/// counts: the translation declares such a program early depth and stencil
+/// to the host unless its outputs' kinds forbid it (`victory_shader`
+/// `lower::early_depth`), and its quad mask variant does not.
+fn depth_first(container: &[u8]) -> bool {
+    use victory_shader::{Container, FourCC, HwStage, native::StageIo};
+    let Some(programs) = Container::parse(container)
+        .ok()
+        .and_then(|c| victory_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
+    else {
+        return false;
+    };
+    programs.iter().any(|p| {
+        matches!((p.stage, &p.io), (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
+            if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0)
+    })
+}
+
+/// The pixel stage of the quad mask variant of a pipeline that has none, for
+/// its first stage `first` (`victory_shader::emit::quad_mask_ps`): it reads
+/// nothing of the title's and stores nothing.
+pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+    let host = match victory_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+        Ok(host) => host,
+        Err(e) => {
+            tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+            return None;
+        }
+    };
+    let translated = OnceLock::new();
+    let _ = translated.set(Some(Translated {
+        host,
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        replaced: false,
+    }));
+    Some(Arc::new(Shader {
+        stage: "pixel",
+        // (not a program's hash: nothing is found by it)
+        hash: format!("{}-quad-mask", first.hash),
+        container: Vec::new(),
+        translated,
+        quad: OnceLock::new(),
+    }))
+}
+
+/// For a program that does not translate, what its replacement binds when
+/// the folder has one with an interface (`shader_replace::without_translation`),
+/// and the console resources its code reads, as [`translate`] gives them.
+fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated> {
+    use victory_shader::{Container, FourCC};
+    let c = Container::parse(container).ok()?;
+    let programs = victory_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
+    use victory_shader::HwStage;
+    let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
+    let host = crate::shader_replace::without_translation(hash, stage, native)?;
+    Some(native_half(host, programs))
+}
+
+/// The translation of `container`, or with `quad_masked` its quad mask variant
+/// (`victory_shader::emit::translate_quad_masked`).
+fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+    use victory_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+    let programs = match c.part(FourCC::DXIL) {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if quad_masked {
+        crate::shader_cache::host_shader_quad_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
+    Ok(native_half(host, programs))
+}
+
+/// [`Translated`] of `host` and the console programs of its container.
+fn native_half(host: victory_shader::emit::HostShader, programs: Vec<victory_shader::NativeProgram>) -> Translated {
+    use victory_shader::HwStage;
     let stores = programs.is_empty() || programs.iter().any(stores);
-    let threads = programs.iter().find_map(|p| match &p.io {
-        victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let threads = programs.iter().find_map(|p| match p.io {
+        victory_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
     });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let builder = c.part(FourCC::DXIL).is_some() && programs.iter().any(victory_shader::spill::is_spilled);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -366,144 +431,32 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
-    let bindings = host::ShaderBindings::new(&host);
-    Ok(Translated {
-        host,
-        threads,
-        used,
-        tables,
-        bindings,
-        stores,
-        stores_by_address,
-        builder,
-        picks: Default::default(),
-    })
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
 }
 
-/// The compute pipelines of the console's ray-tracing structure builder
-/// (`XboxBvhBuilder.dll`; its programs are the ones with a spilled
-/// user-data table) run **all or none**. Its stages feed each other
-/// through memory: a stage that runs on what a dropped stage never wrote
-/// computes its store offsets from garbage. The structures lie in plain
-/// title memory, between the title's own objects, and a root view has no
-/// size, so those stores land on the neighbours (run 98, with 14 of 35
-/// stages translated: the title died within a second of the first builder
-/// submission, on pointers that had become bounding-box bit patterns).
-///
-/// So a builder dispatch runs only while every builder pipeline the title
-/// has created has a host pipeline; the first builder dispatch makes them
-/// all on the spot instead of over the next frames (a stage "still being
-/// made" would be a dropped stage). While one cannot be made the builder
-/// is off; it is looked at again when the title creates another. A stage
-/// that could not be bound stops the stages after it for the rest of that
-/// frame and the next ([`builder_rests`]); it turned the builder off for the
-/// rest of the run at first.
-///
-/// shortcut: and only with `VICTORY_BVH_BUILDER=1`, until a run has shown
-/// the whole builder and the host side of title memory by address
-/// (`memory.rs`) working on a card; nothing reads the structures before
-/// the programs that walk them translate.
-#[cfg(windows)]
-struct Builder {
-    pipelines: Vec<Arc<make::Pending>>,
-    /// Every one of `pipelines` has a host pipeline.
-    whole: bool,
-    /// One could not be made, of so many (0: none).
-    off: usize,
-    /// No stage runs before this frame.
-    rests: u64,
-}
-
-#[cfg(windows)]
-static BUILDER: Mutex<Builder> = Mutex::new(Builder {
-    pipelines: Vec::new(),
-    whole: false,
-    off: 0,
-    rests: 0,
-});
-
+/// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
+/// ones with a spilled user-data table) never runs: its calls are answered by host structures
+/// (`crate::bvh`), so its stages are dispatched only when those calls are not hooked. Its
+/// pipelines are created by the DLL as any other; none gets a host pipeline, and a dispatch of
+/// one is dropped (`draw.rs`).
 /// Whether `shaders` are a pipeline of the structure builder.
-#[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     use victory_shader::{Container, FourCC};
     let [shader] = shaders else { return false };
     if shader.stage != "compute" {
         return false;
     }
-    *shader.builder.get_or_init(|| shader.with_container(|container| {
-        let Ok(c) = Container::parse(container) else { return false; };
-        c.part(FourCC::DXIL)
-            .and_then(|part| victory_shader::native_programs(part.data).ok())
-            .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
-    }).unwrap_or(false))
-}
-
-/// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
-/// stays in the host's copies and is not copied back into title memory. A
-/// check for a first run of the whole builder: a stage that stores where
-/// it should not can then not reach the title's own objects (run 98), and
-/// the programs that walk the structures read the host's copies anyway.
-/// shortcut: not a way to run: the title also reads results back (sizes,
-/// counters) and gets none, and a copy's pages are overwritten from title
-/// memory when the title writes them.
-#[cfg(windows)]
-pub(crate) fn builder_quarantined(this: This) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+    let Ok(c) = Container::parse(&shader.container) else {
+        return false;
+    };
+    c.part(FourCC::DXIL)
+        .and_then(|part| victory_shader::native_programs(part.data).ok())
+        .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
-#[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
-}
-
-/// A stage of the builder was dropped after all: none runs for the rest of
-/// this frame and the next (what it fed is not there).
-#[cfg(windows)]
-pub(crate) fn builder_rests(why: &'static str) {
-    let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-    b.rests = crate::frame::current() + 2;
-    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-        tracing::warn!(why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
-    }
-}
-
-/// At a dispatch of a builder pipeline: whether the builder runs (see
-/// [`Builder`]).
-#[cfg(windows)]
-pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
-        return false;
-    }
-    let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-    if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
-        return false;
-    }
-    if b.whole {
-        return true;
-    }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
-    if !missing.is_empty() {
-        b.off = b.pipelines.len();
-        tracing::warn!(
-            missing = missing.len(),
-            of = b.pipelines.len(),
-            which = ?missing,
-            "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
-        );
-        return false;
-    }
-    b.off = 0;
-    tracing::info!(
-        pipelines = b.pipelines.len(),
-        "the ray-tracing structure builder runs: all of its programs have host pipelines"
-    );
-    b.whole = true;
-    true
 }
 
 /// Whether a console program can store to buffer memory: it has a buffer,
@@ -513,7 +466,6 @@ pub(crate) fn builder_runs() -> bool {
 /// (image instructions) and to the program's own scratch memory do not
 /// count: neither reaches a buffer's host copy. After upstream #413,
 /// which leaves scalar-memory stores out and counts image stores.
-#[cfg(windows)]
 fn stores(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -535,20 +487,38 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
-/// Whether a console program can store to memory through raw addresses
-/// (`crate::memory`): a flat or global store or atomic, or code that does
-/// not decode. The programs that only walk ray-tracing structures do not,
-/// whatever they store through views.
-#[cfg(windows)]
+/// Whether a console program can store to a texture through unordered
+/// access: an image store or atomic, or code that does not decode. With
+/// [`stores`] these are all of a program's unordered-access writes.
+fn stores_images(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+    })
+}
+
+/// Whether a console program can store through a raw address (title
+/// memory by address, `memory.rs`): a flat, global or scalar-memory store
+/// or atomic, or code that is not all known. A program that reads by
+/// address and stores only through its views writes no copy of title
+/// memory by address.
 fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
         return true;
     };
     code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+        let name = i.name();
+        match i.encoding {
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            }
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
     })
 }
 
@@ -557,28 +527,20 @@ struct Pipeline {
     object: Object,
     packet: [u32; 8],
     /// Each used stage's container.
-    #[cfg(not(windows))]
     shaders: Vec<Arc<Shader>>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
-    #[cfg(windows)]
     host: Arc<make::Pending>,
-    /// One of the ray-tracing structure builder's ([`Builder`]).
-    #[cfg(windows)]
+    /// Its quad mask variant's ([`quad_pipeline`]): the one queued at the
+    /// start if the list had it (`make::listed`), else queued when a draw
+    /// first asks for it.
+    quad: OnceLock<Arc<make::Pending>>,
+    /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
-
-impl Pipeline {
-    fn shaders(&self) -> &[Arc<Shader>] {
-        #[cfg(windows)]
-        { self.host.shaders() }
-        #[cfg(not(windows))]
-        { &self.shaders }
-    }
-}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -595,20 +557,18 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    use std::sync::atomic::Ordering::Relaxed;
-    if p.bound.load(Relaxed) || p.bound.swap(true, Relaxed) {
+    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
-    for shader in p.shaders() {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.size, hash = %shader.hash, "first bind");
+    for shader in &p.shaders {
+        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
     }
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-#[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
@@ -616,81 +576,38 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
-/// Queue a pipeline recorded by the title while its commands are still being
-/// handed to playback. Only actual playback marks first use in the journal.
-#[cfg(windows)]
-pub(crate) fn recorded_use(this: This) {
-    make::recorded_use(&pipeline(this).host);
-}
-
-/// Whether one of the containers of the title pipeline `this` is one `f`
-/// picks (false for none bound). Known at the call, before any host
-/// pipeline is made.
-#[cfg(windows)]
-pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
-    !this.is_null() && pipeline(this).shaders().iter().any(|s| f(s))
+/// The quad mask variant of a title pipeline's host pipeline: its pixel
+/// program's variant in place of the program (`Shader::quad_translated`), or a
+/// pixel stage that kills by the mask where it has none, and the sample mask
+/// all enabled (the quad mask takes the pipeline's place). Queued on first use;
+/// `None` while it is being made, or if it cannot be made.
+pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
 /// Host pipelines queued and not made yet.
-#[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// Whether the frame about to be shown is not, and the picture on the screen
-/// stays as it was (`VICTORY_FIRST_HOLD`, on unless `0`): on a first start
-/// ([`library::cold_start`]) while at least 64 host pipelines are being made,
-/// for at most 120 s of a run from the first frame held.
-///
-/// On a first start nothing is listed to be made early, and the first scene
-/// asks for some 1,200 pipelines at once: its frames dropped 340 to 2,800
-/// draws each for want of them, a black picture at 3-5 fps for half a minute
-/// (upstream issue #19, RTX 5060 8 GB). Shown instead is the last whole picture,
-/// the loading screen. Later starts make the scene's pipelines while the
-/// title loads.
-#[cfg(windows)]
-pub(crate) fn hold_present() -> bool {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-    const MANY: u64 = 64;
-    const MOST: std::time::Duration = std::time::Duration::from_secs(120);
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    static HELD: AtomicU64 = AtomicU64::new(0);
-    static HOLDING: AtomicBool = AtomicBool::new(false);
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FIRST_HOLD").is_none_or(|v| v != "0")) || !library::cold_start() {
-        return false;
-    }
-    let waiting = make::waiting();
-    let hold = waiting >= MANY && SINCE.get().is_none_or(|since| since.elapsed() < MOST);
-    if hold {
-        let _ = SINCE.get_or_init(std::time::Instant::now);
-        HELD.fetch_add(1, Relaxed);
-        if !HOLDING.swap(true, Relaxed) {
-            tracing::info!(
-                waiting,
-                "first start: the picture stays as it was while the pipelines this place draws with are made (VICTORY_FIRST_HOLD)"
-            );
-        }
-    } else if HOLDING.swap(false, Relaxed) {
-        tracing::info!(held = HELD.load(Relaxed), waiting, "first start: frames are shown again");
-    }
-    hold
-}
-
-/// Draws and dispatches asked of pipelines left out on purpose since the last
-/// call (ray-tracing passes without the structure builder).
-#[cfg(windows)]
-pub(crate) fn take_left_out() -> u64 {
-    make::take_left_out()
+/// Host pipelines, for the performance panel: made (compiled by the
+/// driver) and loaded from the library since the start; being made now (our
+/// translation and the driver's compile), and queued and not made yet.
+pub(crate) fn host_counts() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(feature = "diagnostics")]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -702,7 +619,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
             } else {
                 tracing::warn!(
                     hash,
-                    "VICTORY_SKIP_PIPELINES expects 16-digit shader hashes"
+                    "VICTORY_SKIP_PIPELINES: expects 16-digit shader hashes, this one is ignored"
                 );
                 None
             }
@@ -710,8 +627,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
@@ -720,44 +636,69 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
-    p.shaders()
+    shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(feature = "diagnostics")]
 pub(crate) fn note_drop(this: This) {
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
+        skipped_shader(&p.shaders)
             .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+            .or_else(|| {
+                let why = make::missing(&p.host);
+                if why.as_deref() == Some("being made") {
+                    make::note_dropped(&p.host);
+                }
+                why
+            })
     };
     if let Some(why) = why {
-        note_why(why);
+        note_why_of(this, why);
     }
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(feature = "diagnostics")]
 pub(crate) fn note_why(why: String) {
-    crate::capture::op(0, || format!("DROPPED {why}"));
+    note_why_of(std::ptr::null_mut(), why);
+}
+
+/// [`note_why`] for a draw or dispatch of `this`: its listing line names
+/// the pipeline's programs (and whether they are the structure builder's).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_why_of(this: This, why: String) {
+    crate::capture::op(0, || {
+        let mut line = format!("DROPPED {why}");
+        if !this.is_null() {
+            let p = pipeline(this);
+            for shader in &p.shaders {
+                line.push_str(" | ");
+                line.push_str(&shader.hash);
+                if p.builder {
+                    line.push_str(" (the structure builder's)");
+                }
+            }
+        }
+        line
+    });
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
 
 /// The drops counted since the last call, most first (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(feature = "diagnostics")]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
     let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
@@ -780,33 +721,32 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    graphics: Option<Box<host::GraphicsState>>,
+    mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    tracing::trace!(?shaders, "pipeline state");
-    crate::device::created_the_usual_way();
-    #[cfg(windows)]
+    tracing::trace!(?shaders, "pipeline: created");
+    let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
-    #[cfg(windows)]
-    let host = make::Pending::create(shaders, graphics);
-    #[cfg(windows)]
-    make::early(&host);
-    #[cfg(windows)]
-    if builder {
-        // Another stage: the group is looked at again at its next dispatch.
-        let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-        b.pipelines.push(host.clone());
-        b.whole = false;
-    }
+    // The structure builder's are never made; every other is queued for
+    // the workers now, and listed for the next start.
+    let host = if builder || shaders.is_empty() {
+        Arc::new(host)
+    } else {
+        for s in &shaders {
+            record.shader(s);
+        }
+        created::note(host.key(), &record, &shaders);
+        make::created(host)
+    };
+    let quad = OnceLock::new();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
-        #[cfg(windows)]
         host,
-        #[cfg(windows)]
+        quad,
         builder,
-        #[cfg(not(windows))]
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -826,13 +766,7 @@ pub(crate) extern "system" fn create_graphics(
     };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
-    hand_out(
-        shaders,
-        #[cfg(windows)]
-        None,
-        iid,
-        out,
-    )
+    hand_out(shaders, None, created::Record::new(false), iid, out)
 }
 
 /// Device method.
@@ -848,8 +782,8 @@ pub(crate) extern "system" fn create_compute(
     };
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
-        #[cfg(windows)]
         None,
+        created::Record::new(false),
         iid,
         out,
     )
@@ -922,8 +856,8 @@ pub(crate) extern "system" fn create_stream(
         return E_INVALIDARG;
     }
     let mut shaders = Vec::new();
-    #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
+    let mut record = created::Record::new(true);
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -932,7 +866,7 @@ pub(crate) extern "system" fn create_stream(
             tracing::warn!(
                 kind,
                 at,
-                "pipeline subobject of unknown size; the rest is ignored"
+                "pipeline subobject: of unknown size, the rest of the description is ignored"
             );
             break;
         };
@@ -941,20 +875,15 @@ pub(crate) extern "system" fn create_stream(
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
-        #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
+        // SAFETY: a whole subobject of this kind, `size` bytes, lies at `at`.
         unsafe {
-            graphics.read(kind, desc.stream.add(at))
-        };
+            if graphics.read(kind, desc.stream.add(at)) {
+                record.subobject(kind, desc.stream.add(at), size);
+            }
+        }
         at += size;
     }
-    hand_out(
-        shaders,
-        #[cfg(windows)]
-        Some(Box::new(graphics)),
-        iid,
-        out,
-    )
+    hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -974,193 +903,132 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-#[cfg(windows)]
+mod blobs;
+mod created;
 pub(crate) mod host;
-#[cfg(windows)]
-pub mod known;
-#[cfg(windows)]
-mod library;
-#[cfg(windows)]
 mod make;
-#[cfg(windows)]
-pub(crate) mod samplers;
 
-/// Lets the pipeline library's mapped file go from memory when no pipeline
-/// has loaded for a while (`library::trim`); called by the host's sweep.
-#[cfg(windows)]
-pub(crate) fn trim_library(reclaim_idle: bool) {
-    library::trim();
-    host::root_cache_line();
-    if reclaim_idle {
-        make::trim_startup();
-    }
-    trim_shader_cache(reclaim_idle);
+/// Has the blobs' writer append to the lists of the title's creations
+/// (`blobs::save_soon`); called by the host's sweep.
+pub(crate) fn save_lists_soon() {
+    blobs::save_soon();
 }
 
-#[cfg(windows)]
-fn trim_shader_cache(pressured: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let floor = if pressured { 64 << 20 } else { 256 << 20 };
-    let mut excess = (KEPT[1].load(Relaxed) + KEPT[3].load(Relaxed)).saturating_sub(floor);
-    if excess == 0 { return; }
-    let old = if pressured { 5_000 } else { 30_000 };
-    let retired: Vec<_> = {
-        let Ok(mut cache) = SHADERS.try_lock() else { return; };
-        let Some(shaders) = cache.as_mut() else { return; };
-        shaders.extract_if(|_, shader| {
-            if excess == 0 || Arc::strong_count(shader) != 1
-                || !crate::host::long_ago(shader.cached_at.load(Relaxed), old, 0)
-            {
-                return false;
-            }
-            let container = shader.container.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Vec::len);
-            let bytes = container + shader.translated.get().and_then(Option::as_ref).map_or(0, |t| t.host.dxil.len());
-            excess = excess.saturating_sub(bytes as u64);
-            true
-        }).take(1024).map(|(_, shader)| shader).collect()
-    };
-    drop(retired);
+/// The pipelines' part of the report when the host device is removed
+/// (`blobs::removal_note`).
+pub(crate) fn removal_note() -> String {
+    blobs::removal_note()
 }
 
-/// The pipeline library's part of the report when the host device is
-/// removed (`library::removal_note`).
-#[cfg(windows)]
-pub(crate) fn library_removal_note() -> String {
-    library::removal_note()
+/// `dump` prints every thread's stack (`victory_loader::dump_stacks`); the
+/// stall observer calls it once a run, at its second report of a stall
+/// (`crate::stall`).
+pub fn stacks_at_stall(dump: fn()) {
+    crate::stall::stacks_with(dump);
 }
 
-/// Keeps compiled host pipelines, and the list of title pipelines to start
-/// early, in `dir` (a folder of the cache) across runs.
-#[cfg(windows)]
+/// Keeps compiled host pipelines, and the list of the pipelines the title
+/// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
-    library::use_pipeline_cache(dir);
+    blobs::use_pipeline_cache(dir);
 }
 
-/// Saves the pipeline cache now if anything was added (at the end of a run).
-#[cfg(windows)]
+/// The title's watchdog heartbeat is at `at` (`victory_loader::watchdog_heartbeat`):
+/// while the title's threads wait for pipelines it is fed ([`make`]).
+pub fn feed_watchdog_at(at: usize) {
+    make::feed_watchdog_at(at);
+}
+
+/// Whether the title is kept at its menu while its pipelines are made
+/// (`make::holding_input`).
+pub fn holding_input() -> bool {
+    make::holding_input()
+}
+
+/// Holds the calling title thread until every queued pipeline is made
+/// (`make::wait_until_all_made`).
+pub fn wait_until_all_made() {
+    make::wait_until_all_made();
+}
+
+/// Before the host device is made (`blobs::prepare_host`).
+pub(crate) fn prepare_host() {
+    blobs::prepare_host();
+}
+
+/// At the end of a run: the pipelines' blobs still queued are written
+/// (`blobs::end`), and the title's creations the lists on disk lack
+/// (`created::save`).
 pub fn save_pipeline_cache() {
-    known::flush();
-    library::save(true);
+    blobs::end();
+    blobs::save_created();
 }
 
-#[cfg(test)]
-mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
-    #[test]
-    fn skip_hashes_accepts_full_hashes_only() {
-        assert!(super::parse_skip_hashes(" , ").is_empty());
-        assert_eq!(
-            super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
-            ["0123456789abcdef", "0011223344556677"]
-        );
-    }
+/// The diagnostics report's line of the pipeline blobs (`blobs::report`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn blobs_report() {
+    blobs::report();
+}
 
-    use super::*;
-    use crate::object::{S_OK, slot};
+/// Pixel programs translated (or taken from the cache) whose killed lanes go on with their
+/// quad, and their kills (`victory_shader::emit::live_quad_kills`).
+#[cfg(feature = "diagnostics")]
+static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-    fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
-        pipeline(p)
-            .shaders()
-            .iter()
-            .map(|s| (s.stage, s.with_container(<[u8]>::to_vec).unwrap()))
-            .collect()
-    }
+/// Compute programs translated (or taken from the cache), not replaced, whose console waves run
+/// as two host waves that meet around their LDS accesses, with their meetings made and left out
+/// (`victory_shader::emit::HostShader::lds_meetings`).
+#[cfg(feature = "diagnostics")]
+static LDS_MEETINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-    #[test]
-    fn pipelines_keep_their_shaders() {
-        let (vs, ps) = ([1u8, 2, 3], [4u8; 5]);
-        let none = || Bytecode {
-            code: std::ptr::null(),
-            size: 0,
-        };
-        let desc = GraphicsHead {
-            root: std::ptr::null(),
-            stages: [
-                Bytecode {
-                    code: vs.as_ptr(),
-                    size: vs.len(),
-                },
-                Bytecode {
-                    code: ps.as_ptr(),
-                    size: ps.len(),
-                },
-                none(),
-                none(),
-                none(),
-            ],
-        };
-        let mut p = std::ptr::null();
-        assert_eq!(
-            create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
-            S_OK
-        );
-        assert_eq!(
-            shaders(p),
-            [("vertex", vs.to_vec()), ("pixel", ps.to_vec())]
-        );
-        // A second pipeline with the same pixel shader shares its container.
-        let mut q = std::ptr::null();
-        create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut q);
-        assert!(Arc::ptr_eq(
-            &pipeline(p).shaders()[1],
-            &pipeline(q).shaders()[1]
-        ));
-        assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
-    }
+/// The diagnostics report's line of [`LDS_MEETINGS`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lds_meetings_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    tracing::debug!(
+        "compute programs whose console waves are two host waves meeting around their LDS accesses: {} \
+         translated since the start, {} meetings made in them and {} left out where no LDS write lies since \
+         they met (each named in a line \"console waves in two host waves\")",
+        LDS_MEETINGS[0].load(Relaxed),
+        LDS_MEETINGS[1].load(Relaxed),
+        LDS_MEETINGS[2].load(Relaxed)
+    );
+}
 
-    /// The stream layout the title builds (title+0x86f090): root
-    /// signature, five shader slots (the first a mesh shader), blend, sample
-    /// mask, rasterizer, depth-stencil 1, sample description, input layout,
-    /// topology, render target and depth formats: 0x2b0 bytes.
-    #[test]
-    fn streams_yield_their_shaders() {
-        let (ms, ps) = ([9u8; 7], [4u8; 5]);
-        let mut stream = vec![0u8; 0x2b0];
-        let mut put = |at: usize, v: u64| stream[at..at + 8].copy_from_slice(&v.to_le_bytes());
-        for (at, kind) in [
-            (0x10, 24),
-            (0x28, 2),
-            (0x40, 3),
-            (0x58, 4),
-            (0x70, 5),
-            (0x88, 8),
-            (0x1d8, 9),
-            (0x1e0, 10),
-            (0x210, 21),
-            (0x250, 17),
-            (0x260, 12),
-            (0x278, 14),
-            (0x280, 15),
-            (0x2a8, 16),
-        ] {
-            put(at, kind);
-        }
-        put(0x18, ms.as_ptr() as u64);
-        put(0x20, ms.len() as u64);
-        put(0x30, ps.as_ptr() as u64);
-        put(0x38, ps.len() as u64);
-        // Topology type 3 (triangles), one render target of format 28.
-        put(0x278, 14 | 3 << 32);
-        put(0x280, 15 | 28 << 32);
-        put(0x2a0, 1 << 32);
-        let desc = StreamDesc {
-            size: stream.len(),
-            stream: stream.as_ptr(),
-        };
-        let mut p = std::ptr::null();
-        let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p);
-        assert_eq!(hr, S_OK);
-        assert_eq!(shaders(p), [("mesh", ms.to_vec()), ("pixel", ps.to_vec())]);
-        #[cfg(windows)]
-        {
-            pipeline(p).host.with_graphics(|g| {
-                let g = g.unwrap();
-                assert_eq!(g.topology.0, 3);
-                assert_eq!(
-                    (g.targets.NumRenderTargets, g.targets.RTFormats[0].0),
-                    (1, 28)
-                );
-            });
-        }
-    }
+/// Programs translated (or taken from the cache) that read other lanes as the console's lanes, and
+/// those instructions, by kind (`victory_shader::emit::lane_reads`): pixel reads within a quad,
+/// compute samples with implicit derivatives, `ds_bpermute_b32` in a compute wave of 64.
+#[cfg(feature = "diagnostics")]
+static LANE_READS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The diagnostics report's line of [`LANE_READS`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lane_reads_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = |k: usize| LANE_READS[k].load(Relaxed);
+    tracing::debug!(
+        "cross-lane reads as the console's, translated since the start: pixel programs reading within their \
+         quads through quad operations (helper lanes included) {} ({} reads); compute programs sampling by \
+         gradients from their quads {} ({} samples); compute programs permuting within each half of a wave of \
+         64 {} ({} permutes)",
+        n(0),
+        n(1),
+        n(2),
+        n(3),
+        n(4),
+        n(5)
+    );
+}
+
+/// The diagnostics report's line of [`LIVE_QUADS`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn live_quads_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    tracing::debug!(
+        "pixel programs whose killed lanes go on with their quad (structure::live_quad_sources): {} \
+         translated since the start, {} kills in them (each named in a line \"killed lanes go on \
+         with their quad\")",
+        LIVE_QUADS[0].load(Relaxed),
+        LIVE_QUADS[1].load(Relaxed)
+    );
 }

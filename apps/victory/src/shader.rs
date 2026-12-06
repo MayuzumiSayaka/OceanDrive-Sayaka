@@ -42,12 +42,15 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
     if sgd5::is_sgd5(data) {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
-    let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
+    // Exactly the bytes the parser checked: what follows a container is not
+    // part of it (nor of its hash).
+    let raw = memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| {
+        let size = Container::parse(&data[offset..]).ok()?.size;
+        Some(Source::Raw {
             offset,
-            data: &data[offset..],
-        });
+            data: &data[offset..offset + size],
+        })
+    });
     out.extend(raw);
     out
 }
@@ -74,13 +77,6 @@ struct Totals {
 pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
-    // `VICTORY_SHADER_ONLY=<hash>,<hash>`: only the containers with these hashes (the 16
-    // digits a run's log names a shader by); `VICTORY_SHADER_SAVE=<folder>`: each one's
-    // bytes written there as `<hash>.bin`.
-    let only: Option<Vec<String>> = std::env::var("VICTORY_SHADER_ONLY")
-        .ok()
-        .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
-    let save = std::env::var_os("VICTORY_SHADER_SAVE").map(PathBuf::from);
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -103,22 +99,12 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     eprintln!("corrupt record {}{}", path.display(), source.label());
                     continue;
                 };
-                if let Some(only) = &only {
-                    let hash = blake3::hash(&bytes).to_hex();
-                    if !only.iter().any(|h| h == &hash[..16]) {
-                        continue;
-                    }
-                    if let Some(dir) = &save {
-                        std::fs::create_dir_all(dir)?;
-                        std::fs::write(dir.join(format!("{}.bin", &hash[..16])), &bytes)?;
-                    }
-                }
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;
                 };
                 found_here += 1;
                 t.containers += 1;
-                let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));
+                let dxil = container.part(FourCC::DXIL);
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());
                 let mut listing = Vec::new();
@@ -130,11 +116,6 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         for n in &programs {
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
-                            if disasm {
-                                listing.push(format!("    {:?} stage I/O: {:?}", n.stage, n.io));
-                                listing.extend(n.layout.iter().map(|p| format!("    {p:?}")));
-                                listing.extend(n.used.iter().map(|u| format!("    {u:?}")));
-                            }
                             match gfx10::decode(&n.code) {
                                 Ok(insts) => {
                                     t.decoded += 1;
@@ -144,6 +125,15 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                         *t.unnamed.entry(key).or_default() += 1;
                                     }
                                     if disasm {
+                                        // What a rule that replaces code is keyed by.
+                                        listing.push(format!(
+                                            "    code {} B, FNV-1a {:#018x}",
+                                            n.code.len(),
+                                            victory_shader::emit::code_key(&n.code)
+                                        ));
+                                        listing
+                                            .extend(n.layout.iter().map(|p| format!("    {p:?}")));
+                                        listing.extend(n.used.iter().map(|u| format!("    {u:?}")));
                                         listing.extend(
                                             insts.iter().map(|i| format_instruction(i, n.wave64)),
                                         );
@@ -188,9 +178,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
                 if verbose {
-                    // As a run's log and a replay name it (`hash=`).
-                    let hash = blake3::hash(&bytes).to_hex();
-                    println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
+                    println!("{}{}: {line}", path.display(), source.label());
                     for l in &listing {
                         println!("{l}");
                     }

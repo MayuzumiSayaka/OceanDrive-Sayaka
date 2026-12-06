@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
-    prepare_owned,
+    prepare,
 };
 
 /// A title image mapped into this process. A clone names the same mapping
@@ -49,18 +49,14 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
-/// Publish the prepared copy outside the source tree without mapping it.
-pub fn publish_image(prepared: &PreparedImage, dir: &Path) -> Result<PathBuf> {
+/// Writes the prepared copy into `dir` and maps it with the Windows loader.
+///
+/// `dir` receives derived game data, so it must be outside the repository.
+pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     victory_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(prepared.file_name());
     write_if_changed(&path, &prepared.bytes)?;
-    Ok(path)
-}
-
-/// Publish the prepared copy and map it with the Windows loader.
-pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
-    let path = publish_image(prepared, dir)?;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
@@ -88,7 +84,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
-    tracing::info!(
+    tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
         path = %loaded.path.display(),
@@ -156,7 +152,7 @@ fn map_dll(
         return Ok(());
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let prepared = prepare_owned(original).with_context(|| format!("preparing {}", path.display()))?;
+    let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
@@ -187,8 +183,13 @@ impl ImportResolver for WithTitleDlls<'_> {
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::publish::write_if_changed(path, bytes)
-        .with_context(|| format!("publishing {}", path.display()))
+    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+        return Ok(());
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
+    Ok(())
 }
 
 impl LoadedImage {
@@ -274,13 +275,37 @@ impl LoadedImage {
         }
 
         self.write_slots(&slots)?;
-        tracing::info!(
-            hle = report.hle,
-            host = report.host,
-            missing = report.missing.len(),
-            "imports bound"
-        );
         Ok(report)
+    }
+
+    /// The IAT slot (RVA) of the import of a DLL whose name holds `dll`
+    /// (any case) and whose symbol name holds `symbol`, and the address it
+    /// was bound to; None if the image has no such import.
+    pub fn bound_import(&self, dll: &str, symbol: &str) -> Option<(u32, usize)> {
+        let dll = dll.to_ascii_lowercase();
+        let entry = self
+            .info
+            .imports
+            .iter()
+            .filter(|m| m.dll.to_ascii_lowercase().contains(&dll))
+            .flat_map(|m| &m.entries)
+            .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))?;
+        let slot = (self.base() + entry.iat_slot_rva as usize) as *const u64;
+        // SAFETY: the parser only yields slots inside the image, which are
+        // readable once mapped.
+        Some((entry.iat_slot_rva, unsafe { slot.read_volatile() } as usize))
+    }
+
+    /// Puts `hook` in the IAT slot [`Self::bound_import`] finds, once
+    /// imports are bound; returns what the slot held (the function to call
+    /// on). None if the image has no such import. The title must not run
+    /// yet.
+    pub fn hook_import(&self, dll: &str, symbol: &str, hook: usize) -> Result<Option<usize>> {
+        let Some((rva, original)) = self.bound_import(dll, symbol) else {
+            return Ok(None);
+        };
+        self.write_slots(&[(rva, hook)])?;
+        Ok(Some(original))
     }
 
     /// Protects and restores each slot on its own: import tables can sit in
@@ -383,13 +408,15 @@ impl LoadedImage {
     /// Starts the title: on a new thread with the stack size from the image
     /// header, attaches `dlls` in order (see [`Self::attach`]), runs the
     /// image's TLS callbacks (`DLL_PROCESS_ATTACH`), then its original entry
-    /// point. Returns the thread so the caller can join it.
+    /// point. `on_start` runs first on that thread, before any title code.
+    /// Returns the thread so the caller can join it.
     ///
     /// # Safety
     /// Runs title code. Imports of the image and of `dlls` must be bound.
     pub unsafe fn spawn_main(
         self: Arc<Self>,
         dlls: Vec<(String, LoadedImage)>,
+        on_start: fn(),
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
         if self.info.entry_rva == 0 {
             bail!("image has no entry point");
@@ -401,6 +428,9 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                on_start();
+                #[cfg(feature = "diagnostics")]
+                crate::tls_watch::arm_this_thread();
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;

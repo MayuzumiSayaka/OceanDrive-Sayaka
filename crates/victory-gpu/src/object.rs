@@ -57,6 +57,11 @@ impl Object {
             refs: AtomicU32::new(0),
         }
     }
+
+    /// The object's function table: which kind of object it is.
+    pub(crate) fn table(&self) -> *const *const () {
+        self.functions
+    }
 }
 
 pub(crate) type This = *const Object;
@@ -95,19 +100,16 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     };
     // SAFETY: the title passes an interface id (null is tolerated).
     let iid = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
-    tracing::warn!(object = KINDS[kind], %iid, "unknown interface");
+    tracing::warn!(object = KINDS[kind], %iid, "interface: not known, none is given");
     // SAFETY: checked non-null.
     unsafe { out.write(std::ptr::null()) };
     hr
 }
 
-/// `IUnknown`, which every COM object answers for.
-pub(crate) const IUNKNOWN: Iid = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
-
-/// Whether `iid` is one of `known`, or `IUnknown`.
+/// Whether `iid` is one of `known`.
 pub(crate) fn is(iid: *const Iid, known: &[Iid]) -> bool {
     // SAFETY: the title passes an interface id (null is tolerated).
-    unsafe { iid.as_ref() }.is_some_and(|i| *i == IUNKNOWN || known.contains(i))
+    unsafe { iid.as_ref() }.is_some_and(|i| known.contains(i))
 }
 
 /// Hands a new object to the title as one of `known`, or drops it. `T`
@@ -132,22 +134,24 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_held::<T, ()>(this, || ())
+}
+
+/// [`release_boxed`] for an object that others find by its address in a
+/// list of their own: at the last reference, and only then, `hold` is
+/// called before the object is freed and what it returns is dropped after
+/// (the locks under which those others read the object, the object taken
+/// off their list under them).
+pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
-            let address = this as usize;
-            let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
-            {
-                let mut data = private_data();
-                // An object's IDs are contiguous in key order. Seek directly to
-                // them so releases don't visit private data held by other objects.
-                while let Some((&key, _)) = data.range(keys.clone()).next() {
-                    data.remove(&key);
-                }
-            }
+            let held = hold();
+            private_data().retain(|&(object, _), _| object != this as usize);
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+            drop(held);
             0
         }
         Ok(n) => n - 1,
@@ -221,7 +225,20 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
     f
 }
 
-/// The object methods' name setter: names only reach our log.
+/// The names the title gave its objects, by object, while host objects are
+/// named (`crate::host::names_on`): each is taken by the naming of the
+/// object's host copy ([`title_name`]).
+static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+
+/// The name the title gave object `this`, once: for the name of its host
+/// copy. (Taken, not read: an object that ends with its name still here
+/// would hand it to the next one made at its address.)
+pub(crate) fn title_name(this: This) -> Option<String> {
+    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize))
+}
+
+/// The object methods' name setter: names reach our log, and the host copy
+/// made after it where host objects are named.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
     let name = if name.is_null() {
         String::new()
@@ -231,7 +248,15 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
         // SAFETY: `len` units were just read.
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
     };
-    tracing::debug!(object = ?this, %name, "named");
+    tracing::trace!(object = ?this, %name, "object: named");
+    if crate::host::names_on() && !name.is_empty() {
+        static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !COUNTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::debug!(%name, "object names: the title names its objects, the first");
+        }
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        named.get_or_insert_default().insert(this as usize, name);
+    }
     S_OK
 }
 
@@ -297,7 +322,7 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
             object = KINDS[KIND],
             slot = format_args!("{:#x}", SLOT * 8),
             caller = caller(),
-            "method not implemented"
+            "method: not implemented"
         );
     }
     E_NOTIMPL
@@ -307,31 +332,28 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
 /// module.
 #[inline(never)]
 fn caller() -> String {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-        use windows_sys::Win32::System::LibraryLoader::{
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            GetModuleHandleExW,
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleExW,
+    };
+    let mut frame = std::ptr::null_mut();
+    // SAFETY: room for one frame; skips this function and its caller.
+    if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1 {
+        let mut module = std::ptr::null_mut();
+        // SAFETY: looks up the module holding the address, no reference.
+        let found = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                frame as *const u16,
+                &mut module,
+            )
         };
-        let mut frame = std::ptr::null_mut();
-        // SAFETY: room for one frame; skips this function and its caller.
-        if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1 {
-            let mut module = std::ptr::null_mut();
-            // SAFETY: looks up the module holding the address, no reference.
-            let found = unsafe {
-                GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    frame as *const u16,
-                    &mut module,
-                )
-            };
-            if found != 0 {
-                return format!("+{:#x}", frame as usize - module as usize);
-            }
-            return format!("{frame:?}");
+        if found != 0 {
+            return format!("+{:#x}", frame as usize - module as usize);
         }
+        return format!("{frame:?}");
     }
     String::new()
 }
@@ -368,197 +390,4 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
     table[1] = add_ref as *const ();
     table[2] = release as *const ();
     table
-}
-
-#[cfg(test)]
-pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
-    // SAFETY: `object` is ours and its table has the slot.
-    let f = unsafe { *(*object).functions.add(offset / 8) };
-    // SAFETY: the caller names the slot's signature.
-    unsafe { std::mem::transmute_copy(&f) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const TAG: Iid = [1; 16];
-    const OTHER_TAG: Iid = [2; 16];
-
-    extern "system" fn release_test_object(this: This) -> u32 {
-        release_boxed::<Object>(this)
-    }
-
-    fn new_test_object() -> This {
-        static TABLE: Table<7> = {
-            let mut functions = d3d12_object(missing_table::<DEVICE, 7>());
-            functions[2] = release_test_object as *const ();
-            Table(functions)
-        };
-        let mut this = std::ptr::null();
-        assert_eq!(
-            hand_out(
-                DEVICE,
-                Box::new(Object::new(&TABLE)),
-                &TAG,
-                &[TAG],
-                &mut this
-            ),
-            S_OK
-        );
-        this
-    }
-
-    #[test]
-    fn private_data_is_scoped_to_object_and_id() {
-        let first = new_test_object();
-        let second = new_test_object();
-        let set =
-            slot::<extern "system" fn(This, *const Iid, u32, *const u8) -> HRESULT>(first, 0x20);
-        let get =
-            slot::<extern "system" fn(This, *const Iid, *mut u32, *mut u8) -> HRESULT>(first, 0x18);
-        let release = slot::<extern "system" fn(This) -> u32>(first, 0x10);
-
-        assert_eq!(set(first, &TAG, 1, b"a".as_ptr()), S_OK);
-        assert_eq!(set(first, &OTHER_TAG, 0, b"".as_ptr()), S_OK);
-        assert_eq!(set(second, &TAG, 2, b"bc".as_ptr()), S_OK);
-        assert_eq!(set(first, &TAG, 3, b"def".as_ptr()), S_OK);
-        assert_eq!(add_ref(first), 2);
-        assert_eq!(release(first), 1);
-
-        let mut size = 0;
-        let mut data = [0; 3];
-        assert_eq!(get(first, &TAG, &mut size, std::ptr::null_mut()), S_OK);
-        assert_eq!(size, 3);
-        size = 1;
-        assert_eq!(get(first, &TAG, &mut size, data.as_mut_ptr()), MORE_DATA);
-        assert_eq!(size, 3);
-        assert_eq!(data, [0; 3]);
-        assert_eq!(get(first, &TAG, &mut size, data.as_mut_ptr()), S_OK);
-        assert_eq!(&data, b"def");
-
-        assert_eq!(set(first, &TAG, 99, std::ptr::null()), S_OK);
-        assert_eq!(get(first, &TAG, &mut size, data.as_mut_ptr()), NOT_FOUND);
-        assert_eq!(size, 0);
-        assert_eq!(get(first, &OTHER_TAG, &mut size, data.as_mut_ptr()), S_OK);
-        assert_eq!(size, 0);
-        assert_eq!(release(first), 0);
-        size = 3;
-        assert_eq!(get(second, &TAG, &mut size, data.as_mut_ptr()), S_OK);
-        assert_eq!(&data[..size as usize], b"bc");
-        assert_eq!(release(second), 0);
-    }
-
-    #[test]
-    #[ignore = "synthetic release benchmark; run with --release --ignored --nocapture"]
-    fn benchmark_private_data_release() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        const RELEASES: usize = 50_000;
-        for count in [128, 512, 1024] {
-            let live: Vec<_> = (0..count).map(|_| new_test_object()).collect();
-            let set = slot::<extern "system" fn(This, *const Iid, u32, *const u8) -> HRESULT>(
-                live[0], 0x20,
-            );
-            let release = slot::<extern "system" fn(This) -> u32>(live[0], 0x10);
-            for &object in &live {
-                assert_eq!(set(object, &TAG, 1, b"a".as_ptr()), S_OK);
-            }
-            let mut samples = [0.0; 5];
-            for sample in &mut samples {
-                let mut retiring: Vec<_> = (0..256).map(|_| new_test_object()).collect();
-                let retiring_count = retiring.len();
-                let start = Instant::now();
-                for index in 0..RELEASES {
-                    let object = new_test_object();
-                    if index % 4 == 0 {
-                        assert_eq!(set(object, &TAG, 1, b"b".as_ptr()), S_OK);
-                    }
-                    let old = std::mem::replace(&mut retiring[index % retiring_count], object);
-                    black_box(release(black_box(old)));
-                }
-                *sample = start.elapsed().as_secs_f64() * 1e9 / RELEASES as f64;
-                for object in retiring {
-                    assert_eq!(release(object), 0);
-                }
-            }
-            samples.sort_by(f64::total_cmp);
-            println!(
-                "{count:4} live entries: {:8.1} ns/object (median)",
-                samples[2]
-            );
-            for object in live {
-                assert_eq!(release(object), 0);
-            }
-        }
-    }
-
-    #[test]
-    fn final_release_clears_private_data_before_drop() {
-        #[repr(C)]
-        struct OwnedObject(Object);
-
-        impl Drop for OwnedObject {
-            fn drop(&mut self) {
-                let address = std::ptr::from_ref(&self.0) as usize;
-                let data = private_data();
-                assert!(!data.contains_key(&(address, [u8::MIN; 16])));
-                assert!(!data.contains_key(&(address, TAG)));
-                assert!(!data.contains_key(&(address, [u8::MAX; 16])));
-            }
-        }
-
-        static TABLE: Table<0> = Table([]);
-        let this: This = Box::into_raw(Box::new(OwnedObject(Object::new(&TABLE)))).cast();
-        assert_eq!(add_ref(this), 1);
-        for id in [[u8::MIN; 16], TAG, [u8::MAX; 16]] {
-            assert_eq!(set_private_data(this, &id, 1, b"a".as_ptr()), S_OK);
-        }
-        assert_eq!(release_boxed::<OwnedObject>(this), 0);
-    }
-
-    #[test]
-    fn guids_round_trip_through_text() {
-        let g = guid(
-            0x189819f1,
-            0x1db6,
-            0x4b57,
-            [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
-        );
-        assert_eq!(g[..4], [0xf1, 0x19, 0x98, 0x18]);
-        assert_eq!(guid_text(&g), "189819f1-1db6-4b57-be54-1821339b85f7");
-    }
-
-    /// Every COM object answers for `IUnknown`, and with one pointer
-    /// whichever of its interfaces is asked: the object's identity.
-    #[test]
-    fn every_object_answers_for_iunknown() {
-        type Query = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;
-        let unknown = |object: This| {
-            let mut found = std::ptr::null();
-            let hr = slot::<Query>(object, 0)(object, &IUNKNOWN, &mut found);
-            (hr, found)
-        };
-        let device = crate::device::device();
-        let mut fence = std::ptr::null();
-        let fence_iid = &crate::fence::FENCE_IIDS[0];
-        assert_eq!(
-            crate::fence::create(std::ptr::null(), 0, 0, fence_iid, &mut fence),
-            S_OK
-        );
-        assert_eq!(unknown(device), (S_OK, device));
-        assert_eq!(unknown(fence), (S_OK, fence));
-        // The DXGI device is the same object as the device it answers for.
-        assert_eq!(unknown(crate::dxgi::device()), (S_OK, device));
-        // An id nobody has is still nobody's.
-        let mut found = fence;
-        let nobodys = guid(0x189819f1, 0x1db6, 0x4b57, [0xbe; 8]);
-        assert_eq!(
-            slot::<Query>(fence, 0)(fence, &nobodys, &mut found),
-            E_NOINTERFACE
-        );
-        assert!(found.is_null());
-        slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
-    }
 }

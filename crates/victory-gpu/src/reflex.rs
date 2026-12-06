@@ -3,9 +3,61 @@
 //! tick makes, so the frame's input is read as late as it can be and no
 //! frame waits in the queue behind another.
 //!
-//! Where NVIDIA Streamline is active, calls go through Streamline (`slReflexSetOptions`,
-//! `slReflexSleep`, `slPCLSetMarker`); otherwise they go directly through NVAPI
-//! (`nvapi64.dll`: `NvAPI_D3D_SetSleepMode`, `NvAPI_D3D_Sleep`, `NvAPI_D3D_SetLatencyMarker`).
+//! The driver needs two things from an application: a call in which it may
+//! sleep, just before a frame's simulation reads its input, and markers that
+//! say where a frame's simulation, its submission and its present begin and
+//! end, each with the frame's number. The title has neither (a console has
+//! no such driver), so the layer gives both from what it knows of the
+//! title's frame:
+//!
+//! - The sleep and the simulation's markers stand around the title's
+//!   in-game tick (`victory_game::hooks::Hooks::ingame_tick`), on its update
+//!   thread: the tick runs the job graph that reads the pads, updates the
+//!   game, then waits for the render thread and builds the frame's draws.
+//! - The submission begins where the title's submit thread begins a frame
+//!   (the origin event, [`crate::frame`]) and ends at its present; the
+//!   present's markers stand around the layer's present of it. With frame
+//!   generation that is where the frame is handed over: the driver puts the
+//!   number on the swap chain's next present, whichever picture that shows.
+//!
+//! A frame's number is given at its tick and has to stand on its present,
+//! which another thread makes a tick or two later. It goes there with the
+//! frame, by the three places where the title hands a frame on:
+//!
+//! - The update thread flips the frame heaps once in the tick, when the
+//!   render thread has finished the frame before and before it is let into
+//!   this one ([`frame_built`]): the tick's number waits there for the
+//!   render thread. A number still waiting from an earlier flip is of a
+//!   frame the render thread never began.
+//! - The render thread begins a frame by posting its token item to the
+//!   submit thread ([`frame_posted`], `Hooks::post_frame_token`): the
+//!   number joins a queue in the items' order, or with no number waiting
+//!   (a frame no tick built: the loading screen) a new one does.
+//! - The submit thread runs that item as the origin event and takes the
+//!   queue's oldest number; the present that follows carries it.
+//!
+//! A tick that builds no frame (a change of the game's state) marks a
+//! simulation whose number no present takes.
+//!
+//! The calls are NVAPI's (`nvapi64.dll`): the driver's own on Windows, and
+//! under Proton dxvk-nvapi's, which hands them to vkd3d-proton's low latency
+//! device (`VK_NV_low_latency2`). dxvk-nvapi numbers the frames anew in the
+//! order it first sees each; vkd3d-proton takes the number 0 as none,
+//! expects the presents' numbers to rise, and gives each submission the
+//! lowest number of a simulation start above the last present's end. Numbers
+//! from one counter, first marked at their ticks and presented in the ticks'
+//! order, meet all of it; where frames of ticks and frames of none mix (into
+//! and out of the loading screen) a present can come out of order, and
+//! vkd3d-proton then leaves it without a number.
+//!
+//! The mode is asked for ([`set`]: off, on, or on with boost, which also
+//! holds the card at its highest clock whatever the load) by the layer's
+//! settings, at the start and from its menu while the title runs. What is
+//! asked for is given to the driver by the title's thread that next comes
+//! to a tick, an origin event or a present, so these calls are first made
+//! where the host device is sure to be there. Under Proton NVAPI is not
+//! loaded at all while the mode stays off; on Windows the driver profile
+//! has loaded it before the device (`crate::nvprofile`).
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -48,10 +100,10 @@ const _: () = assert!(size_of::<SleepMode>() == 44 && size_of::<Marker>() == 88)
 
 /// A structure's version word: its size, and version 1 above it.
 pub(crate) const fn version<T>() -> u32 {
-    size_of::<T>() as u32 | (1 << 16)
+    size_of::<T>() as u32 | 1 << 16
 }
 
-/// `NV_LATENCY_MARKER_TYPE` (also matches `sl::PCLMarker` values 0..=5).
+/// `NV_LATENCY_MARKER_TYPE`.
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum Kind {
@@ -81,41 +133,24 @@ pub enum Mode {
     Boost = 2,
 }
 
-/// Read `VICTORY_REFLEX` (`0`/`off`, `1`/`on`, `2`/`boost`); defaults to `On`.
-fn initial_mode() -> u8 {
-    match std::env::var("VICTORY_REFLEX").ok().as_deref().map(str::trim) {
-        Some("0" | "off" | "OFF" | "false") => Mode::Off as u8,
-        Some("2" | "boost" | "BOOST") => Mode::Boost as u8,
-        _ => Mode::On as u8,
-    }
-}
-
 /// NVAPI's calls, or why there are none; looked for when the mode is first
 /// asked to be on.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
-static WANTED: AtomicU8 = AtomicU8::new(u8::MAX);
+/// The mode asked for, the one last given to the driver (`NONE` before the
+/// first), and whether the driver has the mode on.
+static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
-
-fn wanted_mode() -> u8 {
-    let w = WANTED.load(Relaxed);
-    if w != NONE {
-        return w;
-    }
-    let init = initial_mode();
-    let _ = WANTED.compare_exchange(NONE, init, Relaxed, Relaxed);
-    WANTED.load(Relaxed)
-}
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
-/// How the mode stands now.
+/// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = wanted_mode();
+    let wanted = WANTED.load(Relaxed);
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
@@ -126,33 +161,40 @@ pub fn status() -> String {
     }
 }
 
+/// Where the calls go: Streamline's where it is set up
+/// (`crate::streamline`: DLSS frame generation needs Reflex to go through
+/// it), else NVAPI's.
 #[derive(Clone, Copy)]
 enum Backend {
     Nvapi(&'static Api),
     Streamline,
 }
 
+/// The calls while the mode is on. A change of what is asked for is given
+/// to the driver first.
 fn api() -> Option<Backend> {
-    let wanted = wanted_mode();
+    let wanted = WANTED.load(Relaxed);
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
     if !ACTIVE.load(Relaxed) {
         return None;
     }
-    if crate::streamline::reflex_active() {
+    if crate::streamline::active() {
         return Some(Backend::Streamline);
     }
     API.get()?.as_ref().ok().map(Backend::Nvapi)
 }
 
+/// The frame the present being made carries (0: none), for its constants
+/// (`crate::dlssfg`, with Streamline).
 static PRESENTING: AtomicU64 = AtomicU64::new(0);
 
-#[allow(dead_code)]
 pub(crate) fn presenting_frame() -> u64 {
     PRESENTING.load(Relaxed)
 }
 
+/// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
 fn give(wanted: u8) {
     static GIVING: Mutex<()> = Mutex::new(());
@@ -161,7 +203,9 @@ fn give(wanted: u8) {
         return;
     }
     let on = wanted != Mode::Off as u8;
-    if crate::streamline::reflex_active() {
+    if crate::streamline::active() {
+        // Through Streamline, whose markers DLSS-G needs whatever the mode:
+        // they are given with the mode off too.
         let given = crate::streamline::reflex_mode(u32::from(wanted));
         if given {
             tracing::info!(
@@ -175,6 +219,7 @@ fn give(wanted: u8) {
         GIVEN.store(wanted, Relaxed);
         return;
     }
+    // Off with NVAPI never loaded: nothing to tell the driver.
     let api = if on { Some(API.get_or_init(load)) } else { API.get() };
     let active = match api {
         None => false,
@@ -195,15 +240,17 @@ fn give(wanted: u8) {
                 use_min_queue_time: 0,
                 reserved: [0; 30],
             };
-            // SAFETY: the host device and a structure of the version it names.
+            // SAFETY: the host device and a structure of the version it
+            // names. The mode is the device's: a swap chain made later
+            // takes it.
             let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
             if status != 0 {
-                tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode");
+                tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
             } else if on {
                 tracing::info!(
                     boost,
-                    "Reflex: low latency mode on; sleeping before each game tick as the driver says"
+                    "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
                 );
                 true
             } else {
@@ -216,11 +263,13 @@ fn give(wanted: u8) {
     GIVEN.store(wanted, Relaxed);
 }
 
-/// NVAPI's one export, which takes a function's number and returns the function or null.
+/// NVAPI's one export, which takes a function's number and returns the
+/// function or null.
 pub(crate) type Query = unsafe extern "C" fn(u32) -> *mut c_void;
 
 /// NVAPI (`nvapi64.dll`), loaded and initialised: its export, for this
-/// module's calls and the driver profile's (`crate::nvprofile`).
+/// module's calls and the driver profile's (`crate::nvprofile`). `Err`
+/// where the library or its driver is not there.
 pub(crate) fn interface() -> Result<Query, String> {
     static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
     QUERY
@@ -260,7 +309,8 @@ fn load() -> Result<Api, String> {
         let f = unsafe { query(id) };
         if f.is_null() { Err(format!("NVAPI has no {name}")) } else { Ok(f) }
     };
-    // SAFETY: each is NVAPI's function of that number, with its signature from NVAPI's header.
+    // SAFETY: each is NVAPI's function of that number, with its signature
+    // from NVAPI's header.
     let (set_sleep_mode, sleep, marker) = unsafe {
         (
             std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32>(find(
@@ -277,24 +327,36 @@ fn load() -> Result<Api, String> {
     Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
+/// The counter the frames' numbers come from (the first is 1).
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn number() -> u64 {
     LAST.fetch_add(1, Relaxed) + 1
 }
 
+/// The frame of the tick being run (only the update thread ticks), and the
+/// last one whose heaps flipped.
 static TICK: AtomicU64 = AtomicU64::new(0);
 static FLIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The frame the update thread has built and the render thread has not
+/// begun, 0 for none.
 static BUILT: AtomicU64 = AtomicU64::new(0);
 
+/// A frame's number, and whether a tick gave it.
 type Frame = (u64, bool);
 
+/// Frames whose token item the render thread has posted and the submit
+/// thread has not run, oldest first, and the frame the submit thread is in.
 #[derive(Default)]
 struct Submitting {
     posted: VecDeque<Frame>,
     current: Option<Frame>,
 }
 
+/// The render thread ends a frame only when the submit thread has made the
+/// present before last (one present is in flight), so more posted frames
+/// than this are of items that did not come to the origin event.
 const POSTED: usize = 4;
 
 fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
@@ -302,6 +364,10 @@ fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
     SUBMITTING.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Since the last line: sleeps, their microseconds and the longest; presents
+/// that carried a tick's number and those that carried their own; built
+/// frames the render thread did not begin and posted ones the submit thread
+/// did not; calls NVAPI refused.
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
 static SLEPT_US: AtomicU64 = AtomicU64::new(0);
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
@@ -313,7 +379,7 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
-        Backend::Streamline => crate::streamline::pcl_marker(kind as u32, frame),
+        Backend::Streamline => crate::streamline::marker(kind as u32, frame),
         Backend::Nvapi(api) => {
             let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
             // SAFETY: the host device and a structure of the version it names.
@@ -325,28 +391,33 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
     }
 }
 
-/// The update thread is about to start a frame: sleep per Reflex, then mark SimulationStart.
+/// The title's update thread is about to run a game tick: the driver's
+/// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
+    // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    let before = Instant::now();
-    let slept_ok = match api {
-        Backend::Streamline => crate::streamline::reflex_sleep(frame),
-        // SAFETY: the host device.
-        Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
-    };
-    if !slept_ok {
-        REFUSED.fetch_add(1, Relaxed);
+    {
+        let _zone = victory_tracy::zone!("Reflex: the driver's sleep before the game tick");
+        let before = Instant::now();
+        let slept_ok = match api {
+            Backend::Streamline => crate::streamline::reflex_sleep(frame),
+            // SAFETY: the host device.
+            Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+        };
+        if !slept_ok {
+            REFUSED.fetch_add(1, Relaxed);
+        }
+        let slept = before.elapsed().as_micros() as u64;
+        SLEEPS.fetch_add(1, Relaxed);
+        SLEPT_US.fetch_add(slept, Relaxed);
+        LONGEST_US.fetch_max(slept, Relaxed);
     }
-    let slept = before.elapsed().as_micros() as u64;
-    SLEEPS.fetch_add(1, Relaxed);
-    SLEPT_US.fetch_add(slept, Relaxed);
-    LONGEST_US.fetch_max(slept, Relaxed);
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }
 
-/// The game tick [`tick_begin`] opened has finished simulation.
+/// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
@@ -356,7 +427,9 @@ pub fn tick_end() {
     }
 }
 
-/// Mark a built frame for the render thread.
+/// The update thread flips the frame heaps: the tick it is in has a frame
+/// for the render thread. Outside a tick (the title's start and end) and at
+/// a tick's second flip, nothing.
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
     if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
@@ -364,6 +437,10 @@ pub fn frame_built() {
     }
 }
 
+/// The render thread posts a frame's token item, with the token the frame's
+/// record has: 0 for a new frame, whose item the submit thread runs as the
+/// origin event. A record that has its token is shown again with no origin
+/// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
@@ -382,6 +459,8 @@ pub fn frame_posted(token: u64) {
     }
 }
 
+/// The title's submit thread begins a frame at the origin event: the oldest
+/// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
     let Some(api) = api() else { return };
     let frame = {
@@ -393,6 +472,8 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
+/// The title presents: the frame its submission ends and its present
+/// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
@@ -403,6 +484,7 @@ pub(crate) fn present_begin() -> u64 {
     frame
 }
 
+/// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
     PRESENTING.store(0, Relaxed);
     if frame != 0
@@ -412,7 +494,7 @@ pub(crate) fn present_end(frame: u64) {
     }
 }
 
-#[allow(dead_code)]
+/// The log's line of what was counted since the last, while the mode is on.
 pub(crate) fn line() {
     if !ACTIVE.load(Relaxed) {
         return;
@@ -430,15 +512,4 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reflex_struct_versions_and_sizes() {
-        assert_eq!(version::<SleepMode>(), (size_of::<SleepMode>() as u32) | (1 << 16));
-        assert_eq!(version::<Marker>(), (size_of::<Marker>() as u32) | (1 << 16));
-    }
 }

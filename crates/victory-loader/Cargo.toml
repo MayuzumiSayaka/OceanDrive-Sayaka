@@ -13,9 +13,9 @@ victory-pe.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+victory-tracy.workspace = true
 blake3.workspace = true
-
-[target.'cfg(windows)'.dependencies]
+iced-x86.workspace = true
 windows-sys = { workspace = true, features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
@@ -27,9 +27,6 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Performance",
     "Win32_System_Threading",
 ] }
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [features]
 # Debugging switches (scheduled stack dumps and the like).

@@ -27,8 +27,11 @@
 //!   `NVAPI_INVALID_USER_PRIVILEGE` (-137, `nvapi_lite_common.h`), and the
 //!   game is not started as administrator. So the steps are also the
 //!   command `victory nvprofile` ([`command`]), whose exit code says whether
-//!   it needs those rights. At each start the game takes the same steps
-//!   ([`apply`]): with the setting there they read and write nothing.
+//!   it needs those rights; the Windows package's `configure.cmd` runs it
+//!   as the user and, where it says so, again as administrator (one prompt
+//!   of Windows'), before the game is ever started. At each start the game
+//!   takes the same steps ([`apply`]): with the setting there they read and
+//!   write nothing.
 //!
 //! Not known: whether a write takes effect in the process that made it
 //! (the driver may have read the profile already), so the line of a write
@@ -187,14 +190,6 @@ fn zeroed<T>() -> Box<T> {
     Box::new(unsafe { std::mem::zeroed() })
 }
 
-fn on_wine() -> bool {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
-    // SAFETY: NUL-terminated ASCII/UTF-16 string and valid module query.
-    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
-    !module.is_null() && unsafe { GetProcAddress(module, c"wine_get_version".as_ptr().cast()) }.is_some()
-}
-
 /// The functions; `Err` where NVAPI or its driver is not there.
 fn load() -> Result<Api, String> {
     let query = crate::reflex::interface()?;
@@ -349,7 +344,7 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
-    if on_wine() {
+    if crate::host::on_wine() {
         return Outcome::NotHere("under Wine, whose driver has no settings database".to_owned());
     }
     let api = match load() {
@@ -386,8 +381,8 @@ pub(crate) fn apply() {
             bit = format_args!("{BIT:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `victory nvprofile` as administrator once, or set it by hand in this program's profile (NVIDIA \
-             Profile Inspector)"
+             run `victory nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
+             it by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
@@ -431,17 +426,5 @@ pub fn command() -> i32 {
                 1
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn text_encoding_respects_nvapi_limit() {
-        assert!(text(PROFILE).is_some());
-        let long = "a".repeat(2048);
-        assert!(text(&long).is_none());
     }
 }

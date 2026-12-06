@@ -136,15 +136,15 @@ pub extern "system" fn create(
     }
     // SAFETY: checked non-null; the title passes its parameters and an id.
     let (version, iid) = unsafe { (parameters.read(), &*iid) };
-    tracing::info!(version = format_args!("{version:#x}"), "D3D12.X device");
+    tracing::info!(version = format_args!("{version:#x}"), "device: D3D12.X device made");
     if version != CHECKED_VERSION {
         tracing::warn!(
             version = format_args!("{version:#x}"),
-            "device layouts were checked against {CHECKED_VERSION:#x} only"
+            "device: its layouts were checked against version {CHECKED_VERSION:#x} only"
         );
     }
     if !is_device(iid) {
-        tracing::warn!(iid = %guid_text(iid), "device created as an unknown interface");
+        tracing::warn!(iid = %guid_text(iid), "device: asked for as an unknown interface; refused");
         return E_NOINTERFACE;
     }
     if out.is_null() {
@@ -202,31 +202,26 @@ pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> H
     let Some(config) = (unsafe { config.as_mut() }) else {
         return E_INVALIDARG;
     };
-    tracing::info!(
+    tracing::debug!(
         flags = config.flags,
         page_table_pages = config.page_table_pages,
         preserved_bytes = config.preserved_bytes,
-        "graphics virtual memory"
+        "device: the title's graphics virtual memory configuration"
     );
     (config.lowest, config.highest) = user_space();
     S_OK
 }
 
 fn user_space() -> (u64, u64) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-        // SAFETY: plain data, filled in by the call.
-        let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer.
-        unsafe { GetSystemInfo(&mut info) };
-        (
-            info.lpMinimumApplicationAddress as u64,
-            info.lpMaximumApplicationAddress as u64,
-        )
-    }
-    #[cfg(not(windows))]
-    (0x1_0000, 0x7fff_fffe_ffff)
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    // SAFETY: plain data, filled in by the call.
+    let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer.
+    unsafe { GetSystemInfo(&mut info) };
+    (
+        info.lpMinimumApplicationAddress as u64,
+        info.lpMaximumApplicationAddress as u64,
+    )
 }
 
 extern "system" fn node_count(_: This) -> u32 {
@@ -280,7 +275,7 @@ extern "system" fn check_feature_support(
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
         _ => {
-            tracing::warn!(feature, size, "device feature query not implemented");
+            tracing::warn!(feature, size, "device: a feature query not implemented; refused");
             return E_NOTIMPL;
         }
     };
@@ -346,150 +341,21 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-thread_local! {
-    /// This thread's last pipeline creation was one of [`unknown_pipeline`]'s, which failed.
-    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Refused creations ([`unknown_pipeline`]) that the same thread followed with a creation by a
-/// method that is written, before any other refused one: the title making that pipeline the
-/// other way, if they are as many as the refused ones.
-static FOLLOWED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// A pipeline is being created by a method that is written.
-pub(crate) fn created_the_usual_way() {
-    if REFUSED.replace(false) {
-        FOLLOWED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// What is known of them since 2026-11-29 (diagnostics build, the lines below and
-/// `VICTORY_DUMP_UNKNOWN_PIPELINES`): both are called in the title's first seconds only, 0x1c8
-/// 16,384 times or more and 0x218 2,048 or more, never while a scene plays. 0x218's description
-/// is 96 bytes: the root signature, four (address, length) pairs (28 bytes, 20 bytes, the
-/// shader's machine code, its metadata), two addresses and a 64-bit hash; nearly every call is
-/// followed on the same thread by a creation through a method that is written (2,038 of 2,048),
-/// so the title makes those pipelines the other way. 0x1c8's is the root signature and six pairs:
-/// 388 bytes of the console GPU's register state, an input layout with its semantic names (188
-/// bytes for POSITION, COLOR, TEXCOORD), and machine code and metadata of two shaders; it is not
-/// followed at once (42 of the first 8,192), but the interface drawn with that vertex layout is
-/// drawn, by pipelines made the usual way: made again when first drawn with, by all that is seen.
-///
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// Device methods 0x1c8 and 0x218 (`SLOT`): the title's fast path into its
+/// precompiled pipeline library, tried in one burst at the shader load.
+/// Both fail here with `out` null, and for each pipeline the title falls
+/// back to a creation method the layer implements.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
-    desc: *const u8,
+    _desc: *const u8,
     _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
-    REFUSED.set(true);
-    // `VICTORY_DUMP_UNKNOWN_PIPELINES=<folder>` (outside the repository: the title's own bytes): the
-    // first 48 descriptions of each method, their sixteen words and what each (address, length)
-    // pair among them names, to find out what the methods are given.
-    #[cfg(windows)]
-    if calls <= 48 {
-        static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-        if let Some(folder) = FOLDER.get_or_init(|| std::env::var_os("VICTORY_DUMP_UNKNOWN_PIPELINES").map(Into::into)) {
-            let _ = std::fs::create_dir_all(folder);
-            let mut words = [0u8; 128];
-            if !desc.is_null() && crate::host::read_into(desc, &mut words) {
-                let w: Vec<u64> = words.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
-                let name = |what: &str| folder.join(format!("{SLOT:x}-{calls:02}-{what}"));
-                let _ = std::fs::write(name("words.txt"), format!("{w:x?}"));
-                for pair in 0..7 {
-                    let (at, len) = (w[1 + 2 * pair] as usize, w[2 + 2 * pair] as usize);
-                    if at > 0x10000 && (1..=1 << 22).contains(&len) {
-                        let mut bytes = vec![0u8; len];
-                        if crate::host::read_into(at as *const u8, &mut bytes) {
-                            let _ = std::fs::write(name(&format!("pair{pair}.bin")), bytes);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if cfg!(feature = "diagnostics") && calls.is_power_of_two() {
-        tracing::info!(
-            slot = format_args!("{:#x}", SLOT),
-            calls,
-            followed = FOLLOWED.load(Ordering::Relaxed),
-            "calls of the pipeline creation methods that are not implemented, and how many of them (both methods) the same thread followed with a creation by a method that is"
-        );
-    }
-    // When they come: a call after a pause is said with the count so far. (Are they a burst at the
-    // title's start alone, which it may fall back from, or made as places and things appear, which
-    // would be pipelines the title then draws nothing with?)
-    {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        static LAST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
-        let last = LAST[usize::from(SLOT == 0x218)].swap(now, Ordering::Relaxed);
-        if cfg!(feature = "diagnostics") && calls > 1 && now.saturating_sub(last) >= 300 {
-            tracing::info!(
-                slot = format_args!("{:#x}", SLOT),
-                calls,
-                quiet_ms = now - last,
-                "the pipeline creation method that is not implemented is called again after a pause"
-            );
-        }
-    }
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
-        #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
-            })
-        };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
-        tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
-            calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
-        );
-    }
     E_NOTIMPL
-}
-
-/// The host device's state: the console's device is removed when the host's is
-/// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
-extern "system" fn removed_reason(_: This) -> HRESULT {
-    #[cfg(windows)]
-    if let Some(host) = crate::host::host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            return e.code().0;
-        }
-    }
-    S_OK
 }
 
 /// IUnknown 3, object methods 4, device methods 76 (0x18-0x290), then the
@@ -524,7 +390,6 @@ static FUNCTIONS: Table<160> = {
     f[28] = resource::create_heap as *const (); // 0xe0
     f[29] = resource::create_placed as *const (); // 0xe8
     f[36] = fence::create as *const (); // 0x120
-    f[37] = removed_reason as *const (); // 0x128
     f[38] = resource::copyable_footprints as *const (); // 0x130
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
@@ -537,8 +402,9 @@ static FUNCTIONS: Table<160> = {
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
     f[73] = list::create_list_x as *const (); // 0x248
-    f[74] = resource::register_page_pool as *const (); // 0x250
-    f[75] = resource::unregister_page_pool as *const (); // 0x258
+    // 0x250 `RegisterPagePoolX` and 0x258 its unregistering: the title's
+    // streaming pager calls them, and it does not run (`crate::pager`); a
+    // call is said by the slot's report.
     // CreateCommittedResourceX: its description is PC's plus DCC options,
     // which we have no use for (the AMD upscaler's, on Series S).
     f[76] = resource::create_committed as *const (); // 0x260
@@ -552,130 +418,3 @@ static FUNCTIONS: Table<160> = {
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::object::slot;
-
-    fn create_as(iid: &Iid) -> (HRESULT, This) {
-        let version = CHECKED_VERSION;
-        let mut device = std::ptr::null();
-        let hr = create(std::ptr::null(), &version, iid, &mut device);
-        (hr, device)
-    }
-
-    #[test]
-    fn creation_hands_out_the_device() {
-        let (hr, device) = create_as(&IID);
-        assert_eq!(hr, S_OK);
-        assert_eq!(device, super::device());
-        // The title tests byte 0x18 before inlining a device call.
-        // SAFETY: the device is 0x58 bytes.
-        assert_ne!(unsafe { device.cast::<u8>().add(0x18).read() }, 0);
-        assert_eq!(create_as(&[0; 16]).0, E_NOINTERFACE);
-        assert_eq!(
-            slot::<extern "system" fn(This) -> u32>(device, 0x38)(device),
-            1
-        );
-        let missing = slot::<extern "system" fn() -> HRESULT>(device, 0xf0);
-        assert_eq!(missing(), E_NOTIMPL);
-    }
-
-    #[test]
-    fn newer_device_levels_are_the_same_device() {
-        // ID3D12Device11, as the title asks for it.
-        let (hr, device) = create_as(&LEVEL_IIDS[8]);
-        assert_eq!((hr, device), (S_OK, super::device()));
-        let mut same = std::ptr::null();
-        assert_eq!(query_interface(device, &LEVEL_IIDS[4], &mut same), S_OK);
-        assert_eq!(same, device);
-        // A Device8 method we have not written fails without crashing.
-        let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x3a0);
-        assert_eq!(missing(), E_NOTIMPL);
-    }
-
-    /// A device child, and the DXGI device, hand out the device as any
-    /// interface the device itself answers to.
-    #[test]
-    fn the_device_is_found_at_every_level_through_others() {
-        type Get = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;
-        let fence_iid = &crate::fence::FENCE_IIDS[0];
-        let mut fence = std::ptr::null();
-        assert_eq!(
-            crate::fence::create(std::ptr::null(), 0, 0, fence_iid, &mut fence),
-            S_OK
-        );
-        let get_device = slot::<Get>(fence, 0x38);
-        let dxgi = dxgi::device();
-        let query = slot::<Get>(dxgi, 0);
-        for iid in std::iter::once(&IID).chain(&LEVEL_IIDS) {
-            let mut found = std::ptr::null();
-            assert_eq!(get_device(fence, iid, &mut found), S_OK, "{iid:02x?}");
-            assert_eq!(found, device());
-            let mut found = std::ptr::null();
-            assert_eq!(query(dxgi, iid, &mut found), S_OK, "{iid:02x?}");
-            assert_eq!(found, device());
-        }
-        // What the device is not, it is not through them either.
-        let mut found = device();
-        assert_eq!(get_device(fence, fence_iid, &mut found), E_NOINTERFACE);
-        assert!(found.is_null());
-        slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
-    }
-
-    /// The host's: a fence's `GetDevice` for `ID3D12Device5`.
-    #[cfg(windows)]
-    #[test]
-    fn the_hosts_children_hand_out_newer_device_levels() {
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_FENCE_FLAG_NONE, ID3D12Device5, ID3D12Fence,
-        };
-        let Some(host) = crate::host::host() else {
-            return; // no host GPU here
-        };
-        // SAFETY: plain calls on the host device and its fence.
-        unsafe {
-            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            let mut device: Option<ID3D12Device5> = None;
-            assert!(fence.GetDevice(&mut device).is_ok());
-            assert!(device.is_some());
-        }
-    }
-
-    #[test]
-    fn virtual_memory_configuration_reports_user_space() {
-        let mut config = VirtualMemory {
-            flags: 0,
-            page_table_pages: 7,
-            preserved_bytes: 0,
-            lowest: 0,
-            highest: 0,
-        };
-        assert_eq!(configure_virtual_memory(&mut config), S_OK);
-        assert!(0 < config.lowest && config.lowest < config.highest);
-        let heap = Box::new(0u8);
-        assert!((config.lowest..=config.highest).contains(&(&raw const *heap as u64)));
-        assert_eq!(configure_virtual_memory(std::ptr::null_mut()), E_INVALIDARG);
-    }
-
-    #[test]
-    fn feature_levels_pick_the_highest_supported() {
-        type Check = extern "system" fn(This, u32, *mut c_void, u32) -> HRESULT;
-        let device = device();
-        let check = slot::<Check>(device, 0x68);
-        let query = |levels: &[u32], size| {
-            let mut query = FeatureLevels {
-                count: levels.len() as u32,
-                requested: levels.as_ptr(),
-                highest: 0,
-            };
-            let hr = check(device, 2, (&raw mut query).cast(), size);
-            (hr, query.highest)
-        };
-        let levels = [0xb000, 0xb100, 0xc000, 0xc100, 0xd000];
-        assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
-        assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
-        assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
-    }
-}

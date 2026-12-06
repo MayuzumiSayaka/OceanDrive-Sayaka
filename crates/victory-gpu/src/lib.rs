@@ -15,189 +15,180 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-#[cfg(windows)]
-mod ahead;
-#[cfg(windows)]
-pub mod allocators;
-mod ambient;
-#[cfg(windows)]
-pub mod barriers;
-#[cfg(windows)]
-pub mod bufobj;
-#[cfg(windows)]
-pub mod byteviews;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod capture;
-#[cfg(windows)]
+mod submitzones;
+pub mod framewaits;
+#[cfg(feature = "aftermath")]
+mod aftermath;
+mod allocators;
+mod askwhy;
+mod texheap;
+mod barriers;
+mod byteviews;
+pub mod nvprofile;
+mod pix;
+mod made;
+mod heaps;
+mod sparse;
 pub mod cardmem;
-#[cfg(windows)]
-mod compose;
-pub mod console;
-#[cfg(windows)]
-pub mod copyback;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod copystat;
-#[cfg(windows)]
+mod hostmem;
+mod poolheap;
+pub mod heapfeed;
+/// What ends the host's render passes, counted.
+#[cfg(feature = "diagnostics")]
+mod passes;
+pub mod pager;
+pub mod pieces;
+/// Streamed mip levels on the card, under handles (in the title's memory's place).
+pub mod mips;
+mod bufobj;
+/// The title's freed view slots, held back from its pool while lists in flight can name them.
+pub mod slotfree;
+/// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
+mod shows;
+/// Diagnostics: the slots a material's texture-index table names, by what each names.
+#[cfg(feature = "diagnostics")]
+pub mod tableslots;
+pub mod bvh;
+pub mod dlss;
+pub mod dlssfg;
 pub mod ffx;
-#[cfg(windows)]
-pub mod formatviews;
-#[cfg(windows)]
 pub mod fsr;
-#[cfg(windows)]
-pub mod fsrfg;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod faultbook;
-#[cfg(windows)]
-mod cores;
-#[cfg(windows)]
-mod gpu_protection;
+mod fsrfg;
+pub mod capture;
+pub mod console;
+pub mod copyback;
+#[cfg(feature = "diagnostics")]
+mod constcheck;
+#[cfg(feature = "diagnostics")]
+pub mod passrec;
+#[cfg(feature = "diagnostics")]
+mod copystat;
 pub mod descriptor;
 pub mod device;
-#[cfg(windows)]
 mod draw;
 pub mod dxgi;
-#[cfg(windows)]
-mod external;
 pub mod fence;
 pub mod frame;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod book;
-#[cfg(windows)]
-mod heap;
-#[cfg(windows)]
-mod heap_marks;
-#[cfg(windows)]
+mod finals;
+pub mod cardzones;
+mod fillclose;
+mod formatviews;
+mod halves;
 mod host;
-#[cfg(windows)]
 mod indirect;
-#[cfg(windows)]
-mod inplace;
-#[cfg(windows)]
-mod port;
-#[cfg(windows)]
-mod land;
 pub mod list;
-#[cfg(windows)]
-mod mapped_index;
+#[cfg(feature = "diagnostics")]
+mod loopreport;
 pub mod object;
+pub mod overlay;
 pub mod pipeline;
-#[cfg(windows)]
-mod picked;
-#[cfg(windows)]
-mod pool;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod popwatch;
-#[cfg(windows)]
 mod primitive;
 pub mod query;
 pub mod queue;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub mod replay;
-#[cfg(windows)]
-mod residency;
+mod queues;
+pub mod reflex;
+pub mod streamline;
+pub mod regions;
 pub mod resource;
 pub mod root;
-#[cfg(windows)]
-mod safecopy;
-#[cfg(windows)]
+pub mod rootsize;
+mod rt;
 mod sampler;
-#[cfg(windows)]
 pub mod shader_cache;
-#[cfg(windows)]
+pub mod shader_replace;
+pub mod sharpen;
 mod memory;
-#[cfg(windows)]
-pub mod nvprofile;
-#[cfg(windows)]
-pub mod reflex;
-#[cfg(windows)]
-pub mod stream_retire;
-#[cfg(windows)]
 mod shadow;
-#[cfg(windows)]
-mod stall;
-#[cfg(windows)]
-mod shared;
-#[cfg(windows)]
-mod root_pages;
-#[cfg(windows)]
-mod tiles;
-pub mod signature;
-#[cfg(windows)]
-pub mod streamline;
-#[cfg(windows)]
-mod streaming;
-#[cfg(windows)]
-pub use streaming::{GeometryArchiveRead, GeometryBacking, GeometryBinding, PackedGeometrySource, RawGeometryArchive, StreamRequestTiming, geometry_package_activity, geometry_request_available,
-    install_geometry_capture, packed_geometry_source, prepare_converted_geometry, stream_bytes_ready, stream_geometry_source,
-    verify_geometry_package_indexes,
-    stream_mapped_bytes_ready, stream_timing_on};
-mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod ab;
-#[cfg(windows)]
-mod tdr;
-#[cfg(windows)]
-mod texture;
-pub mod timeline;
-#[cfg(windows)]
-pub mod titlewrite;
-#[cfg(windows)]
-mod upload;
-#[cfg(windows)]
-mod watch;
-#[cfg(windows)]
-mod texback;
-
-#[cfg(windows)]
-pub use host::on_failure;
-
-/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
-/// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn switched(switch: &str) -> Option<bool> {
-    ab::pick(switch)
-}
-
-/// What the frame is at (`copystat::phase`), for the sampling profiler.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn frame_phase() -> u32 {
-    copystat::phase()
-}
-
-/// Frames the title has begun (its frame waits that ended), for logs.
-pub fn frames_begun() -> u64 {
-    frame::current()
-}
-
-/// Title present index used in diagnostic frame captures.
+mod safecopy;
+mod staging;
 #[cfg(feature = "diagnostics")]
-pub fn frames_presented() -> u64 {
-    queue::presented()
+mod nullviews;
+#[cfg(feature = "diagnostics")]
+mod skinstat;
+pub mod signature;
+pub mod texevents;
+#[cfg(feature = "diagnostics")]
+mod pickwatch;
+#[cfg(feature = "diagnostics")]
+mod texlevels;
+mod texture;
+mod titleviews;
+mod planes;
+mod stall;
+pub mod streamed;
+pub mod tablefill;
+mod vmcalls;
+mod watch;
+pub mod wcheap;
+pub mod wcdemand;
+#[cfg(feature = "diagnostics")]
+mod writers;
+
+pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
+pub use hostmem::title_wc_heap;
+pub use titleviews::title_memory_view;
+/// For the runtime's changes of mapping (`victory-hle` xmem): `f`, a call
+/// that maps (`unmap` false) or takes away (true) a view of title memory,
+/// timed with our own memory-map calls in diagnostics builds.
+pub fn mapping_call<T>(unmap: bool, f: impl FnOnce() -> T) -> T {
+    let _zone = if unmap {
+        victory_tracy::zone!("title memory: unmap a view")
+    } else {
+        victory_tracy::zone!("title memory: map a view")
+    };
+    vmcalls::timed(f, |_| if unmap { vmcalls::Vm::Unmap } else { vmcalls::Vm::Map })
 }
-#[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_section_with_window, title_memory_view};
-#[cfg(windows)]
-pub use shadow::title_memory_write_combined;
-#[cfg(windows)]
-pub use gpu_protection::{title_memory_gpu_readonly, title_memory_gpu_writable};
-#[cfg(windows)]
-pub use fence::{StorageFence, resume_storage_fences};
-#[cfg(windows)]
-pub use texture::converted::provenance::{ConvertedSourcePart, DecodedTextureSource, decoded_texture_size_possible, decoded_texture_source, prepare_converted_textures, verify_texture_package_indexes};
-#[cfg(windows)]
-pub use texture::converted::{ConvertedTextureBacking, copy_converted_texture_rows, restore_converted_texture, restore_converted_texture_range};
-#[cfg(windows)]
-pub use texture::converted::{DeferredTextureBacking, PackedDestination, PackedTextureReader, PackedTextureSource, packed_texture_source};
-#[cfg(windows)]
-pub use texture::converted::provenance::{
-    packed_texture_lookup_available, packed_texture_shape_available, packed_texture_shape_possible,
-};
-#[cfg(windows)]
-pub use shared::{SectionWindow, SectionWindowLookup};
-#[cfg(windows)]
+/// The runtime's memory-map calls other than mapping a view into a
+/// placeholder and taking one away ([`mapping_call`]).
+#[derive(Clone, Copy)]
+pub enum MappingCall {
+    /// Splitting a placeholder around a range before mapping a view there,
+    /// or joining the placeholders a range lies over.
+    Split,
+}
+/// For the runtime's other memory-map calls: `f`, a call of kind `kind`,
+/// timed with our own memory-map calls in diagnostics builds; `ok` says
+/// whether it did what it was asked (a split that failed is counted apart).
+pub fn mapping_call_of<T>(kind: MappingCall, f: impl FnOnce() -> T, ok: impl FnOnce(&T) -> bool) -> T {
+    let _zone = match kind {
+        MappingCall::Split => victory_tracy::zone!("title memory: split a placeholder"),
+    };
+    vmcalls::timed(f, |r| match kind {
+        MappingCall::Split if ok(r) => vmcalls::Vm::Split,
+        MappingCall::Split => vmcalls::Vm::SplitFailed,
+    })
+}
+/// Diagnostics, for the runtime's changes of mapping: counts `n` under
+/// `what` (0 scattered mappings, 1 their pages, 2 their runs of addresses
+/// that follow one another, 3 pages mapped where they are shown already,
+/// 4 placeholder splits not made as the range was known to be one
+/// placeholder, 5 of those mappings failing all the same).
+pub fn mapping_note(what: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
+    vmcalls::mapping_note(what, n);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (what, n);
+}
+/// Where a change of title memory's mapping comes from ([`mapping_change`]).
+#[derive(Clone, Copy)]
+pub enum MappingOrigin {
+    /// `XMemMapPhysicalPages` called by `XMemMapPhysicalPagesScatter`, page
+    /// by page.
+    Scatter,
+    /// `XMemMapPhysicalPages` called by the title, returning to `at`; the
+    /// title's image is at `image` (0 unknown).
+    Title { at: usize, image: usize },
+}
+/// Diagnostics: one change of title memory's mapping from `origin`, mapping
+/// (`map`) or clearing `pages` pages.
+pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
+    #[cfg(feature = "diagnostics")]
+    vmcalls::mapping_change(origin, map, pages);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (origin, map, pages);
+}
 pub use watch::{
-    DeferredTextureSpan, Reading,
-    KernelWrite, SoftViews, allocate_private_watched, free_private_watched, allocate_pooled_watched, allocate_pooled_watched_zeroed, free_pooled_watched, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_committed, title_memory_freed, title_memory_made_real,
-    after_title_memory_remapping, title_memory_reading, title_memory_protecting, title_memory_protected, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, title_memory_aliases_written, title_memory_private_reserved, title_memory_private_released, defer_private_free, use_lazy_views, use_soft_views, PrivateRange, retain_private_range, writing as kernel_will_write,
+    ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
+    title_memory_remapping,
+    title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };

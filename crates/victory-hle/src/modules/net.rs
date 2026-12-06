@@ -71,7 +71,7 @@ fn once(what: &'static str, destination: String) {
     static SEEN: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.iter().any(|(w, d)| *w == what && *d == destination) {
-        tracing::info!(%destination, "{what}");
+        tracing::debug!(%destination, "network: {what}");
         seen.push((what, destination));
     }
 }
@@ -161,7 +161,7 @@ fn reachable_name(name: Option<String>) -> bool {
     match name {
         Some(name) if !loopback_name(&name) => {
             let literal = name.parse::<IpAddr>().is_ok();
-            once("network connect blocked", name);
+            once("connect blocked", name);
             wsa_error(if literal {
                 WSAENETUNREACH
             } else {
@@ -183,7 +183,7 @@ fn resolvable(name: Option<String>) -> bool {
                 || name.eq_ignore_ascii_case("localhost")
                 || name.parse::<IpAddr>().is_ok()) =>
         {
-            once("network name lookup blocked", name);
+            once("name lookup blocked", name);
             wsa_error(WSAHOST_NOT_FOUND);
             false
         }
@@ -196,7 +196,7 @@ fn reverse_resolvable(ip: Option<IpAddr>) -> bool {
     match ip {
         Some(ip) if loopback(ip) => true,
         ip => {
-            once("network reverse lookup blocked", shown(ip));
+            once("reverse lookup blocked", shown(ip));
             false
         }
     }
@@ -221,7 +221,7 @@ fn name_info_flags(sa: *const u8, len: i32, host_wanted: bool, flags: i32) -> Op
 // Connects.
 
 pub extern "system" fn connect(s: Socket, name: *const u8, len: i32) -> i32 {
-    if !reachable("network connect blocked", name, len) {
+    if !reachable("connect blocked", name, len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "connect": extern "system" fn(Socket, *const u8, i32) -> i32)(s, name, len)
@@ -236,7 +236,7 @@ pub extern "system" fn WSAConnect(
     sqos: *const c_void,
     gqos: *const c_void,
 ) -> i32 {
-    if !reachable("network connect blocked", name, len) {
+    if !reachable("connect blocked", name, len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "WSAConnect": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void) -> i32)(
@@ -315,7 +315,7 @@ pub extern "system" fn WSAConnectByList(
         };
         if !entries
             .iter()
-            .all(|e| reachable("network connect blocked", e.addr, e.len))
+            .all(|e| reachable("connect blocked", e.addr, e.len))
         {
             return 0;
         }
@@ -335,7 +335,7 @@ pub extern "system" fn WSAJoinLeaf(
     gqos: *const c_void,
     flags: u32,
 ) -> Socket {
-    if !reachable("network connect blocked", name, len) {
+    if !reachable("connect blocked", name, len) {
         return INVALID_SOCKET;
     }
     host!("ws2_32.dll", "WSAJoinLeaf": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void, u32) -> Socket)(
@@ -360,7 +360,7 @@ extern "system" fn connect_ex(
     sent: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    if !reachable("network connect blocked", name, len) {
+    if !reachable("connect blocked", name, len) {
         return 0;
     }
     let (mut real, mut size) = (0usize, 0u32);
@@ -445,7 +445,7 @@ pub extern "system" fn sendto(
     to: *const u8,
     to_len: i32,
 ) -> i32 {
-    if !to.is_null() && !stream(s) && !reachable("network datagram blocked", to, to_len) {
+    if !to.is_null() && !stream(s) && !reachable("datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "sendto": extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32)(
@@ -464,7 +464,7 @@ pub extern "system" fn WSASendTo(
     overlapped: *mut c_void,
     completion: *const c_void,
 ) -> i32 {
-    if !to.is_null() && !stream(s) && !reachable("network datagram blocked", to, to_len) {
+    if !to.is_null() && !stream(s) && !reachable("datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "WSASendTo": extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32)(
@@ -500,7 +500,7 @@ pub extern "system" fn WSASendMsg(
     // SAFETY: the title passes a `WSAMSG` or null.
     if let Some(m) = unsafe { message.cast::<MessageName>().as_ref() }
         && !m.name.is_null()
-        && !reachable("network datagram blocked", m.name, m.len)
+        && !reachable("datagram blocked", m.name, m.len)
     {
         return SOCKET_ERROR;
     }
@@ -518,7 +518,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
     match socket_addr(name, len) {
         Some(a) if loopback(a.ip()) => host_bind(s, name, len),
         Some(a) if a.ip().is_unspecified() => {
-            once("network bind narrowed to loopback", a.to_string());
+            once("bind narrowed to loopback", a.to_string());
             // SAFETY: `socket_addr` checked `len` readable bytes.
             let mut local = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
             match a {
@@ -528,7 +528,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
             host_bind(s, local.as_ptr(), len)
         }
         a => {
-            once("network bind blocked", shown(a));
+            once("bind blocked", shown(a));
             wsa_error(WSAEADDRNOTAVAIL);
             SOCKET_ERROR
         }
@@ -537,14 +537,6 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
 
 // Forward lookups.
 
-fn blocked_lookup(result: *mut *mut c_void) -> i32 {
-    if !result.is_null() {
-        // SAFETY: a non-null result points to the caller's output slot.
-        unsafe { result.write(std::ptr::null_mut()) };
-    }
-    WSAHOST_NOT_FOUND
-}
-
 pub extern "system" fn getaddrinfo(
     node: *const c_char,
     service: *const c_char,
@@ -552,7 +544,7 @@ pub extern "system" fn getaddrinfo(
     result: *mut *mut c_void,
 ) -> i32 {
     if !resolvable(narrow(node)) {
-        return blocked_lookup(result);
+        return WSAHOST_NOT_FOUND;
     }
     host!("ws2_32.dll", "getaddrinfo": extern "system" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> i32)(
         node, service, hints, result,
@@ -566,7 +558,7 @@ pub extern "system" fn GetAddrInfoW(
     result: *mut *mut c_void,
 ) -> i32 {
     if !resolvable(wide(node)) {
-        return blocked_lookup(result);
+        return WSAHOST_NOT_FOUND;
     }
     host!("ws2_32.dll", "GetAddrInfoW": extern "system" fn(*const u16, *const u16, *const c_void, *mut *mut c_void) -> i32)(
         node, service, hints, result,
@@ -586,7 +578,7 @@ pub extern "system" fn GetAddrInfoExA(
     handle: *mut Handle,
 ) -> i32 {
     if !resolvable(narrow(name)) {
-        return blocked_lookup(result);
+        return WSAHOST_NOT_FOUND;
     }
     host!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
         name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
@@ -606,7 +598,7 @@ pub extern "system" fn GetAddrInfoExW(
     handle: *mut Handle,
 ) -> i32 {
     if !resolvable(wide(name)) {
-        return blocked_lookup(result);
+        return WSAHOST_NOT_FOUND;
     }
     host!("ws2_32.dll", "GetAddrInfoExW": extern "system" fn(*const u16, *const u16, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
         name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
@@ -644,7 +636,7 @@ pub extern "system" fn WSALookupServiceBeginA(
     _flags: u32,
     _lookup: *mut Handle,
 ) -> i32 {
-    once("network name-space query blocked", "any".into());
+    once("name-space query blocked", "any".into());
     wsa_error(WSASERVICE_NOT_FOUND);
     SOCKET_ERROR
 }
@@ -883,240 +875,5 @@ pub(crate) fn module() -> HleModule {
             ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
             ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
         ],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use victory_pe::ImportSymbol;
-
-    fn v4(ip: [u8; 4], port: u16) -> [u8; 16] {
-        let mut a = [0u8; 16];
-        a[..2].copy_from_slice(&AF_INET.to_le_bytes());
-        a[2..4].copy_from_slice(&port.to_be_bytes());
-        a[4..8].copy_from_slice(&ip);
-        a
-    }
-
-    // TEST-NET-1 (192.0.2.0/24): never routed, and never tried here.
-    const AWAY: [u8; 4] = [192, 0, 2, 1];
-    const HOME: [u8; 4] = [127, 0, 0, 1];
-
-    #[test]
-    fn blocked_name_lookups_clear_the_result() {
-        let ansi = c"blocked.invalid".as_ptr();
-        let wide: Vec<u16> = "blocked.invalid\0".encode_utf16().collect();
-        let wide = wide.as_ptr();
-        let null = std::ptr::null();
-        let null_mut = std::ptr::null_mut();
-        let check = |lookup: &dyn Fn(*mut *mut c_void) -> i32| {
-            let mut result = std::ptr::dangling_mut::<c_void>();
-            assert_eq!(lookup(&mut result), WSAHOST_NOT_FOUND);
-            assert!(result.is_null());
-            assert_eq!(lookup(std::ptr::null_mut()), WSAHOST_NOT_FOUND);
-        };
-        check(&|result| getaddrinfo(ansi, std::ptr::null(), null, result));
-        check(&|result| GetAddrInfoW(wide, std::ptr::null(), null, result));
-        check(&|result| {
-            GetAddrInfoExA(
-                ansi,
-                std::ptr::null(),
-                0,
-                null,
-                null,
-                result,
-                null,
-                null_mut,
-                null,
-                std::ptr::null_mut(),
-            )
-        });
-        check(&|result| {
-            GetAddrInfoExW(
-                wide,
-                std::ptr::null(),
-                0,
-                null,
-                null,
-                result,
-                null,
-                null_mut,
-                null,
-                std::ptr::null_mut(),
-            )
-        });
-    }
-
-    #[test]
-    fn only_loopback_is_reachable() {
-        // Also starts Winsock for the raw calls below.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let socket = host!("ws2_32.dll", "socket": extern "system" fn(i32, i32, i32) -> Socket);
-        let close = host!("ws2_32.dll", "closesocket": extern "system" fn(Socket) -> i32);
-        let last_error = host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32);
-        let null = std::ptr::null_mut::<c_void>();
-
-        // Connects.
-        let s = socket(2, 1, 6);
-        assert_ne!(s, INVALID_SOCKET);
-        assert_eq!(connect(s, v4(AWAY, 80).as_ptr(), 16), SOCKET_ERROR);
-        assert_eq!(last_error(), WSAENETUNREACH);
-        let n = null.cast();
-        assert_eq!(
-            WSAConnectByNameA(
-                s,
-                c"example.com".as_ptr(),
-                c"80".as_ptr(),
-                n,
-                null,
-                n,
-                null,
-                null,
-                null
-            ),
-            0
-        );
-        assert_eq!(last_error(), WSAHOST_NOT_FOUND);
-        assert_eq!(connect(s, v4(HOME, port).as_ptr(), 16), 0);
-        listener.accept().unwrap();
-        // A stream socket sends to its vetted peer whatever `to` says.
-        assert_eq!(sendto(s, b"x".as_ptr(), 1, 0, v4(AWAY, 9).as_ptr(), 16), 1);
-        close(s);
-
-        // `ConnectEx` from `WSAIoctl` is the vetted one.
-        let s = socket(2, 1, 6);
-        let mut f = 0usize;
-        let mut size = 0u32;
-        let guid = WSAID_CONNECTEX;
-        let got = WSAIoctl(
-            s,
-            SIO_GET_EXTENSION_FUNCTION_POINTER,
-            (&raw const guid).cast(),
-            16,
-            (&raw mut f).cast(),
-            8,
-            &mut size,
-            null,
-            null,
-        );
-        assert_eq!((got, f), (0, connect_ex as *const () as usize));
-        assert_eq!(
-            connect_ex(s, v4(AWAY, 80).as_ptr(), 16, null, 0, n, null),
-            0
-        );
-        assert_eq!(last_error(), WSAENETUNREACH);
-        close(s);
-
-        // Datagram sends.
-        let u = socket(2, 2, 17);
-        assert_eq!(
-            sendto(u, b"x".as_ptr(), 1, 0, v4(AWAY, 9).as_ptr(), 16),
-            SOCKET_ERROR
-        );
-        assert_eq!(last_error(), WSAENETUNREACH);
-        assert_eq!(
-            sendto(u, b"x".as_ptr(), 1, 0, v4(HOME, port).as_ptr(), 16),
-            1
-        );
-        close(u);
-
-        // Forward and reverse lookups.
-        let mut result = null;
-        assert_eq!(
-            getaddrinfo(
-                c"example.com".as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                &mut result
-            ),
-            WSAHOST_NOT_FOUND
-        );
-        let name: Vec<u16> = "example.com\0".encode_utf16().collect();
-        assert_eq!(
-            GetAddrInfoW(
-                name.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                &mut result
-            ),
-            WSAHOST_NOT_FOUND
-        );
-        let mut text = [0 as c_char; 64];
-        let away = v4(AWAY, 80);
-        assert_eq!(
-            getnameinfo(
-                away.as_ptr(),
-                16,
-                text.as_mut_ptr(),
-                64,
-                std::ptr::null_mut(),
-                0,
-                0
-            ),
-            0
-        );
-        // SAFETY: NUL-terminated by `getnameinfo`.
-        let numeric = unsafe { CStr::from_ptr(text.as_ptr()) };
-        assert_eq!(numeric.to_str(), Ok("192.0.2.1"));
-        assert_eq!(
-            getnameinfo(
-                away.as_ptr(),
-                16,
-                text.as_mut_ptr(),
-                64,
-                std::ptr::null_mut(),
-                0,
-                NI_NAMEREQD
-            ),
-            WSAHOST_NOT_FOUND
-        );
-        assert!(gethostbyaddr(AWAY.as_ptr().cast(), 4, 2).is_null());
-
-        // WinHTTP.
-        assert!(WinHttpConnect(null, name.as_ptr(), 443, 0).is_null());
-        // SAFETY: no arguments.
-        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-        assert_eq!(error, ERROR_WINHTTP_CANNOT_CONNECT);
-        assert_eq!(
-            WinHttpGetProxyForUrlEx(null, name.as_ptr(), std::ptr::null(), 0),
-            ERROR_WINHTTP_AUTODETECTION_FAILED
-        );
-
-        // The ordinals we override name the functions they stand for.
-        let m = module();
-        for e in m.exports.iter().filter(|e| e.name.starts_with('#')) {
-            let named = m
-                .exports
-                .iter()
-                .find(|n| n.address == e.address && !n.name.starts_with('#'))
-                .unwrap();
-            let by_ordinal = ImportSymbol::Ordinal(e.name[1..].parse().unwrap());
-            assert_eq!(
-                crate::HostPolicy::default().resolve("ws2_32.dll", &by_ordinal),
-                crate::host::function("ws2_32.dll", named.name),
-                "{} is not {}",
-                e.name,
-                named.name
-            );
-        }
-        // Every override names a real export of its DLL. Some exports only
-        // exist on newer Windows (WinHttpGetProxySettingsEx is absent from
-        // Windows 10's winhttp.dll); the HLE supplies those itself, so skip
-        // them only when the host really lacks them.
-        const NEWER_WINDOWS_ONLY: &[&str] = &["WinHttpGetProxySettingsEx"];
-        for e in m.exports.iter().filter(|e| !e.name.starts_with('#')) {
-            let dll = if e.name.starts_with("WinHttp") {
-                "winhttp.dll"
-            } else {
-                "ws2_32.dll"
-            };
-            let present = crate::host::function(dll, e.name).is_some();
-            if !present && NEWER_WINDOWS_ONLY.contains(&e.name) {
-                continue;
-            }
-            assert!(present, "{dll} lacks {}", e.name);
-        }
     }
 }

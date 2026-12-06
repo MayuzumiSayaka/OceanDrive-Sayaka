@@ -1,14 +1,12 @@
 //! Everything specific to the title: its container formats, build
 //! identities, and the hooks we place in its code (located by per-build
-//! offsets or byte-pattern signatures). What may and may not be stored here
-//! is defined in docs/asset-policy.md.
+//! offsets or byte-pattern signatures).
 
 pub mod hooks;
 pub mod mips;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;
-pub mod ttpf;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]

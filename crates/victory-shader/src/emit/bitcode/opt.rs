@@ -26,6 +26,11 @@
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
+//! - [`FIXED`]: a read of a buffer the program cannot change gives the
+//!   result of the same read in a block above it (one every path to it has
+//!   run), as a value without an effect does: in a program that stores to
+//!   no buffer, every buffer read; in any program, the reads of the host's
+//!   own tables (the lists of view slots, the views' shifts, memory map, and strides).
 //! - [`DOM_LOADS`] extends this to raw SRV loads across dominated blocks when
 //!   every path from the first load is free of writes and barriers.
 //!
@@ -38,7 +43,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V,
     for_each_operand, pred, successors,
 };
-use super::super::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES};
+use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -55,23 +60,19 @@ pub const LOADS: u32 = 16;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
-/// Not a pass over the module either: the lowering reads the dwords of one
-/// console load (`s_buffer_load_dwordx2` to `x16` from an SRV, a
-/// `global_load_dwordx2` to `x4`) by one call for every four of them, not
-/// by a call each (`lower.rs`, `raw_dwords`). The same bytes are read.
-/// From fxceless/victory-fork c36971b2. On an RX 7900 XTX it is worth nothing:
-/// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
-/// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
-pub const WIDE: u32 = 64;
+/// One read for one place of a buffer the program cannot change, over the
+/// blocks above it.
+pub const FIXED: u32 = 64;
+/// Coalesce contiguous raw SRV loads within a block/memory region and
+/// rewrite cooperative interval scans.
+pub const WIDE: u32 = 128;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
-/// every path preserves its memory. Opt in until replay timings are available.
-pub const DOM_LOADS: u32 = 128;
+/// every path preserves its memory.
+pub const DOM_LOADS: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | WIDE;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | WIDE | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
-/// All established optimization passes, including coalesced multi-dword loads.
-pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -259,7 +260,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -1656,7 +1657,7 @@ impl Module {
                 });
             }
             for &id in &blk.body {
-                if matches!(self.insts[id as usize].op, Op::Extract(V::Inst(_), _)) {
+                if matches!(self.insts[id as usize].op, Op::Extract(V::Inst(_), 0..=3)) {
                     continue;
                 }
                 for_each_operand(&self.insts[id as usize].op, |v| {
@@ -2057,8 +2058,40 @@ impl Module {
             .then_some((*f, args.as_slice(), src))
     }
 
-    /// Host-populated read-only root SRV tables (`SLOT_STRIDES`,
-    /// `SLOT_TABLE_STRIDES`, `SLOT_MEMORY`) in [`ROOT_CBV_SPACE`] are never
+    /// Whether the program holds a store to a buffer or an atomic (texture
+    /// stores change no buffer).
+    fn stores_to_buffers(&self) -> bool {
+        self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
+            let Op::Call(f, _) = &self.insts[i as usize].op else {
+                return false;
+            };
+            let name = self.funcs[*f as usize].name.as_str();
+            let name = name.strip_prefix("dx.op.").unwrap_or(name);
+            name.starts_with("bufferStore") || name.starts_with("rawBufferStore") || name.starts_with("atomic")
+        })
+    }
+
+    /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
+    /// any buffer read where the program stores to none (`every`), else a
+    /// read of one of the host's own tables, which no view of the title's
+    /// lies in.
+    fn fixed_read(&self, i: u32, every: bool) -> bool {
+        let Op::Call(f, _) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        if !(name.starts_with("rawBufferLoad") || name.starts_with("bufferLoad")) {
+            return false;
+        }
+        if every {
+            return true;
+        }
+        self.is_host_table_read(i)
+    }
+
+    /// Host-populated read-only root SRV tables (`SLOT_TABLES`, `SLOT_SHIFTS`,
+    /// `SLOT_MEMORY`, `SLOT_STRIDES`) in [`ROOT_CBV_SPACE`] are never
     /// written or aliased by shaders, so reads from them are pure.
     fn is_host_table_read(&self, i: u32) -> bool {
         let Some((_, _, V::Inst(create))) = self.raw_srv_load(i) else {
@@ -2088,7 +2121,7 @@ impl Module {
         self.int_k(V::Const(*upper)) == Some((32, slot))
             && self.int_k(V::Const(*space)) == Some((32, u64::from(ROOT_CBV_SPACE)))
             && self.int_k(V::Const(*kind)) == Some((8, 0))
-            && matches!(slot_u8, SLOT_STRIDES | SLOT_TABLE_STRIDES | SLOT_MEMORY)
+            && matches!(slot_u8, SLOT_TABLES | SLOT_SHIFTS | SLOT_MEMORY | SLOT_STRIDES)
     }
 
     fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
@@ -2105,6 +2138,7 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
         let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -2255,6 +2289,8 @@ impl Module {
                 }
                 let class = self.class(&effects, i);
                 let across = if passes & REUSE != 0 && class == Effect::Pure {
+                    self.key(i)
+                } else if fixed.is_some_and(|every| self.fixed_read(i, every)) {
                     self.key(i)
                 } else if regions.is_some() && class == Effect::Reads {
                     self.raw_srv_key(i, region)
@@ -2848,7 +2884,6 @@ impl Module {
                     let name = self.funcs[*f as usize].name.as_str();
                     let short = name.strip_prefix("dx.op.").unwrap_or(name);
                     if short.starts_with("groupId.")
-                        || short.starts_with("cbufferLoadLegacy.")
                         || short.starts_with("waveReadLaneFirst.")
                         || short.starts_with("waveActiveAllEqual.")
                         || short.starts_with("waveActiveOp.")
@@ -2859,6 +2894,9 @@ impl Module {
                         || short == "createHandleFromBinding"
                     {
                         true
+                    } else if short.starts_with("cbufferLoadLegacy.") {
+                        args.get(1).is_some_and(|&h| is_u(h))
+                            && args.get(2).is_some_and(|&row| is_u(row))
                     } else if short == "createHandleFromHeap" {
                         args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
                             || args.get(1).is_some_and(|&idx| is_u(idx))
@@ -3840,8 +3878,68 @@ impl Module {
             }
 
             // Soundness: `handle`, `base`, and `count` must be wave-uniform and outside the loop;
+            // `pre_blk` must be reached by all lanes in the wave (no divergent skip around it);
             // no value inside `{hdr, latch_blk}` except `match_id` in `res_phi` may escape.
             if !is_u(handle) || !is_u(base) || !is_u(count) {
+                continue;
+            }
+            let pre_uniform = {
+                let mut ok = pre_blk == 0 || tree.idom[pre_blk] != usize::MAX;
+                if ok && pre_blk != 0 {
+                    let mut visited = vec![false; n];
+                    let mut region = Vec::new();
+                    let mut stack = vec![pre_blk];
+                    visited[pre_blk] = true;
+                    region.push(pre_blk);
+                    while let Some(x) = stack.pop() {
+                        if x == 0 {
+                            continue;
+                        }
+                        for &p in &tree.preds[x] {
+                            if !visited[p] {
+                                visited[p] = true;
+                                region.push(p);
+                                stack.push(p);
+                            }
+                        }
+                    }
+                    if !visited[0] {
+                        ok = false;
+                    } else {
+                        let mut can_escape = vec![false; n];
+                        let mut changed_esc = true;
+                        while changed_esc {
+                            changed_esc = false;
+                            for &u in &region {
+                                if u == pre_blk || can_escape[u] {
+                                    continue;
+                                }
+                                let escapes = successors(self.blocks[u].term).iter().any(|&s| {
+                                    !visited[s] || (s != pre_blk && can_escape[s])
+                                });
+                                if escapes {
+                                    can_escape[u] = true;
+                                    changed_esc = true;
+                                }
+                            }
+                        }
+                        for &x in &region {
+                            if x == pre_blk {
+                                continue;
+                            }
+                            if let Some(Term::CondBr(c, t, f)) = self.blocks[x].term
+                                && !is_u(c)
+                                && (!visited[t] || !visited[f] || can_escape[t] || can_escape[f])
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                ok
+            };
+            if !pre_uniform {
                 continue;
             }
             let in_loop = |v: V| -> bool {
@@ -4959,12 +5057,15 @@ mod tests {
 
     #[test]
     fn host_table_raw_srv_reads_are_reused_across_writes_and_back_edges() {
-        for (slot, space, expected_pure) in [
-            (u32::from(SLOT_STRIDES), ROOT_CBV_SPACE, true),
-            (u32::from(SLOT_TABLE_STRIDES), ROOT_CBV_SPACE, true),
-            (u32::from(SLOT_MEMORY), ROOT_CBV_SPACE, true),
-            (u32::from(SLOT_STRIDES), 0, false),
-            (10, ROOT_CBV_SPACE, false),
+        for (slot, space, kind, expected_pure) in [
+            (u32::from(SLOT_STRIDES), ROOT_CBV_SPACE, 0i8, true),
+            (u32::from(SLOT_SHIFTS), ROOT_CBV_SPACE, 0i8, true),
+            (u32::from(SLOT_TABLES), ROOT_CBV_SPACE, 0i8, true),
+            (u32::from(SLOT_MEMORY), ROOT_CBV_SPACE, 0i8, true),
+            // SLOT_FAULTS shares slot 253 with SLOT_SHIFTS, but is a UAV (kind 2), not an SRV.
+            (u32::from(SLOT_SHIFTS), ROOT_CBV_SPACE, 2i8, false),
+            (u32::from(SLOT_STRIDES), 0, 0i8, false),
+            (10, ROOT_CBV_SPACE, 0i8, false),
         ] {
             let Diamond {
                 k: Kit {
@@ -4996,7 +5097,7 @@ mod tests {
 
             let slot_c = m.i32(slot);
             let space_c = m.i32(space);
-            let srv_kind = m.i8(0);
+            let srv_kind = m.i8(kind as u8);
             let bind = m.aggregate(bind_ty, &[slot_c, slot_c, space_c, srv_kind]);
             let zero = m.i32(0);
             let eleven = m.i32(11);
@@ -5829,6 +5930,9 @@ mod tests {
                 REUSE,
                 FACTS,
                 LOADS,
+                FIXED,
+                DOM_LOADS,
+                WIDE,
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
                 ALL,
@@ -6900,5 +7004,171 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn divergent_cbuffer_load_keeps_wave_read_lane_first() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let cbuf_ty = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let k0 = m.i32(0);
+        let bfalse = m.bool(false);
+
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let h = m.emit_dx_op(entry, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[k0, bfalse, bfalse]);
+        let cb = m.emit_dx_op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf_ty, 59, &[h, tid]);
+        let w0 = m.extract(entry, cb, 0);
+        let rlf = m.emit_dx_op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[w0]);
+        let _w = m.call(entry, writes, vec![rlf, k0]);
+        m.terminate(entry, Term::Ret);
+
+        m.optimise(ALL);
+        let has_rlf = m.blocks[entry]
+            .body
+            .iter()
+            .any(|&id| m.wave_rlf_arg(V::Inst(id)).is_some());
+        assert!(has_rlf, "divergent cbufferLoadLegacy row must not fold waveReadLaneFirst");
+    }
+
+    #[test]
+    fn fixed_reuses_reads_across_blocks_only_without_buffer_stores() {
+        for has_store in [false, true] {
+            let Diamond {
+                k: Kit { mut m, b, reads, writes, .. },
+                x,
+                y,
+                other,
+                join,
+                ..
+            } = diamond();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            let store_out = m.function("dx.op.storeOutput.i32", fty, Some(Attr::NoUnwind), false);
+            let first = m.call(b, reads, vec![x, y]);
+            if has_store {
+                m.call(other, writes, vec![x, y]);
+            }
+            let second = m.call(join, reads, vec![x, y]);
+            m.call(join, store_out, vec![first, second]);
+            m.optimise(FIXED);
+            let out_args = m.blocks[join]
+                .body
+                .iter()
+                .find_map(|&i| match &m.insts[i as usize].op {
+                    Op::Call(g, args) if m.funcs[*g as usize].name == "dx.op.storeOutput.i32" => {
+                        Some(args.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(out_args, vec![first, if has_store { second } else { first }]);
+        }
+    }
+
+    #[test]
+    fn divergent_guarded_interval_scan_is_not_rewritten() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let f32t = m.float();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k4 = m.i32(4);
+        let k5 = m.i32(5);
+        let k64 = m.i32(64);
+        let k176 = m.i32(176);
+        let kneg1 = m.i32((-1i32) as u32);
+        let bfalse = m.bool(false);
+        let undef32 = m.undef(i32t);
+        let k3_i8 = m.k(i8t, 8, 3);
+        let res_ty = m.named_struct(
+            "dx.types.ResRet.f32",
+            vec![f32t, f32t, f32t, f32t, i32t],
+        );
+        let handle = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadOnly,
+            i32t,
+            218,
+            &[k0, k0, bfalse, bfalse],
+        );
+        let gid = m.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let lid = m.emit_dx_op(entry, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[k0]);
+        let gbase = m.bin(entry, Bin::Shl, gid, k5);
+        let tid = m.bin(entry, Bin::Add, gbase, lid);
+        let cbuf_ty = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let cbuf = m.emit_dx_op(
+            entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            cbuf_ty,
+            59,
+            &[handle, k0],
+        );
+        let count = m.extract(entry, cbuf, 0);
+        let div_guard = m.cmp(entry, pred::NE, lid, k0);
+        let pre = m.new_block();
+        let hdr = m.new_block();
+        let latch = m.new_block();
+        let found = m.new_block();
+        let miss = m.new_block();
+        let join = m.new_block();
+        let outer_exit = m.new_block();
+
+        m.terminate(entry, Term::CondBr(div_guard, pre, outer_exit));
+        m.terminate(pre, Term::Br(hdr));
+
+        let i_phi = m.phi(hdr, i32t);
+        let idx = m.bin(hdr, Bin::Add, i_phi, k4);
+        let off_mul = m.bin(hdr, Bin::Mul, idx, k176);
+        let byte_off = m.bin(hdr, Bin::Add, off_mul, k64);
+        let raw = m.emit_dx_op(
+            hdr,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res_ty,
+            139,
+            &[handle, byte_off, undef32, k3_i8, k4],
+        );
+        let fs = m.extract(hdr, raw, 0);
+        let start = m.cast(hdr, Cast::Bitcast, fs, i32t);
+        let fl = m.extract(hdr, raw, 1);
+        let len = m.cast(hdr, Cast::Bitcast, fl, i32t);
+        let end = m.bin(hdr, Bin::Add, start, len);
+        let c1 = m.cmp(hdr, pred::IULE, start, tid);
+        let c2 = m.cmp(hdr, pred::IUGT, end, tid);
+        let hit = m.bin(hdr, Bin::And, c1, c2);
+        m.terminate(hdr, Term::CondBr(hit, found, latch));
+
+        let next_i = m.bin(latch, Bin::Add, i_phi, k1);
+        let dc = m.cmp(latch, pred::IUGE, next_i, count);
+        m.terminate(latch, Term::CondBr(dc, miss, hdr));
+
+        m.terminate(found, Term::Br(join));
+        m.terminate(miss, Term::Br(join));
+        let res = m.phi(join, i32t);
+        m.set_phi(i_phi, vec![(k0, pre), (next_i, latch)]);
+        m.set_phi(res, vec![(idx, found), (kneg1, miss)]);
+        m.call(join, writes, vec![res, k0]);
+        m.terminate(join, Term::Br(outer_exit));
+        m.terminate(outer_exit, Term::Ret);
+
+        m.optimise(ALL);
+        assert!(
+            !m.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"),
+            "divergent-guarded interval scan must not be rewritten to waveActiveBallot"
+        );
     }
 }

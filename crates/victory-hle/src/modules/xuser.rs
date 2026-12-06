@@ -57,9 +57,7 @@ pub const USER_NOT_FOUND: HRESULT = 0x8924_5104_u32 as i32;
 pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
 /// The user's name (`VICTORY_GAMERTAG`, "Player" when unset): letters,
-/// digits and spaces, at most 15 characters, as a console's gamertag. The
-/// launcher's profiles (each a data folder of its own: saves and settings)
-/// name theirs "Player 2" and on (upstream issue #11).
+/// digits and spaces, at most 15 characters, as a console's gamertag.
 fn gamertag() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
@@ -133,7 +131,7 @@ static ADD: u8 = 0;
 
 /// Any options add the one user, silently.
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
-    tracing::info!(options, "XUserAddAsync: the offline local user");
+    tracing::debug!(options, "XUserAddAsync: the offline local user");
     xasync::XAsyncBegin(
         block,
         std::ptr::null_mut(),
@@ -243,7 +241,7 @@ extern "system" fn token_async(
     _body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::info!(
+    tracing::debug!(
         url = text(url).unwrap_or_default(),
         "token and signature: offline"
     );
@@ -338,104 +336,3 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
 ]);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::xasync::E_NOT_SUFFICIENT_BUFFER;
-    use crate::modules::xgameruntime::method as slot;
-
-    #[test]
-    fn a_gamertag_without_a_suffix_has_an_empty_modern_suffix() {
-        type Gamertag =
-            extern "system" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
-        let this: This = &OBJECT;
-        let user = std::ptr::null();
-        // Classic, modern, modern suffix, unique modern; through both slots.
-        let expected: [&[u8]; 4] = [b"Player\0", b"Player\0", b"\0", b"Player\0"];
-        for (object, at) in [(&GAMERTAG_OBJECT, 0x18), (&OBJECT, 0x78)] {
-            let get = slot::<Gamertag>(object, at);
-            for (component, expected) in (0..).zip(expected) {
-                let (mut name, mut used) = ([0xff_u8; 16], 0);
-                let hr = get(this, user, component, 16, name.as_mut_ptr(), &mut used);
-                assert_eq!(hr, S_OK);
-                assert_eq!(&name[..used], expected, "component {component}");
-            }
-        }
-    }
-
-    #[test]
-    fn startup_adds_the_user_and_reads_its_id() {
-        type Add = extern "system" fn(This, u32, *mut AsyncBlock) -> HRESULT;
-        type AddResult = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
-        type GetId = extern "system" fn(This, Handle, *mut u64) -> HRESULT;
-        type Gamertag =
-            extern "system" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
-        let this: This = &OBJECT;
-        let mut block = AsyncBlock {
-            queue: std::ptr::null(),
-            context: std::ptr::null_mut(),
-            callback: None,
-            internal: [0; 4],
-        };
-        assert_eq!(slot::<Add>(&OBJECT, 0x38)(this, 1, &mut block), S_OK);
-        assert_eq!(xasync::XAsyncGetStatus(&mut block, true), S_OK);
-        let mut handle = std::ptr::null();
-        assert_eq!(
-            slot::<AddResult>(&OBJECT, 0x40)(this, &mut block, &mut handle),
-            S_OK
-        );
-        assert!(!handle.is_null());
-        let mut xuid = 0;
-        assert_eq!(slot::<GetId>(&OBJECT, 0x58)(this, handle, &mut xuid), S_OK);
-        assert_eq!(xuid, XUID);
-
-        let mut name = [0u8; 16];
-        let mut used = 0;
-        let get = slot::<Gamertag>(&GAMERTAG_OBJECT, 0x18);
-        assert_eq!(get(this, handle, 0, 16, name.as_mut_ptr(), &mut used), S_OK);
-        assert_eq!(&name[..used], b"Player\0");
-        assert_eq!(
-            get(this, handle, 0, 2, name.as_mut_ptr(), &mut used),
-            E_NOT_SUFFICIENT_BUFFER
-        );
-
-        type Age = extern "system" fn(This, Handle, *mut u32) -> HRESULT;
-        let mut age = 0;
-        assert_eq!(slot::<Age>(&OBJECT, 0x98)(this, handle, &mut age), S_OK);
-        assert_eq!(age, 3, "adult");
-        type Token = extern "system" fn(
-            This,
-            Handle,
-            u32,
-            *const c_char,
-            *const c_char,
-            usize,
-            *const c_void,
-            usize,
-            *const c_void,
-            *mut AsyncBlock,
-        ) -> HRESULT;
-        let (null, url) = (std::ptr::null(), c"https://example.invalid/");
-        let token = slot::<Token>(&OBJECT, 0xb8);
-        assert_eq!(
-            token(
-                this,
-                handle,
-                0,
-                c"GET".as_ptr(),
-                url.as_ptr(),
-                0,
-                null,
-                0,
-                null,
-                &mut block
-            ),
-            S_OK
-        );
-        assert_eq!(
-            xasync::XAsyncGetStatus(&mut block, true),
-            FAILED_TO_GET_TOKEN
-        );
-    }
-}

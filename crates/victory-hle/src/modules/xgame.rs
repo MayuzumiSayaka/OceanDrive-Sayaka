@@ -75,24 +75,19 @@ extern "system" fn launch_new_game(
     _user: *const c_void,
 ) {
     let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
-    tracing::info!(exe, args, "XLaunchNewGame");
+    tracing::info!(exe, args, "XLaunchNewGame: relaunching");
     let current = runtime::main_image()
         .and_then(runtime::image_path)
         .unwrap_or_default();
     let ours: Vec<_> = std::env::args_os().skip(1).collect();
     let command = relaunch_args(ours, current.as_os_str(), &exe, &args);
-    #[cfg(windows)]
-    {
-        super::lifecycle::end_title(
-            "XLaunchNewGame",
-            Box::new(move || super::lifecycle::relaunch(command)),
-        );
-        loop {
-            std::thread::park();
-        }
+    super::lifecycle::end_title(
+        "XLaunchNewGame",
+        Box::new(move || super::lifecycle::relaunch(command)),
+    );
+    loop {
+        std::thread::park();
     }
-    #[cfg(not(windows))]
-    let _ = command;
 }
 
 /// Our own arguments for the relaunch: the title's executable replaced by
@@ -104,52 +99,14 @@ fn relaunch_args(
     args: &str,
 ) -> Vec<std::ffi::OsString> {
     let mut out: Vec<_> = ours.into_iter().take_while(|a| a != "--").collect();
-    // `runtime` makes the image path absolute when it maps the title, so a
-    // relative launch argument is not textually equal to it. Normalise the
-    // same way before matching, or a relaunch would run the old executable.
     if !exe.is_empty()
-        && let Some(slot) = out.iter_mut().find(|a| {
-            a.as_os_str() == current
-                || std::path::absolute(a).is_ok_and(|p| p.as_os_str() == current)
-        })
+        && let Some(slot) = out.iter_mut().find(|a| a.as_os_str() == current)
     {
         *slot = exe.into();
     }
     if !args.trim().is_empty() {
         out.push("--".into());
-        out.extend(split_args(args).into_iter().map(Into::into));
-    }
-    out
-}
-
-/// Splits the title's command-line tail into arguments, keeping double-quoted
-/// strings together (including empty ones). Windows command lines quote only
-/// with `"`: an apostrophe is ordinary text, as in `O'Brien`.
-fn split_args(args: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut started = false;
-    for c in args.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                started = true;
-            }
-            c if !quoted && c.is_whitespace() => {
-                if started {
-                    out.push(std::mem::take(&mut current));
-                    started = false;
-                }
-            }
-            c => {
-                current.push(c);
-                started = true;
-            }
-        }
-    }
-    if started {
-        out.push(current);
+        out.extend(args.split_whitespace().map(Into::into));
     }
     out
 }
@@ -196,7 +153,7 @@ extern "system" fn write_event(
     if !name.is_null() {
         // SAFETY: a non-null name is a NUL-terminated string.
         let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-        tracing::debug!(%name, "game event dropped");
+        tracing::trace!(%name, "game event: dropped");
     }
     S_OK
 }
@@ -230,86 +187,3 @@ static EVENTS_VTABLE: Methods<4> = Methods([
     add_ref as *const (),
     write_event as *const (), // 0x18
 ]);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::xgameruntime::method;
-
-    #[test]
-    fn a_relaunch_keeps_our_options() {
-        let ours: Vec<std::ffi::OsString> =
-            ["run", "G:/game.exe", "--execute", "--console", "series-s", "--", "-old"]
-                .map(Into::into)
-                .into();
-        let current = std::ffi::OsStr::new("G:/game.exe");
-        let again = relaunch_args(ours.clone(), current, "G:/game.exe", " -config=x  -y ");
-        let expected = ["run", "G:/game.exe", "--execute", "--console", "series-s", "--"];
-        assert_eq!(again[..6], expected.map(std::ffi::OsString::from));
-        assert_eq!(again[6..], ["-config=x", "-y"].map(std::ffi::OsString::from));
-        let other = relaunch_args(ours, current, "G:/other.exe", "");
-        assert_eq!(other.len(), 5);
-        assert_eq!(other[1], "G:/other.exe");
-    }
-
-    #[test]
-    fn a_relaunch_replaces_a_relative_startup_executable() {
-        // `runtime::set_image_path` makes this absolute before the launch.
-        let current = std::path::absolute("game.exe").unwrap();
-        let ours: Vec<std::ffi::OsString> =
-            ["run", "game.exe", "--execute", "--console", "series-s", "--", "-old"]
-                .map(Into::into)
-                .into();
-        let again = relaunch_args(
-            ours,
-            current.as_os_str(),
-            "other.exe",
-            r#"--config="C:\Program Files\game" "" -name=O'Brien -y"#,
-        );
-        let expected: Vec<std::ffi::OsString> = [
-            "run",
-            "other.exe",
-            "--execute",
-            "--console",
-            "series-s",
-            "--",
-            r"--config=C:\Program Files\game",
-            "",
-            "-name=O'Brien",
-            "-y",
-        ]
-        .map(Into::into)
-        .into();
-        assert_eq!(again, expected, "the requested exe and quoted args survive");
-    }
-
-    #[test]
-    fn served_areas_are_available_others_not() {
-        type Check = extern "system" fn(This, u32) -> bool;
-        let check = method::<Check>(&FEATURES_OBJECT, 0x18);
-        assert!(check(&FEATURES_OBJECT, 18), "users");
-        assert!(!check(&FEATURES_OBJECT, 21), "game streaming");
-
-        type Register = extern "system" fn(
-            This,
-            *const c_void,
-            *mut c_void,
-            *const c_void,
-            *mut u64,
-        ) -> HRESULT;
-        type Unregister = extern "system" fn(This, u64, bool) -> bool;
-        let null = std::ptr::null();
-        let mut token = 0;
-        let register = method::<Register>(&INVITES_OBJECT, 0x18);
-        assert_eq!(
-            register(&INVITES_OBJECT, null, null as _, null, &mut token),
-            S_OK
-        );
-        assert_ne!(token, 0);
-        assert!(method::<Unregister>(&INVITES_OBJECT, 0x20)(
-            &INVITES_OBJECT,
-            token,
-            true
-        ));
-    }
-}

@@ -466,12 +466,20 @@ pub(crate) fn bound(
     layout: ClampLayout,
     records: u32,
     ahead: bool,
+    uav_targets: &[&ID3D12Resource],
 ) -> Option<ID3D12Resource> {
     let bytes = layout.bytes(records, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     let before = list.indirect_state(&dst);
+    let mut targets: Vec<&ID3D12Resource> = Vec::with_capacity(uav_targets.len() + 1);
+    for &res in uav_targets {
+        push_uav(&mut targets, res);
+    }
+    if let Some(budget_res) = list.budget_resource() {
+        push_uav(&mut targets, budget_res);
+    }
     record_validated_clamp(c, Some(list), &list.list, (&dst, before), budget, src, count,
-        (layout.kind, layout.stride, records), ahead, bytes).then(|| {
+        (layout.kind, layout.stride, records), ahead, bytes, &targets).then(|| {
         list.indirect_readable(&dst);
         dst
     })
@@ -497,10 +505,15 @@ fn record_clamp_as(
     let Some(bytes) = validate_layout(spec, src.1, count.map(|(_, off)| off)) else {
         return false;
     };
+    let mut targets: Vec<&ID3D12Resource> = Vec::with_capacity(2);
+    push_uav(&mut targets, src.0);
+    if let Some((count_res, _)) = count {
+        push_uav(&mut targets, count_res);
+    }
     // SAFETY: live buffers supplied by the harness.
     let src = (unsafe { src.0.GetGPUVirtualAddress() }, src.1);
     let count = count.map(|(buf, off)| (unsafe { buf.GetGPUVirtualAddress() }, off));
-    record_validated_clamp(c, None, l, dst, budget, src, count, spec, ahead, bytes)
+    record_validated_clamp(c, None, l, dst, budget, src, count, spec, ahead, bytes, &targets)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -515,6 +528,7 @@ fn record_validated_clamp(
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
     bytes: u64,
+    uav_targets: &[&ID3D12Resource],
 ) -> bool {
     // SAFETY: the caller owns a live scratch resource.
     let dst_gpu = unsafe { dst.GetGPUVirtualAddress() };
@@ -565,11 +579,27 @@ fn record_validated_clamp(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
-    let first = [
-        uav_barrier(),
-        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-    ];
-    // Nothing else the pass writes is read before the next clamp (`first` `uav_barrier`):
+    let mut first = Vec::with_capacity(if waits { uav_targets.len().max(1) } else { 0 } + 1);
+    if waits {
+        if uav_targets.is_empty() {
+            first.push(uav_barrier());
+        } else {
+            for &res in uav_targets {
+                first.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                        }),
+                    },
+                });
+            }
+        }
+    }
+    let uav_count = first.len();
+    first.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    // Nothing else the pass writes is read before the next clamp (scoped UAV barrier):
     // `transition(dst, UNORDERED_ACCESS -> INDIRECT_ARGUMENT)` already publishes the clamped
     // records for execution without stalling all other UAV work on the GPU.
     let second = [transition(
@@ -577,14 +607,16 @@ fn record_validated_clamp(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     )];
-    let skip = usize::from(!waits);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         if let Some(hl) = host_list {
-            hl.push_barriers(&first[skip..]);
+            hl.push_barriers(&first);
             hl.flush_barriers();
         } else {
-            l.ResourceBarrier(&first[skip..]);
+            l.ResourceBarrier(&first);
+        }
+        for b in &mut first[..uav_count] {
+            drop(std::mem::ManuallyDrop::take(&mut (*b.Anonymous.UAV).pResource));
         }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
@@ -645,11 +677,6 @@ pub(crate) fn open_batch<'a>(
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu; batch::SOURCES];
     let mut uav_targets: Vec<&ID3D12Resource> = Vec::with_capacity(batch::SOURCES + 1);
-    fn push_uav<'r>(targets: &mut Vec<&'r ID3D12Resource>, res: &'r ID3D12Resource) {
-        if !targets.iter().any(|&existing| existing == res) {
-            targets.push(res);
-        }
-    }
     push_uav(&mut uav_targets, first_res);
     if let Some(budget_res) = list.budget_resource() {
         push_uav(&mut uav_targets, budget_res);
@@ -678,6 +705,12 @@ pub(crate) fn open_batch<'a>(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+}
+
+fn push_uav<'r>(targets: &mut Vec<&'r ID3D12Resource>, res: &'r ID3D12Resource) {
+    if !targets.iter().any(|&existing| existing == res) {
+        targets.push(res);
+    }
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -712,7 +745,19 @@ pub(crate) mod tests {
             // SAFETY: the test retains this buffer through submission.
             (unsafe { buffer.GetGPUVirtualAddress() }, offset)
         };
-        super::bound(list, address(src), count.map(address), ClampLayout::new(kind, stride)?, records, false)
+        let mut uav_targets = vec![src.0];
+        if let Some((count_res, _)) = count {
+            uav_targets.push(count_res);
+        }
+        super::bound(
+            list,
+            address(src),
+            count.map(address),
+            ClampLayout::new(kind, stride)?,
+            records,
+            false,
+            &uav_targets,
+        )
     }
 
     const WORKER_CS: &str = r#"
@@ -3121,7 +3166,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 // SAFETY: the fixture retains this resource through submission.
                 let gpu = unsafe { src.GetGPUVirtualAddress() };
                 let layout = ClampLayout::new(KIND_DISPATCH, STEP).unwrap();
-                let scratch = super::bound(&list, (gpu, 0), None, layout, groups.len() as u32, true).unwrap();
+                let scratch = super::bound(&list, (gpu, 0), None, layout, groups.len() as u32, true, &[src]).unwrap();
                 assert_eq!(list.indirect_state(&scratch), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.

@@ -6037,8 +6037,18 @@ impl State {
                 } else {
                     crate::indirect::ClampLayout::new(kind, step)
                 };
+                let mut uav_targets = vec![&args.buffer];
+                if !ahead && let Some((s, _)) = &counter {
+                    uav_targets.push(&s.buffer);
+                }
                 let bounded = layout.and_then(|layout| crate::indirect::bound(
-                    list, (args.buffer_base_gpu(), offset), if ahead { None } else { count_arg }, layout, records, ahead,
+                    list,
+                    (args.buffer_base_gpu(), offset),
+                    if ahead { None } else { count_arg },
+                    layout,
+                    records,
+                    ahead,
+                    &uav_targets,
                 ));
                 let Some(bounded) = bounded else {
                     self.window = None;

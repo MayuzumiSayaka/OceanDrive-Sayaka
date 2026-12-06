@@ -463,12 +463,12 @@ namespace OceanDrive
             string cardText = card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "not found";
             return new Opt[] {
                 new Opt("resolution", "Resolution", false, "1080",
-                    new string[] { "1080", "1440", "4k" },
-                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "4K: Series X profile" },
-                    "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
+                    new string[] { "720", "936", "1080", "1440", "4k" },
+                    new string[] { "720p: Series S profile", "936p: Series S profile", "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "4K: Series X profile" },
+                    "The console profile the title is told it runs on, and its output size. Series S: 720p, 936p, or 1080p output, the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
                 new Opt("dlss", "DLSS", false, "balanced",
-                    new string[] { "off", "dlaa", "quality", "balanced", "performance" },
-                    new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
+                    new string[] { "off", "dlaa", "quality", "balanced", "performance", "ultra_performance" },
+                    new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)", "Ultra Performance (scene at 33%)" },
                     "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Uses the bundled NVIDIA Streamline runtime, or a compatible folder selected above. A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
                 new Opt("framegen", "Frame Generation", false, "1",
                     card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
@@ -617,10 +617,15 @@ namespace OceanDrive
             "VICTORY_STREAM_TIMING",
             "VICTORY_TEXTURE_REUSE_FULL",
             "VICTORY_PERF_OVERLAY",
+            "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "VICTORY_UPSCALER_SCALE", "VICTORY_FRAME_GENERATION", "VICTORY_FRAME_GENERATOR",
             "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
         };
 
-        public static bool SeriesS(Store s) { return s.Get("resolution", "1080") == "1080"; }
+        public static bool SeriesS(Store s)
+        {
+            string res = s.Get("resolution", "1080");
+            return res == "720" || res == "936" || res == "1080";
+        }
 
         public static readonly string CaptureDir = Path.Combine(Store.Dir, "captures");
 
@@ -632,8 +637,11 @@ namespace OceanDrive
         {
             string dir = s.Get("streamline_dir", "");
             if (dir.Length > 0 && File.Exists(Path.Combine(dir, "sl.interposer.dll"))) return dir;
-            string bundled = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "streamline", "bin", "x64");
-            return File.Exists(Path.Combine(bundled, "sl.interposer.dll")) ? bundled : "";
+            string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+            string bundled = Path.Combine(exeDir, "streamline", "bin", "x64");
+            if (File.Exists(Path.Combine(bundled, "sl.interposer.dll"))) return bundled;
+            string direct = Path.Combine(exeDir, "streamline");
+            return File.Exists(Path.Combine(direct, "sl.interposer.dll")) ? direct : "";
         }
 
         // Where the layer keeps its caches unless told otherwise (victory-core's default).
@@ -656,24 +664,44 @@ namespace OceanDrive
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string kv in Base) { int eq = kv.IndexOf('='); env[kv.Substring(0, eq)] = kv.Substring(eq + 1); }
             string res = s.Get("resolution", "1080");
-            if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
+            switch (res)
+            {
+                case "720": env["VICTORY_RESOLUTION"] = "1280x720"; break;
+                case "936": env["VICTORY_RESOLUTION"] = "1664x936"; break;
+                case "1440":
+                    env["VICTORY_RESOLUTION"] = "2560x1440";
+                    env["VICTORY_NATIVE_1440P"] = "1";
+                    break;
+                case "4k": env["VICTORY_RESOLUTION"] = "3840x2160"; break;
+                default: env["VICTORY_RESOLUTION"] = "1920x1080"; break;
+            }
             string dlss = s.Get("dlss", "balanced");
+            string fg = s.Get("framegen", "1");
             if (dlss != "off" && DlssUsable(s, card))
             {
                 env["VICTORY_DLSS"] = "1";
                 env["VICTORY_DLSS_MODE"] = dlss;
                 env["VICTORY_STREAMLINE_DIR"] = StreamlineDir(s);
-                string fg = s.Get("framegen", "1");
                 if (fg == "1" || fg == "3" || fg == "4")
                 {
                     env["VICTORY_FRAMEGEN"] = "1";
+                    env["VICTORY_FRAME_GENERATOR"] = "dlss";
                     // 3x and 4x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
                     if (fg != "1" && card.Rtx50) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
+                }
+                else if (fg == "0")
+                {
+                    env["VICTORY_FRAMEGEN"] = "0";
                 }
             }
             else if (dlss == "off")
             {
                 env["VICTORY_DLSS"] = "0";
+                if (fg == "0") env["VICTORY_FRAMEGEN"] = "0";
+            }
+            else if (fg == "0")
+            {
+                env["VICTORY_FRAMEGEN"] = "0";
             }
             if (s.Get("perf_overlay", "0") == "1") env["VICTORY_PERF_OVERLAY"] = "1";
             double limit;
@@ -1211,7 +1239,9 @@ namespace OceanDrive
             if (c.SelectedIndex < 0) return;
             store.Set(o.Key, o.Values[c.SelectedIndex]);
             // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
+            // Turning DLSS Frame Generation on when DLSS was off switches DLSS to Balanced so framegen can run.
             string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
+            if (o.Key == "framegen" && (fgNow == "1" || fgNow == "3" || fgNow == "4") && dlssNow == "off" && Settings.DlssUsable(store, card)) store.Set("dlss", "balanced");
             if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
             store.Save();
             Fill();
@@ -2401,7 +2431,7 @@ namespace OceanDrive
             settingsSummary.Text = (card.Name.Length > 0 ? card.Name : "Graphics adapter not detected") + "\r\n" +
                 store.Get("resolution", "1080") + (store.Get("resolution", "1080") == "4k" ? "" : "p") +
                 "  /  DLSS: " + store.Get("dlss", "balanced") + "  /  Frame generation: " +
-                (store.Get("framegen", "1") == "0" ? "off" : store.Get("framegen", "1") == "1" ? "2x" : store.Get("framegen", "1"));
+                (store.Get("framegen", "1") == "0" ? "off" : store.Get("framegen", "1") == "1" ? "2x" : store.Get("framegen", "1") == "3" ? "3x" : store.Get("framegen", "1") == "4" ? "4x" : store.Get("framegen", "1"));
         }
 
         TextBox PathRow(string label, int x, int y, int w, Action pick, Control parent)

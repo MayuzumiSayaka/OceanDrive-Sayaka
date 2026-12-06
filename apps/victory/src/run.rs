@@ -89,6 +89,7 @@ fn bridge_launcher_env() {
         set_if_unset("VICTORY_FRAME_GENERATOR", "fsr");
         set_if_unset("VICTORY_FRAME_GENERATION", "2x");
     } else if std::env::var("VICTORY_FRAMEGEN").as_deref() == Ok("1") {
+        set_if_unset("VICTORY_FRAME_GENERATOR", "dlss");
         let frames = match std::env::var("VICTORY_FRAMEGEN_FRAMES").as_deref() {
             Ok("4") => "4x",
             Ok("3") => "3x",

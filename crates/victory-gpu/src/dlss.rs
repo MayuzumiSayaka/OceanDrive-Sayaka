@@ -51,12 +51,14 @@ use windows::core::Interface;
 
 use crate::object::This;
 
-/// The title's upscaler is answered by DLSS or FSR where the host has one
+/// The title's upscaler can be answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
-/// `VICTORY_UPSCALER=off` leaves the title's own, unhooked.
+/// `VICTORY_UPSCALER_UNHOOK=1` leaves the title's own completely unhooked
+/// (`VICTORY_UPSCALER=off` starts with TAAU via `ask_upscaler(OWN)` while
+/// keeping hooks live for F10 toggling).
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    *ON.get_or_init(|| std::env::var("VICTORY_UPSCALER_UNHOOK").as_deref() != Ok("1"))
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR.

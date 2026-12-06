@@ -166,14 +166,19 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGES.len();
     } else if act & CONFIRM != 0 {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
-                s.menu.note = Some(format!(
-                    "Fixed by {var} in the environment: not changed here."
-                ))
-            }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
-        }
+        let opt = &s.opts[o];
+        let initial = opt
+            .env
+            .as_ref()
+            .and_then(|(_, v)| {
+                opt.def
+                    .choices
+                    .iter()
+                    .position(|c| (c.value - *v).abs() < 1e-4)
+                    .map(|i| i + 1)
+            })
+            .unwrap_or_else(|| index(opt.wanted));
+        s.menu.edit = Some(initial);
     } else if act & BACK != 0 {
         close(s);
         return;
@@ -193,10 +198,15 @@ fn act_on(s: &mut State, act: u32) {
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    if opt.env.is_none() && opt.wanted == to {
         return;
     }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+    let was = opt
+        .env
+        .as_ref()
+        .map_or_else(|| opt.text(opt.wanted), |(t, _)| t.clone());
+    let def = opt.def;
+    opt.env = None;
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
@@ -313,12 +323,8 @@ fn show(s: &State) {
         let selected = top + slot == at;
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, "environment", Tone::Fixed));
-            }
-            (None, Some(e)) => {
+        match (s.menu.edit.filter(|_| selected), &opt.env) {
+            (Some(e), _) => {
                 spans.push(span(
                     VALUE_AT,
                     format!("< {} >", opt.text(pick(e))),
@@ -326,6 +332,10 @@ fn show(s: &State) {
                 ));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
+            }
+            (None, Some((text, _))) => {
+                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
+                spans.push(span(WHEN_AT, "environment", Tone::Fixed));
             }
             (None, None) => {
                 spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
@@ -352,9 +362,9 @@ fn show(s: &State) {
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+                format!("Started at {var}={text}; press Enter to change."),
                 Tone::Fixed,
-                String::new(),
+                super::ours_status(o.def.target),
             ),
             _ => {
                 let when = o.when(s.live);

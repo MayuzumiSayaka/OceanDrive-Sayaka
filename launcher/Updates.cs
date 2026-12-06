@@ -237,7 +237,9 @@ namespace OceanDrive
             }
             foreach (string required in new string[] { "OceanDrive.exe", "victory.exe", "D3D12\\D3D12Core.dll", "streamline\\bin\\x64\\sl.interposer.dll" })
                 if (!File.Exists(Path.Combine(stage, required))) throw new InvalidDataException("The release is incomplete: " + required);
-            if (!Directory.Exists(Path.Combine(stage, "shader-replace"))) throw new InvalidDataException("The release is incomplete: shader-replace");
+            if (!Directory.Exists(Path.Combine(stage, "shader-replace")) &&
+                !Directory.Exists(Path.Combine(Path.Combine(stage, "D3D12"), "shader-replace")))
+                throw new InvalidDataException("The release is incomplete: shader-replace");
             return files;
         }
 

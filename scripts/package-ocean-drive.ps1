@@ -174,7 +174,7 @@ try {
     if ($shaderFiles.Count -eq 0) {
         throw "No compiled replacement shaders found in $shaderReplaceSrc"
     }
-    $shaderReplaceDst = Join-Path $package 'shader-replace'
+    $shaderReplaceDst = Join-Path $package 'D3D12\shader-replace'
     New-Item -ItemType Directory -Path $shaderReplaceDst -Force | Out-Null
     Copy-Item -LiteralPath $shaderFiles.FullName -Destination $shaderReplaceDst
     # Dependency copyright/license texts, not registry caches or build artifacts.
@@ -215,7 +215,7 @@ try {
             if ($entry.FullName -match '(^|/)(\.git|cache|caches|target|game|games|dump|dumps)/|\.(rpf|xvc|xvd|pdb|dds)$') {
                 throw "Forbidden packaged path: $($entry.FullName)"
             }
-            if ($entry.FullName -match '\.dxil$' -and $entry.FullName -notmatch '^shader-replace/[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.dxil$') {
+            if ($entry.FullName -match '\.dxil$' -and $entry.FullName -notmatch '^(?:D3D12/)?shader-replace/[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.dxil$') {
                 throw "Forbidden packaged path: $($entry.FullName)"
             }
         }

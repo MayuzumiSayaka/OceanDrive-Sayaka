@@ -209,8 +209,16 @@ fn folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent(), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    let mut looked = vec![
+        at.join("shader-replace"),
+        at.join("D3D12").join("shader-replace"),
+    ];
+    if let Some(p) = at.parent() {
+        looked.push(p.join("shader-replace"));
+        if let Some(gp) = p.parent() {
+            looked.push(gp.join("shader-replace"));
+        }
+    }
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(

@@ -375,7 +375,11 @@ pub fn load(path: PathBuf) {
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            Some((_, v)) => {
+                let (w, h) = size_of(*v);
+                victory_gpu::overlay::perf::set_game_resolution(w, h);
+                format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default())
+            }
             None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -679,6 +683,9 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
     unsafe {
         if first {
             *run = (read(block, width_at, Kind::U32) as u32, read(block, height_at, Kind::U32) as u32);
+            if run.0 > 0 && run.1 > 0 {
+                victory_gpu::overlay::perf::set_game_resolution(run.0, run.1);
+            }
             println!(
                 "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{}",
                 run.0,

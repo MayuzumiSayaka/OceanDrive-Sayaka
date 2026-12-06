@@ -54,12 +54,19 @@ pub(crate) fn presented_more(n: u64) {
     PRESENTS.fetch_add(n, Ordering::Relaxed);
 }
 
-/// Active output dimensions (`(width << 32) | height`).
+/// Active swap-chain output dimensions (`(width << 32) | height`).
 static OUTPUT_SIZE: AtomicU64 = AtomicU64::new(0);
+/// Title 3D scene output dimensions (`(width << 32) | height`).
+static GAME_SIZE: AtomicU64 = AtomicU64::new(0);
 
 /// Updates the active swap-chain output dimensions.
 pub(crate) fn set_output(width: u32, height: u32) {
     OUTPUT_SIZE.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+}
+
+/// Records the title's 3D scene output resolution for the HUD.
+pub fn set_game_resolution(width: u32, height: u32) {
+    GAME_SIZE.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
 }
 
 /// Per-second figures from the host frame meter, stored as f32 bits (all-ones before first report).
@@ -286,8 +293,8 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use super::{
-        BUSY, CPU_PROC_X10, CPU_SYS_X10, GPU_POWER_MW, GPU_TEMP_C, GPU_UTIL, OUTPUT_SIZE, PREP_MS, PRESENTS, TOGGLES,
-        telemetry, toggles,
+        BUSY, CPU_PROC_X10, CPU_SYS_X10, GAME_SIZE, GPU_POWER_MW, GPU_TEMP_C, GPU_UTIL, OUTPUT_SIZE, PREP_MS,
+        PRESENTS, TOGGLES, telemetry, toggles,
     };
     use crate::hostmem::{Place, Pool};
     use std::sync::atomic::Ordering;
@@ -570,7 +577,8 @@ mod sampler {
 
             rows.push(rule());
 
-            let out_packed = OUTPUT_SIZE.load(Ordering::Relaxed);
+            let game_packed = GAME_SIZE.load(Ordering::Relaxed);
+            let out_packed = if game_packed != 0 { game_packed } else { OUTPUT_SIZE.load(Ordering::Relaxed) };
             let out_w = (out_packed >> 32) as u32;
             let out_h = (out_packed & 0xFFFF_FFFF) as u32;
             let (up_kind, up_scale, sizes) = crate::dlss::hud_info();

@@ -17,6 +17,7 @@ pub mod dstorage;
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
+mod key_prompts;
 pub mod lifecycle;
 pub mod media;
 pub mod net;

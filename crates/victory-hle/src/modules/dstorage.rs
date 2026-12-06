@@ -157,7 +157,14 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let prompt_archive = std::path::Path::new(&name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("data.rpf"));
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { file, id, prompt_archive },
+    );
     put(out, file)
 }
 
@@ -274,6 +281,7 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    prompt_archive: bool,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -944,9 +952,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    let prompt_movie = options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB
+        && request.offset == super::key_prompts::ARCHIVE_OFFSET
+        && size == super::key_prompts::MOVIE_SIZE
+        && super::key_prompts::enabled()
+        // SAFETY: file request with a non-null source.
+        && unsafe { &*request.source.cast::<Instance<File>>() }.state.prompt_archive;
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    let wanted = (!prompt_movie).then(|| store::wanted(request, file_id(request))).flatten();
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
@@ -971,6 +985,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
+            if prompt_movie && n == size {
+                super::key_prompts::replace(out);
+            }
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }

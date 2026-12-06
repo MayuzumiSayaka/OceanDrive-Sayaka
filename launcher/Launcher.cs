@@ -2433,6 +2433,13 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.11",
+                    "Frame Generation Unlocker (RTX 20/30) & README Benchmarks",
+                    "- Bundled open-source dlssg-to-fsr3 and OptiScaler under streamline/unlocker/ with a new FG Unlocker (RTX 20/30) launcher option (Off by default so RTX 40/50 cards use native NVIDIA Streamline untouched).\n" +
+                    "- Allowed custom/unsigned Streamline and unlocker DLLs when the unlocker is enabled, and preserved user OptiScaler.ini and root override DLLs across in-app updates.\n" +
+                    "- Updated README.md benchmarks with 0.9.10 native 1080p RT results (55.8 FPS median without DLSS/FG)."
+                },
+                new string[] {
                     "v0.9.10",
                     "Async Depth-Only & Quad-Mask PSO Compilation",
                     "- Expanded async background PSO compilation to depth-only/shadow-map passes and quad-masked world-geometry variants (Pending::quad_of), cutting runtime gameplay stutters while keeping lighting/sky/LUT and compute passes synchronous.\n" +
@@ -2442,15 +2449,6 @@ namespace OceanDrive
                     "v0.9.9",
                     "Focus Mode Single-Key Binding",
                     "- Pressing H alone on KBM now triggers Focus Mode directly (sending both stick clicks + INPUT_SPECIAL_ABILITY) without requiring Shift + H."
-                },
-                new string[] {
-                    "v0.9.8",
-                    "Controllers, Ray Tracing Settings & Wheel Heal Fix",
-                    "- Bundled SDL3.dll (D3D12/SDL3.dll) for native PlayStation (DualShock 4 / DualSense / DualSense Edge) and non-XInput controller support, and disabled KBM bindings/mouselook when Launcher Input is set to Controller.\n" +
-                    "- Fixed weapon/item wheel healing so pressing Tab + X or LMB sends gamepad X instead of RT.\n" +
-                    "- Added Ray Tracing preset (Auto/Ultra/High/Low) in the launcher and promoted all 5 Ray Tracing controls to the in-game F10 Picture settings page.\n" +
-                    "- Fixed the Benchmark HUD (F9) Resolution row to display the game's 3D render resolution instead of the 4K UI plane size.\n" +
-                    "- Updated the game window title to OceanDrive by SpaYco."
                 }
             };
             int y = 4;

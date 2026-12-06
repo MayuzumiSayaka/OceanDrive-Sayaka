@@ -7273,7 +7273,7 @@ impl Host {
                             }
                         }
                     }
-                    if uav_barriers.is_empty() {
+                    if !narrow_barriers() {
                         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -7283,7 +7283,7 @@ impl Host {
                                 }),
                             },
                         }]);
-                    } else {
+                    } else if !uav_barriers.is_empty() {
                         list.ResourceBarrier(&uav_barriers);
                         for b in &mut uav_barriers {
                             drop(std::mem::ManuallyDrop::take(&mut (*b.Anonymous.UAV).pResource));

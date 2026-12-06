@@ -6100,7 +6100,7 @@ impl Shadow {
         self.card.as_ref().is_some_and(|c| c.before.get().is_some())
     }
 
-    const CARD_SKIP_AFTER: u32 = 8;
+    const CARD_SKIP_AFTER: u32 = 4;
     const CARD_RECHECK_EVERY: u32 = 128;
 
     /// Returns true if card compare passes for declared GPU writes on this

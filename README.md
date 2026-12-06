@@ -20,25 +20,18 @@ See [launcher/README.txt](launcher/README.txt) for controls, runtime options and
 
 ## Benchmarks
 
-Observed on SpaYco's PC on **6 December 2026**, using runtime **0.9.10** (`257441a`):
+Observed on SpaYco's PC on **6 December 2026**, using Ocean Drive **0.9.12**:
 
 - **CPU:** AMD Ryzen 9 9950X3D (16 cores / 32 threads).
 - **GPU:** NVIDIA GeForce RTX 5080, 16 GB VRAM.
 - **RAM:** 64 GB installed.
-- **Settings:** 1920 x 1080 native output (`Series S`), hardware DXR ray tracing enabled,
-  **DLSS Off**, **DLSS Frame Generation Off**, fullscreen, full logging, and uncapped
-  (`VICTORY_FRAME_INTERVAL_MS=0`).
+- **Settings:** **4K (3840 x 2160)** output (`Series X` profile), hardware DXR ray tracing enabled, **DLSS Performance** (`1920 x 1088` internal -> `3840 x 2160`), **Frame Generation Off**, fullscreen, uncapped (`VICTORY_FRAME_INTERVAL_MS=0`).
 
-| Build & session | Median sampled FPS | Middle 80% of samples | Average FPS |
-| --- | ---: | ---: | ---: |
-| **0.9.10** (`257441a`, 18 gameplay intervals, native 1080p RT, no FG/DLSS) | **55.8** | 43.2–59.3 | 51.8 |
-| **0.9.9 / 0.9.10** (74 gameplay intervals, ~6 min session, native 1080p RT) | **54.2** | 43.7–60.1 | 52.4 |
-| *Previous baseline:* `0.1.11` base renderer (1 Dec 2026, 1080p DLSS Balanced) | 27.9 | 22.3–31.4 | — |
-| *Previous baseline:* `0.1.11` presented output (1 Dec 2026, with DLSS Frame Gen) | 31.9 | 26.4–56.8 | 39.1 |
+| Preset | Median sampled FPS | Middle 80% of samples | Average FPS | Range |
+| --- | ---: | ---: | ---: | ---: |
+| **4K RT + DLSS Performance** (16 gameplay intervals, `>= 1,000` draws/frame) | **57.6** | 44.5–60.0 | **54.0** | 36.5–60.0 |
 
-In **0.9.10**, median native base framerate nearly doubled from **27.9 FPS** (`0.1.11` with DLSS Balanced) to **55.8 FPS** (at native 1080p without DLSS or Frame Generation), and async depth-only / quad-mask PSO compilation eliminated almost all mid-gameplay stalls. Occasional first-time compile hitches remain on uncached UAV-only rasterizer passes (range across sampled intervals: `4.6–59.4 FPS` in the `0.9.10` run and `4.3–60.7 FPS` in the 6-minute run).
-
-These are session observations from logged 5-second intervals with at least 1,000 draws/frame, not a fixed-scene replay or an external display capture. The percentile bands describe logged intervals, not individual-frame 1% lows. Scenes and settings affect results.
+These are session observations from logged 5-second intervals with at least 1,000 draws/frame (averaging 4,053 draws/frame, from 2,454 to 11,399 draws/frame), not a fixed-scene replay or an external display capture. The percentile bands describe logged intervals, not individual-frame 1% lows. Scenes and settings affect results.
 
 ## Source and builds
 

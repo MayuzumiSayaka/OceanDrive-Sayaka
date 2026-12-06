@@ -905,6 +905,49 @@ extern "system" fn current_reading(
 }
 
 #[cfg(windows)]
+fn native_action_pad(
+    keys: &[KeyState],
+    dpad: u32,
+    confirm: bool,
+    mnk_pad: Option<PadState>,
+    radial_wheel: bool,
+) -> PadState {
+    let digit = |down: bool| f32::from(u8::from(down));
+    let (
+        [forward, back, walk_left, walk_right, fire, _aim, melee, sprint, loot, jump],
+        wheel,
+        focus,
+        context,
+    ) = action_keys::native_pad_controls(keys.iter().map(|k| k.virtual_key));
+    let wheel_open = wheel || radial_wheel;
+    let held = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    PadState {
+        buttons: (if confirm || jump { A } else { 0 })
+            | (if wheel { LEFT_SHOULDER } else { 0 })
+            | dpad
+            | (if melee && (!fire || wheel_open) { X } else { 0 })
+            | (if context { RIGHT } else { 0 })
+            | (if loot { Y } else { 0 })
+            | (if sprint { LEFT_STICK } else { 0 })
+            | (if focus { RIGHT_STICK } else { 0 }),
+        left_x: digit(walk_right) - digit(walk_left),
+        left_y: digit(forward) - digit(back),
+        right_x: if radial_wheel {
+            mnk_pad.map_or(0.0, |p| p.right_x)
+        } else {
+            digit(held(b'L')) - digit(held(b'J'))
+        },
+        right_y: if radial_wheel {
+            mnk_pad.map_or(0.0, |p| p.right_y)
+        } else {
+            digit(held(b'I')) - digit(held(b'K'))
+        },
+        right_trigger: digit(fire && !wheel_open),
+        ..PadState::default()
+    }
+}
+
+#[cfg(windows)]
 fn poll_action_keys(mut keys: Vec<KeyState>, mnk_pad: Option<PadState>) -> (PadState, Vec<KeyState>) {
     let ui = crate::mouselook::ui_mode();
     let menu_open = mnk::MENU_OPEN.load(Ordering::Relaxed);
@@ -939,36 +982,7 @@ fn poll_action_keys(mut keys: Vec<KeyState>, mnk_pad: Option<PadState>) -> (PadS
     });
     let digit = |down: bool| f32::from(u8::from(down));
     let mut action_pad = if action_keys::title_mod() {
-        let (
-            [forward, back, walk_left, walk_right, fire, _aim, _melee, sprint, loot, jump],
-            wheel,
-            focus,
-            context,
-        ) = action_keys::native_pad_controls(keys.iter().map(|k| k.virtual_key));
-        let held = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
-        PadState {
-            buttons: (if confirm || jump { A } else { 0 })
-                | (if wheel { LEFT_SHOULDER } else { 0 })
-                | dpad
-                | (if context { RIGHT } else { 0 })
-                | (if loot { Y } else { 0 })
-                | (if sprint { LEFT_STICK } else { 0 })
-                | (if focus { RIGHT_STICK } else { 0 }),
-            left_x: digit(walk_right) - digit(walk_left),
-            left_y: digit(forward) - digit(back),
-            right_x: if crate::mouselook::radial_wheel_active() {
-                mnk_pad.map_or(0.0, |p| p.right_x)
-            } else {
-                digit(held(b'L')) - digit(held(b'J'))
-            },
-            right_y: if crate::mouselook::radial_wheel_active() {
-                mnk_pad.map_or(0.0, |p| p.right_y)
-            } else {
-                digit(held(b'I')) - digit(held(b'K'))
-            },
-            right_trigger: digit(fire),
-            ..PadState::default()
-        }
+        native_action_pad(&keys, dpad, confirm, mnk_pad, crate::mouselook::radial_wheel_active())
     } else {
         let wheel = keys.iter().any(|k| action_keys::pad_wheel_key(k.virtual_key));
         let focus = keys.iter().any(|k| action_keys::pad_focus_key(k.virtual_key));
@@ -1665,4 +1679,36 @@ mod host {
         }
     }
 
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn key(vk: u8) -> KeyState {
+        KeyState {
+            virtual_key: vk,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn native_action_pad_maps_wheel_heal_to_x_instead_of_rt() {
+        action_keys::read_pad_keys("");
+
+        // Tab (0x09) + X (b'X') -> LEFT_SHOULDER | X, RT == 0.0
+        let pad_tab_x = native_action_pad(&[key(0x09), key(b'X')], 0, false, None, false);
+        assert_eq!(pad_tab_x.buttons & (LEFT_SHOULDER | X), LEFT_SHOULDER | X);
+        assert_eq!(pad_tab_x.right_trigger, 0.0);
+
+        // Tab (0x09) + LMB (0x7c) -> LEFT_SHOULDER | X, RT == 0.0
+        let pad_tab_lmb = native_action_pad(&[key(0x09), key(0x7c)], 0, false, None, false);
+        assert_eq!(pad_tab_lmb.buttons & (LEFT_SHOULDER | X), LEFT_SHOULDER | X);
+        assert_eq!(pad_tab_lmb.right_trigger, 0.0);
+
+        // LMB (0x7c) without Tab/wheel -> RT == 1.0 without X
+        let pad_lmb = native_action_pad(&[key(0x7c)], 0, false, None, false);
+        assert_eq!(pad_lmb.buttons & X, 0);
+        assert_eq!(pad_lmb.right_trigger, 1.0);
+    }
 }

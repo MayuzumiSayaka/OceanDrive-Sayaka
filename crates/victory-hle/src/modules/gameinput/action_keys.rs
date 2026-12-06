@@ -196,7 +196,17 @@ pub fn foot_controls(keys: impl Iterator<Item = u8>) -> [bool; 10] {
     }
 }
 
+#[cfg(not(test))]
 fn read_pad_keys(text: &str) {
+    read_pad_keys_inner(text);
+}
+
+#[cfg(test)]
+pub(super) fn read_pad_keys(text: &str) {
+    read_pad_keys_inner(text);
+}
+
+fn read_pad_keys_inner(text: &str) {
     for (action, default, target) in [
         ("accept", [0x0d, 0x20], &CONFIRM_KEYS),
         ("wheel", [0x04, 0x09], &WHEEL_KEYS),

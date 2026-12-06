@@ -1491,7 +1491,7 @@ namespace OceanDrive
             new Binding(0, "reload", "Reload", 0x52, 0, "INPUT_RELOAD,INPUT_VEH_RELOAD"),
             new Binding(0, "context", "Context action", 0x45, 0, "INPUT_CONTEXT,INPUT_TALK", "right"),
             new Binding(0, "phone", "Phone", 0x26, 0, "INPUT_PHONE", "up"),
-            new Binding(0, "look_behind", "Look behind", 0x48, 0, "INPUT_LOOK_BEHIND,INPUT_FOCUS_CAM_HOLD", "rs"),
+            new Binding(0, "look_behind", "Focus mode / look behind", 0x48, 0, "INPUT_LOOK_BEHIND,INPUT_FOCUS_CAM,INPUT_FOCUS_CAM_HOLD,INPUT_SPECIAL_ABILITY", "rs"),
             new Binding(3, "pause", "Pause", 0x1B, 0, "INPUT_FRONTEND_PAUSE | INPUT_MAP_MENU_CANCEL,INPUT_GAME_MENU_CANCEL,INPUT_FRONTEND_CANCEL,INPUT_FRONTEND_PAUSE", "menu"),
             new Binding(3, "map", "Open map", 0x4D, 0, "INPUT_MAP,INPUT_FRONTEND_SELECT | INPUT_MAP_MENU_CANCEL,INPUT_GAME_MENU_CANCEL", "view"),
             new Binding(3, "accept", "Accept / skip cutscene", 0x0D, 0x20, "INPUT_SKIP_CUTSCENE,INPUT_FRONTEND_ACCEPT | INPUT_MAP_MENU_ACCEPT,INPUT_GAME_MENU_ACCEPT,INPUT_FRONTEND_ACCEPT"),

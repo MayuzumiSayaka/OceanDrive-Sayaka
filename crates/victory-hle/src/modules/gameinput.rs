@@ -928,7 +928,7 @@ fn native_action_pad(
             | (if melee && (!fire || wheel_open) { X } else { 0 })
             | (if context { RIGHT } else { 0 })
             | (if loot { Y } else { 0 })
-            | (if sprint { LEFT_STICK } else { 0 })
+            | (if sprint || focus { LEFT_STICK } else { 0 })
             | (if focus { RIGHT_STICK } else { 0 }),
         left_x: digit(walk_right) - digit(walk_left),
         left_y: digit(forward) - digit(back),
@@ -995,7 +995,7 @@ fn poll_action_keys(mut keys: Vec<KeyState>, mnk_pad: Option<PadState>) -> (PadS
                 | (if wheel { LEFT_SHOULDER } else { 0 })
                 | dpad
                 | (if melee && !fire { X } else { 0 })
-                | (if sprint { LEFT_STICK } else { 0 })
+                | (if sprint || focus { LEFT_STICK } else { 0 })
                 | (if focus { RIGHT_STICK } else { 0 })
                 | (if loot { Y } else { 0 }),
             left_x: digit(right || walk_right) - digit(left || walk_left),
@@ -1710,5 +1710,14 @@ mod tests {
         let pad_lmb = native_action_pad(&[key(0x7c)], 0, false, None, false);
         assert_eq!(pad_lmb.buttons & X, 0);
         assert_eq!(pad_lmb.right_trigger, 1.0);
+    }
+
+    #[test]
+    fn native_action_pad_maps_h_to_both_sticks_for_focus_mode() {
+        action_keys::read_pad_keys("");
+
+        // H (b'H') alone -> LEFT_STICK | RIGHT_STICK for Focus Mode.
+        let pad_h = native_action_pad(&[key(b'H')], 0, false, None, false);
+        assert_eq!(pad_h.buttons & (LEFT_STICK | RIGHT_STICK), LEFT_STICK | RIGHT_STICK);
     }
 }

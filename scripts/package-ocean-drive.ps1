@@ -166,6 +166,17 @@ try {
     foreach ($name in $licenses) { Copy-Item -LiteralPath (Join-Path $streamline $name) -Destination (Join-Path $package (Join-Path 'streamline' $name)) }
     New-Item -ItemType Directory -Path (Join-Path $package 'D3D12') -Force | Out-Null
     Copy-Item -LiteralPath $agilityDll, (Join-Path $agility 'D3D12\LICENSE.txt') -Destination (Join-Path $package 'D3D12')
+    $shaderReplaceSrc = Join-Path $buildRepo 'target\shader-replace'
+    if (-not (Test-Path -LiteralPath $shaderReplaceSrc -PathType Container)) {
+        throw "Compiled shader-replace directory missing: $shaderReplaceSrc"
+    }
+    $shaderFiles = @(Get-ChildItem -LiteralPath $shaderReplaceSrc -File | Where-Object { $_.Name -match '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$' })
+    if ($shaderFiles.Count -eq 0) {
+        throw "No compiled replacement shaders found in $shaderReplaceSrc"
+    }
+    $shaderReplaceDst = Join-Path $package 'shader-replace'
+    New-Item -ItemType Directory -Path $shaderReplaceDst -Force | Out-Null
+    Copy-Item -LiteralPath $shaderFiles.FullName -Destination $shaderReplaceDst
     # Dependency copyright/license texts, not registry caches or build artifacts.
     $notices = New-Object Text.StringBuilder
     [void]$notices.AppendLine('Ocean Drive - Rust dependency notices')
@@ -201,7 +212,10 @@ try {
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         foreach ($entry in $archive.Entries) {
-            if ($entry.FullName -match '(^|/)(\.git|cache|caches|target|game|games|dump|dumps)/|\.(rpf|xvc|xvd|pdb|dxil|dds)$') {
+            if ($entry.FullName -match '(^|/)(\.git|cache|caches|target|game|games|dump|dumps)/|\.(rpf|xvc|xvd|pdb|dds)$') {
+                throw "Forbidden packaged path: $($entry.FullName)"
+            }
+            if ($entry.FullName -match '\.dxil$' -and $entry.FullName -notmatch '^shader-replace/[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.dxil$') {
                 throw "Forbidden packaged path: $($entry.FullName)"
             }
         }

@@ -141,6 +141,27 @@ fn opposite(p: u8) -> u8 {
 struct Facts {
     bits: HashMap<V, bool>,
     compares: HashMap<(u8, V, V), bool>,
+    or_pairs: std::collections::HashSet<(V, V)>,
+}
+
+impl Facts {
+    fn pair_key(a: V, b: V) -> (V, V) {
+        if a <= b { (a, b) } else { (b, a) }
+    }
+
+    fn record_or_pair(&mut self, a: V, b: V, learned: &mut Learned) {
+        if a == b {
+            return;
+        }
+        let key = Self::pair_key(a, b);
+        if self.or_pairs.insert(key) {
+            learned.or_pairs.push(key);
+        }
+    }
+
+    fn has_or_pair(&self, a: V, b: V) -> bool {
+        self.or_pairs.contains(&Self::pair_key(a, b))
+    }
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -148,6 +169,7 @@ struct Facts {
 struct Learned {
     bits: Vec<V>,
     compares: Vec<(u8, V, V)>,
+    or_pairs: Vec<(V, V)>,
 }
 
 fn mask(bits: u32) -> u64 {
@@ -452,6 +474,20 @@ impl Module {
         }
     }
 
+    fn bool_not(&self, v: V) -> Option<V> {
+        let V::Inst(xi) = v else { return None };
+        let Op::Bin(Bin::Xor, x, y) = self.insts[xi as usize].op else {
+            return None;
+        };
+        if self.int_k(y) == Some((1, 1)) {
+            Some(x)
+        } else if self.int_k(x) == Some((1, 1)) {
+            Some(y)
+        } else {
+            None
+        }
+    }
+
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
     /// follows from it for the values `v` was made of.
     fn learn(&self, v: V, holds: bool, facts: &mut Facts, learned: &mut Learned, depth: u32) {
@@ -471,9 +507,13 @@ impl Module {
                 self.learn(a, true, facts, learned, depth - 1);
                 self.learn(b, true, facts, learned, depth - 1);
             }
-            Op::Bin(Bin::Or, a, b) if !holds => {
-                self.learn(a, false, facts, learned, depth - 1);
-                self.learn(b, false, facts, learned, depth - 1);
+            Op::Bin(Bin::Or, a, b) => {
+                if holds {
+                    facts.record_or_pair(a, b, learned);
+                } else {
+                    self.learn(a, false, facts, learned, depth - 1);
+                    self.learn(b, false, facts, learned, depth - 1);
+                }
             }
             Op::Bin(Bin::Xor, a, b) => {
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
@@ -482,6 +522,31 @@ impl Module {
                     _ => return,
                 };
                 self.learn(x, holds != (k != 0), facts, learned, depth - 1);
+            }
+            Op::Select(c, t, f) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                let kt = self.int_k(t).map(|k| k.1);
+                let kf = self.int_k(f).map(|k| k.1);
+                if holds {
+                    if kt == Some(0) {
+                        self.learn(c, false, facts, learned, depth - 1);
+                        self.learn(f, true, facts, learned, depth - 1);
+                    } else if kf == Some(0) {
+                        self.learn(c, true, facts, learned, depth - 1);
+                        self.learn(t, true, facts, learned, depth - 1);
+                    } else if kt == Some(1) {
+                        facts.record_or_pair(c, f, learned);
+                    }
+                } else if kt == Some(1) {
+                    self.learn(c, false, facts, learned, depth - 1);
+                    self.learn(f, false, facts, learned, depth - 1);
+                } else if kf == Some(1) {
+                    self.learn(c, true, facts, learned, depth - 1);
+                    self.learn(t, false, facts, learned, depth - 1);
+                } else if kt == Some(0)
+                    && let Some(nf) = self.bool_not(f)
+                {
+                    facts.record_or_pair(c, nf, learned);
+                }
             }
             // The opposite comparison of the same operands.
             Op::Cmp(p, a, b) => {
@@ -492,6 +557,27 @@ impl Module {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Simplifies boolean/select expressions implied by dominated [`Facts`].
+    fn fold_with_facts(&self, facts: &Facts, i: u32, yes: V) -> Option<V> {
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Or, a, b) if facts.has_or_pair(a, b) => Some(yes),
+            Op::Select(c, t, f) => {
+                let V::Inst(fi) = f else { return None };
+                match self.insts[fi as usize].op {
+                    Op::Bin(Bin::And, p, q)
+                        if (p == t && facts.has_or_pair(c, q))
+                            || (q == t && facts.has_or_pair(c, p)) =>
+                    {
+                        Some(t)
+                    }
+                    Op::Select(c2, t2, _) if t2 == t && facts.has_or_pair(c, c2) => Some(t),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -872,20 +958,7 @@ impl Module {
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
                     (Bin::And | Bin::Or, _, _) if bits == 1 => {
-                        let neg_of = |v: V| -> Option<V> {
-                            let V::Inst(xi) = v else { return None };
-                            let Op::Bin(Bin::Xor, x, y) = self.insts[xi as usize].op else {
-                                return None;
-                            };
-                            if self.int_k(y) == Some((1, 1)) {
-                                Some(x)
-                            } else if self.int_k(x) == Some((1, 1)) {
-                                Some(y)
-                            } else {
-                                None
-                            }
-                        };
-                        if neg_of(a) == Some(b) || neg_of(b) == Some(a) {
+                        if self.bool_not(a) == Some(b) || self.bool_not(b) == Some(a) {
                             Some(self.bool(op == Bin::Or))
                         } else {
                             None
@@ -2096,6 +2169,9 @@ impl Module {
                     for k in learned.compares {
                         facts.compares.remove(&k);
                     }
+                    for pair in learned.or_pairs {
+                        facts.or_pairs.remove(&pair);
+                    }
                     continue;
                 }
             };
@@ -2165,6 +2241,13 @@ impl Module {
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                if passes & FACTS != 0
+                    && let Some(v) = self.fold_with_facts(&facts, i, yes)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -2683,10 +2766,13 @@ impl Module {
                     if !incoming.iter().all(|&(v, _)| is_u(v)) {
                         return false;
                     }
-                    let mut visited = vec![false; self.blocks.len()];
+                    let n_blocks = self.blocks.len();
+                    let mut visited = vec![false; n_blocks];
+                    let mut can_escape = vec![false; n_blocks];
+                    let mut region = Vec::new();
                     let mut stack = Vec::new();
                     for &(_, pred) in incoming {
-                        if pred >= self.blocks.len() || tree.idom[pred] == usize::MAX {
+                        if pred >= n_blocks || tree.idom[pred] == usize::MAX {
                             return false;
                         }
                         let stop = if Self::dominates(&tree.idom, b, pred) {
@@ -2694,16 +2780,16 @@ impl Module {
                         } else {
                             tree.idom[b]
                         };
-                        visited.fill(false);
+                        for &u in &region {
+                            visited[u] = false;
+                            can_escape[u] = false;
+                        }
+                        region.clear();
                         stack.clear();
                         stack.push(pred);
                         visited[pred] = true;
+                        region.push(pred);
                         while let Some(x) = stack.pop() {
-                            if let Some(Term::CondBr(c, _, _)) = self.blocks[x].term
-                                && !is_u(c)
-                            {
-                                return false;
-                            }
                             if x == stop {
                                 continue;
                             }
@@ -2713,8 +2799,46 @@ impl Module {
                             for &p in &tree.preds[x] {
                                 if !visited[p] {
                                     visited[p] = true;
+                                    region.push(p);
                                     stack.push(p);
                                 }
+                            }
+                        }
+                        let mut changed_esc = true;
+                        while changed_esc {
+                            changed_esc = false;
+                            for &u in &region {
+                                if u == pred || u == stop || can_escape[u] {
+                                    continue;
+                                }
+                                let escapes = successors(self.blocks[u].term).iter().any(|&s| {
+                                    !visited[s]
+                                        || (stop == b && s == stop)
+                                        || (s != pred && s != stop && can_escape[s])
+                                });
+                                if escapes {
+                                    can_escape[u] = true;
+                                    changed_esc = true;
+                                }
+                            }
+                        }
+                        for &x in &region {
+                            let Some(Term::CondBr(c, t, f)) = self.blocks[x].term else {
+                                continue;
+                            };
+                            if is_u(c) {
+                                continue;
+                            }
+                            if x == pred || x == stop {
+                                return false;
+                            }
+                            if !visited[t]
+                                || !visited[f]
+                                || (stop == b && (t == stop || f == stop))
+                                || can_escape[t]
+                                || can_escape[f]
+                            {
+                                return false;
                             }
                         }
                     }
@@ -6650,6 +6774,129 @@ mod tests {
                         "uniform helper-lane RLF select should fold away, found {name}"
                     );
                     assert_ne!(name, "dx.op.isHelperLane.i1", "isHelperLane guard should fold away");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_facts_and_or_pairs_collapse_exec_chains() {
+        let Kit {
+            mut m,
+            b: entry,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let kt = m.bool(true);
+        let kf = m.bool(false);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+
+        let guard = m.call(entry, reads, vec![k0, k1]);
+        let a = m.cmp(entry, pred::NE, guard, k0);
+        let b = m.cmp(entry, pred::NE, guard, k1);
+        let not_b = m.bin(entry, Bin::Xor, b, kt);
+        // !a || !b == false on false branch => both `a` and `b` hold.
+        let exit_cond = m.select(entry, a, not_b, kt);
+        let body = m.new_block();
+        let early = m.new_block();
+        m.terminate(entry, Term::CondBr(exit_cond, early, body));
+        m.terminate(early, Term::Ret);
+
+        let g2 = m.call(body, reads, vec![k1, k0]);
+        let p = m.cmp(body, pred::EQ, g2, k0);
+        let q = m.cmp(body, pred::EQ, g2, k1);
+        let not_q = m.bin(body, Bin::Xor, q, kt);
+        // !p && !q == false on false branch => `p || q` holds.
+        let pair_cond = m.select(body, p, kf, not_q);
+        let inner = m.new_block();
+        m.terminate(body, Term::CondBr(pair_cond, early, inner));
+
+        let x = m.call(inner, reads, vec![k2, k0]);
+        let flag = m.cmp(inner, pred::EQ, x, k2);
+        let and_inner = m.bin(inner, Bin::And, q, flag);
+        let sel_or = m.select(inner, p, flag, and_inner);
+        let exec_and = m.bin(inner, Bin::And, b, sel_or);
+        let exec_final = m.bin(inner, Bin::And, a, exec_and);
+        let out = m.select(inner, exec_final, x, k0);
+        let _w = m.call(inner, writes, vec![out, k0]);
+        m.terminate(inner, Term::Ret);
+
+        m.optimise(ALL);
+
+        let writes_arg = m.blocks[inner]
+            .body
+            .iter()
+            .rev()
+            .find_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(_, args) => Some(args[0]),
+                _ => None,
+            })
+            .unwrap();
+        let V::Inst(si) = writes_arg else { panic!("expected select") };
+        assert!(
+            matches!(m.insts[si as usize].op, Op::Select(c, t, f) if c == flag && t == x && f == k0),
+            "expected select and or-pair chain to collapse directly to `flag`"
+        );
+    }
+
+    #[test]
+    fn reconvergent_divergent_branch_in_loop_preserves_uniform_counter_phi() {
+        let Kit {
+            mut m,
+            b: entry,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+
+        let start = m.emit_dx_op(entry, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[k0]);
+        let limit = m.emit_dx_op(entry, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[k1]);
+        let hdr = m.new_block();
+        let body = m.new_block();
+        let arm_t = m.new_block();
+        let arm_f = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(hdr));
+
+        let idx = m.phi(hdr, i32t);
+        let rlf = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[idx]);
+        let helper = m.emit_dx_op(hdr, "isHelperLane.i1", Attr::ReadNone, i1t, 221, &[]);
+        let uni_idx = m.select(hdr, helper, idx, rlf);
+        let next = m.bin(hdr, Bin::Add, uni_idx, k1);
+        let more = m.cmp(hdr, pred::IULT, uni_idx, limit);
+        m.terminate(hdr, Term::CondBr(more, body, exit));
+
+        // Divergent if/else diamond inside loop that reconverges cleanly at `latch`.
+        let lane_val = m.call(body, reads, vec![uni_idx, k0]);
+        let div_cond = m.cmp(body, pred::EQ, lane_val, k0);
+        m.terminate(body, Term::CondBr(div_cond, arm_t, arm_f));
+        let _wt = m.call(arm_t, writes, vec![uni_idx, k0]);
+        m.terminate(arm_t, Term::Br(latch));
+        let _wf = m.call(arm_f, writes, vec![uni_idx, k1]);
+        m.terminate(arm_f, Term::Br(latch));
+        m.terminate(latch, Term::Br(hdr));
+
+        m.set_phi(idx, vec![(start, entry), (next, latch)]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+
+        for b in [entry, hdr, body, arm_t, arm_f, latch, exit] {
+            for &id in &m.blocks[b].body {
+                if let Op::Call(f, _) = &m.insts[id as usize].op {
+                    let name = &m.funcs[*f as usize].name;
+                    assert!(
+                        !name.starts_with("dx.op.waveReadLaneFirst"),
+                        "uniform loop counter Phi with reconvergent inner branch should fold {name}"
+                    );
                 }
             }
         }

@@ -207,7 +207,9 @@ impl Pending {
 
     fn is_async_geometry(&self) -> bool {
         !self.lasting()
-            && self.graphics.as_deref().is_some_and(GraphicsState::is_depth_tested_geometry)
+            && self.graphics.as_deref().is_some_and(|g| {
+                !HOLD.load(Ordering::Relaxed) || g.is_depth_tested_geometry()
+            })
     }
 
     /// Its shaders with the title's names for them, from their containers

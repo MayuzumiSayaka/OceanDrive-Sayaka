@@ -2147,6 +2147,7 @@ namespace OceanDrive
         readonly TextBox gameBox, streamlineBox, cacheBox, savesBox;
         readonly Label status;
         readonly SettingsPage settingsPage;
+        readonly ControlsPage controlsPage;
         readonly List<LauncherPage> pages = new List<LauncherPage>();
         readonly List<NavButton> navigation = new List<NavButton>();
         readonly Panel shellSidebar, shellFooter, sidebarRule, headerRule, footerRule;
@@ -2291,7 +2292,8 @@ namespace OceanDrive
             int navY = 86;
             string[] pageDefs = {
                 "play|MAIN|Play|\u25B6|Your game library, live hardware status, and quick launch.",
-                "graphics|CUSTOMIZE|Graphics & system|\u2699|Configure display, upscaling, input, and performance presets.",
+                "graphics|CUSTOMIZE|Graphics & system|\u2699|Configure display, upscaling, HUD, and performance presets.",
+                "controls|CUSTOMIZE|Controls|\u2328|Test your controller, keyboard & mouse, and customize keybindings.",
                 "trainer|CUSTOMIZE|Trainer|\u26A1|Kerosene Mod Menu & Trainer (ACDevkit) \u2014 F7 in-game.",
                 "files|SYSTEM|Files|\u25A3|Manage your game folder, Streamline, cache, and shortcuts.",
                 "updates|SYSTEM|Updates|\u21BB|Check for signed launcher and runtime releases.",
@@ -2354,24 +2356,12 @@ namespace OceanDrive
             sidebar.Controls.Add(toolsLabel);
             int toolY = navY + 42;
 
-            SidebarActionButton controls = new SidebarActionButton
-            {
-                Text = "Keyboard & mouse",
-                Glyph = "\u2328",
-                AccentColor = Theme.Cyan,
-                Location = new Point(18, toolY),
-                Size = new Size(212, 34),
-                AccessibleName = "Keyboard and mouse"
-            };
-            controls.Click += delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); };
-            sidebar.Controls.Add(controls);
-
             SidebarActionButton uploadLogs = new SidebarActionButton
             {
                 Text = "Upload logs",
                 Glyph = "\u2191",
                 AccentColor = Theme.Good,
-                Location = new Point(18, toolY + 40),
+                Location = new Point(18, toolY),
                 Size = new Size(212, 34),
                 AccessibleName = "Upload logs"
             };
@@ -2383,7 +2373,7 @@ namespace OceanDrive
                 Text = "Credits",
                 Glyph = "\u2605",
                 AccentColor = Theme.Gold,
-                Location = new Point(18, toolY + 80),
+                Location = new Point(18, toolY + 40),
                 Size = new Size(212, 34),
                 AccessibleName = "Credits"
             };
@@ -2395,7 +2385,7 @@ namespace OceanDrive
                 Text = "Follow SpaYco on X",
                 Glyph = "X",
                 AccentColor = Theme.Accent,
-                Location = new Point(18, toolY + 120),
+                Location = new Point(18, toolY + 80),
                 Size = new Size(212, 34),
                 AccessibleName = "Follow SpaYco on X"
             };
@@ -2407,7 +2397,7 @@ namespace OceanDrive
                 Text = "Stop Killing Games",
                 Logo = Draw.LoadResourceImage("OceanDrive.StopKillingGamesLogo"),
                 AccentColor = Theme.Gold,
-                Location = new Point(18, toolY + 162),
+                Location = new Point(18, toolY + 122),
                 Size = new Size(212, 62),
                 AccessibleName = "Visit Stop Killing Games"
             };
@@ -2467,10 +2457,10 @@ namespace OceanDrive
             setupHeading.Location = new Point(22, 18); setupCard.Controls.Add(setupHeading);
             Button tuneButton = Theme.Button("Tune graphics", false);
             tuneButton.Location = new Point(590, 12); tuneButton.Size = new Size(130, 28);
-            tuneButton.Click += delegate { SelectPage(1); }; setupCard.Controls.Add(tuneButton);
+            tuneButton.Click += delegate { SelectPageByKey("graphics"); }; setupCard.Controls.Add(tuneButton);
             Button openTrainerButton = Theme.Button("Open trainer", false);
             openTrainerButton.Location = new Point(728, 12); openTrainerButton.Size = new Size(130, 28);
-            openTrainerButton.Click += delegate { SelectPage(2); }; setupCard.Controls.Add(openTrainerButton);
+            openTrainerButton.Click += delegate { SelectPageByKey("trainer"); }; setupCard.Controls.Add(openTrainerButton);
 
             badgeRes = new PillBadge { Location = new Point(22, 52), Size = new Size(270, 54) };
             badgeUpscaler = new PillBadge { Location = new Point(305, 52), Size = new Size(270, 54) };
@@ -2493,12 +2483,15 @@ namespace OceanDrive
                 if (Recommended.Ask(this, store, card, false)) { settingsPage.Fill(); ShowPaths(); status.Text = "Recommended settings applied."; }
             };
 
-            // Page 2: Trainer Hub
-            trainerHub = new TrainerPage(store, pages[2].Content);
+            // Page 2: Controls Hub
+            controlsPage = new ControlsPage(this, pages[2].Content);
+
+            // Page 3: Trainer Hub
+            trainerHub = new TrainerPage(store, pages[3].Content);
             trainerHub.Changed += delegate { RefreshDashboard(); };
 
-            // Page 3: Files
-            Panel filesPage = pages[3].Content;
+            // Page 4: Files
+            Panel filesPage = pages[4].Content;
             GamingCard pathsCard = new GamingCard { Location = new Point(0, 4), Size = new Size(880, 434), AccentStripe = Theme.Cyan, TopStripe = true };
             Label pathsHead = Theme.Label("STORAGE & DIRECTORIES", Theme.Kicker, Theme.Cyan);
             pathsHead.Location = new Point(22, 16); pathsCard.Controls.Add(pathsHead);
@@ -2558,8 +2551,8 @@ namespace OceanDrive
             filesPage.Controls.Add(actionsCard);
             filesPage.AutoScrollMinSize = new Size(0, actionsCard.Bottom + 16);
 
-            // Page 4: Updates
-            Panel updatesPage = pages[4].Content;
+            // Page 5: Updates
+            Panel updatesPage = pages[5].Content;
             GamingCard updateCard = new GamingCard { Location = new Point(0, 4), Size = new Size(880, 338), AccentStripe = Theme.Accent, TopStripe = true };
             Label updateHead = Theme.Label("RELEASE STATUS", Theme.Kicker, Theme.Accent);
             updateHead.Location = new Point(22, 16); updateCard.Controls.Add(updateHead);
@@ -2607,8 +2600,8 @@ namespace OceanDrive
             updatesPage.Controls.Add(feedCard);
             updatesPage.AutoScrollMinSize = new Size(0, feedCard.Bottom + 16);
 
-            // Page 5: Changelog
-            BuildChangelog(pages[5].Content);
+            // Page 6: Changelog
+            BuildChangelog(pages[6].Content);
 
             // Bottom Play Dock
             Panel footer = new Panel { BackColor = Theme.Surface, Location = new Point(249, 728), Size = new Size(991, 92) };
@@ -2630,7 +2623,8 @@ namespace OceanDrive
             {
                 settingsPage.SaveExtra();
                 if (installingUpdate) { e.Cancel = true; status.Text = "Please wait for the update operation to finish."; }
-                else if (game != null && !quitting) { e.Cancel = true; Hide(); }
+                else if (game != null && !quitting) { e.Cancel = true; controlsPage.SetActive(false); Hide(); }
+                else { controlsPage.StopPolling(); }
             };
             ShowPaths();
             settingsPage.Fill();
@@ -2727,6 +2721,14 @@ namespace OceanDrive
             page.AutoScrollMinSize = new Size(0, y + 12);
         }
 
+        void SelectPageByKey(string key)
+        {
+            for (int i = 0; i < pages.Count; i++)
+            {
+                if (pages[i].Key == key) { SelectPage(i); return; }
+            }
+        }
+
         void SelectPage(int selected)
         {
             for (int i = 0; i < pages.Count; i++)
@@ -2739,6 +2741,7 @@ namespace OceanDrive
             pageTitle.Text = pages[selected].Title;
             pageSubtitle.Text = pages[selected].Subtitle;
             AcceptButton = pages[selected].Key == "updates" ? (IButtonControl)checkUpdates : playButton;
+            if (controlsPage != null) controlsPage.SetActive(pages[selected].Key == "controls");
         }
 
         void RefreshDashboard()

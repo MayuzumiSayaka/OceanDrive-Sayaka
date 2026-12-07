@@ -25,7 +25,7 @@ if ($ReleaseVersion) {
     $versionArgs = @('-define:AUTOMATED_RELEASE')
     $versionSources = @($versionFile)
 }
-& $csc @resources @versionArgs "-win32icon:$(Join-Path $repo 'launcher\OceanDrive.ico')" -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Web.Extensions.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll (Join-Path $repo 'launcher\Launcher.cs') (Join-Path $repo 'launcher\Shell.cs') (Join-Path $repo 'launcher\SettingsPage.cs') (Join-Path $repo 'launcher\Kerosene.cs') (Join-Path $repo 'launcher\TrainerPage.cs') (Join-Path $repo 'launcher\Updates.cs') (Join-Path $repo 'launcher\Support.cs') @versionSources
+& $csc @resources @versionArgs "-win32icon:$(Join-Path $repo 'launcher\OceanDrive.ico')" -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Web.Extensions.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll (Join-Path $repo 'launcher\Launcher.cs') (Join-Path $repo 'launcher\Shell.cs') (Join-Path $repo 'launcher\SettingsPage.cs') (Join-Path $repo 'launcher\ControlsPage.cs') (Join-Path $repo 'launcher\Kerosene.cs') (Join-Path $repo 'launcher\TrainerPage.cs') (Join-Path $repo 'launcher\Updates.cs') (Join-Path $repo 'launcher\Support.cs') @versionSources
 if ($LASTEXITCODE -ne 0) { throw 'The launcher did not compile.' }
 "Built $exe"
 if ($Package) {

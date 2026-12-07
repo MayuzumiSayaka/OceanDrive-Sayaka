@@ -211,8 +211,14 @@ impl Pending {
             .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
     }
 
-    fn should_wait_sync(&self, frame: u64, wait_all: bool) -> bool {
-        should_wait_sync(self.computes(), self.lasting(), frame, wait_all)
+    /// A geometry-like pipeline that draws against depth (not a compute
+    /// stage, not a lasting pass): compiled asynchronously in the background
+    /// instead of stalling the draw thread. Non-depth passes (post-process,
+    /// color grading, sky/lighting) wait synchronously so their targets are
+    /// never left unrendered.
+    fn is_async_geometry(&self) -> bool {
+        !self.lasting()
+            && self.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry)
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -334,7 +340,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if waits_for_all() {
-            if p.should_wait_sync(frame, wait_all_graphics()) {
+            if should_wait_sync(p.is_async_geometry(), wait_all_graphics()) {
                 wait_for(p, frame);
             }
         } else {
@@ -349,8 +355,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 
 /// Whether synchronous pipeline waits should block on a draw/dispatch
 /// before background workers finish building it.
-fn should_wait_sync(computes: bool, lasting: bool, frame: u64, wait_all: bool) -> bool {
-    computes || lasting || frame == 0 || wait_all
+fn should_wait_sync(is_async_geometry: bool, wait_all: bool) -> bool {
+    !is_async_geometry || wait_all
 }
 
 fn wait_all_graphics() -> bool {
@@ -1309,16 +1315,14 @@ mod tests {
     use super::should_wait_sync;
 
     #[test]
-    fn non_lasting_graphics_compile_async_after_frame_zero() {
-        assert!(!should_wait_sync(false, false, 1, false));
-        assert!(!should_wait_sync(false, false, 120, false));
+    fn async_geometry_skips_sync_wait_unless_forced() {
+        assert!(!should_wait_sync(true, false));
+        assert!(should_wait_sync(true, true));
     }
 
     #[test]
-    fn frame_zero_compute_lasting_and_override_wait_sync() {
-        assert!(should_wait_sync(false, false, 0, false));
-        assert!(should_wait_sync(true, false, 10, false));
-        assert!(should_wait_sync(false, true, 10, false));
-        assert!(should_wait_sync(false, false, 10, true));
+    fn non_async_passes_including_no_depth_and_lasting_wait_sync() {
+        assert!(should_wait_sync(false, false));
+        assert!(should_wait_sync(false, true));
     }
 }

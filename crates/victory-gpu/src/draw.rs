@@ -454,8 +454,11 @@ struct BoundKey {
     refresh: (u64, u64),
     textures: u64,
     stage_seq: u64,
+    ended: u64,
     opened: u64,
     list_bind: u64,
+    frame: u64,
+    quad_bits: u32,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2132,8 +2135,11 @@ impl State {
             refresh: list.refresh_key(),
             textures: list.texture_writes(),
             stage_seq: crate::descriptor::stage::seq(),
+            ended: crate::descriptor::ended_count(),
             opened: crate::bufobj::opened(),
             list_bind: list.bind_epoch(),
+            frame: crate::frame::current(),
+            quad_bits: self.quad_bits,
         }
     }
 
@@ -2212,6 +2218,7 @@ impl State {
     /// next pipeline set. (The order of the four is inferred from the
     /// hardware's layout of these masks, not read in code.)
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
+        self.invalidate_bind(false);
         self.quad_mask = Some(mask);
         self.quad_classed = None;
         #[cfg(feature = "diagnostics")]
@@ -6428,8 +6435,7 @@ impl State {
             let checked = false;
             // (A clamp or a check bound its own compute pipeline and root.)
             if !unclamped || checked {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+                self.host_compute_lost();
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
@@ -7185,8 +7191,11 @@ mod tests {
             refresh: (1, 0),
             textures: 0,
             stage_seq: 0,
+            ended: 0,
             opened: 0,
             list_bind: 0,
+            frame: 0,
+            quad_bits: 0,
         };
 
         state.last_bound = Some(dummy);
@@ -7204,9 +7213,14 @@ mod tests {
         assert_eq!(state.bind_gen[0], 2);
 
         state.last_bound = Some(dummy);
+        state.set_quad_mask(0);
+        assert!(state.last_bound.is_none());
+        assert_eq!(state.bind_gen[0], 3);
+
+        state.last_bound = Some(dummy);
         state.upload_block(0x3000, 256);
         assert!(state.last_bound.is_none());
-        assert_eq!(state.bind_gen, [3, 2]);
+        assert_eq!(state.bind_gen, [4, 2]);
 
         state.last_bound = Some(dummy);
         state.host_compute_lost();

@@ -2354,20 +2354,65 @@ namespace OceanDrive
             sidebar.Controls.Add(toolsLabel);
             int toolY = navY + 42;
 
-            Button controls = Theme.Button("Keyboard & mouse", false);
-            controls.Location = new Point(18, toolY); controls.Size = new Size(212, 34);
+            SidebarActionButton controls = new SidebarActionButton
+            {
+                Text = "Keyboard & mouse",
+                Glyph = "\u2328",
+                AccentColor = Theme.Cyan,
+                Location = new Point(18, toolY),
+                Size = new Size(212, 34),
+                AccessibleName = "Keyboard and mouse"
+            };
             controls.Click += delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); };
             sidebar.Controls.Add(controls);
-            Button uploadLogs = Theme.Button("Upload logs", false);
-            uploadLogs.Location = new Point(18, toolY + 40); uploadLogs.Size = new Size(212, 34);
+
+            SidebarActionButton uploadLogs = new SidebarActionButton
+            {
+                Text = "Upload logs",
+                Glyph = "\u2191",
+                AccentColor = Theme.Good,
+                Location = new Point(18, toolY + 40),
+                Size = new Size(212, 34),
+                AccessibleName = "Upload logs"
+            };
             uploadLogs.Click += delegate { using (UploadLogsForm f = new UploadLogsForm(store, card)) f.ShowDialog(this); };
             sidebar.Controls.Add(uploadLogs);
-            Button creditsButton = Theme.Button("Credits", false);
-            creditsButton.Location = new Point(18, toolY + 80); creditsButton.Size = new Size(212, 34);
-            creditsButton.Click += delegate { ShowCredits(); }; sidebar.Controls.Add(creditsButton);
-            Button follow = Theme.Button("Follow SpaYco on X", false);
-            follow.Location = new Point(18, toolY + 120); follow.Size = new Size(212, 34);
-            follow.Click += delegate { Process.Start("https://x.com/SpaYco"); }; sidebar.Controls.Add(follow);
+
+            SidebarActionButton creditsButton = new SidebarActionButton
+            {
+                Text = "Credits",
+                Glyph = "\u2605",
+                AccentColor = Theme.Gold,
+                Location = new Point(18, toolY + 80),
+                Size = new Size(212, 34),
+                AccessibleName = "Credits"
+            };
+            creditsButton.Click += delegate { ShowCredits(); };
+            sidebar.Controls.Add(creditsButton);
+
+            SidebarActionButton follow = new SidebarActionButton
+            {
+                Text = "Follow SpaYco on X",
+                Glyph = "X",
+                AccentColor = Theme.Accent,
+                Location = new Point(18, toolY + 120),
+                Size = new Size(212, 34),
+                AccessibleName = "Follow SpaYco on X"
+            };
+            follow.Click += delegate { Process.Start("https://x.com/SpaYco"); };
+            sidebar.Controls.Add(follow);
+
+            LogoLinkCard stopKillingGames = new LogoLinkCard
+            {
+                Text = "Stop Killing Games",
+                Logo = Draw.LoadResourceImage("OceanDrive.StopKillingGamesLogo"),
+                AccentColor = Theme.Gold,
+                Location = new Point(18, toolY + 162),
+                Size = new Size(212, 62),
+                AccessibleName = "Visit Stop Killing Games"
+            };
+            stopKillingGames.Click += delegate { Process.Start("https://www.stopkillinggames.com/"); };
+            sidebar.Controls.Add(stopKillingGames);
             Label version = Theme.Label("Ocean Drive v" + Updates.Version, Theme.Small, Theme.Muted);
             version.Location = new Point(22, 778); sidebar.Controls.Add(version);
             Controls.Add(sidebar);

@@ -3,12 +3,32 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
+using System.Reflection;
 using System.Windows.Forms;
 
 namespace OceanDrive
 {
     static class Draw
     {
+        public static Image LoadResourceImage(string name)
+        {
+            try
+            {
+                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+                {
+                    if (stream == null) return null;
+                    MemoryStream copy = new MemoryStream();
+                    stream.CopyTo(copy);
+                    copy.Position = 0;
+                    return Image.FromStream(copy);
+                }
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
         public static GraphicsPath RoundRect(Rectangle bounds, int radius)
         {
             GraphicsPath path = new GraphicsPath();
@@ -624,6 +644,187 @@ namespace OceanDrive
                 Rectangle subRect = new Rectangle(14, Height / 2 + 4, Width - 28, Height / 2 - 8);
                 TextRenderer.DrawText(g, sublabel, Theme.Kicker, subRect, Color.FromArgb(220, 18, 12, 22),
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
+            }
+        }
+    }
+
+    class SidebarActionButton : Control
+    {
+        bool hovered;
+        bool pressed;
+        string glyph = "";
+        Color accent = Theme.Cyan;
+
+        public SidebarActionButton()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Cursor = Cursors.Hand;
+            Font = Scaling.Font("Segoe UI Semibold", 9.2f);
+            TabStop = true;
+            Size = new Size(212, 34);
+        }
+
+        public string Glyph
+        {
+            get { return glyph; }
+            set { glyph = value ?? ""; Invalidate(); }
+        }
+
+        public Color AccentColor
+        {
+            get { return accent; }
+            set { accent = value; Invalidate(); }
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hovered = false; pressed = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { pressed = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { pressed = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Color bg = Parent != null ? Parent.BackColor : Theme.Surface;
+            using (SolidBrush b = new SolidBrush(bg))
+                e.Graphics.FillRectangle(b, ClientRectangle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+
+            Color fillTop = pressed ? Color.FromArgb(46, accent) : hovered ? Color.FromArgb(32, accent) : Theme.Panel;
+            Color fillBot = pressed ? Theme.Panel : hovered ? Theme.SurfaceAlt : Color.FromArgb(21, 20, 32);
+            using (LinearGradientBrush fill = new LinearGradientBrush(rect, fillTop, fillBot, 0f))
+                Draw.FillRoundRect(g, fill, rect, 7);
+
+            Color borderCol = hovered || Focused ? Color.FromArgb(165, accent) : Theme.Border;
+            using (Pen border = new Pen(borderCol, 1f))
+                Draw.DrawRoundRect(g, border, rect, 7);
+
+            if (hovered)
+            {
+                Rectangle bar = new Rectangle(2, 7, 3, Math.Max(8, Height - 14));
+                using (SolidBrush bb = new SolidBrush(accent))
+                    Draw.FillRoundRect(g, bb, bar, 2);
+            }
+
+            int chipSize = Math.Max(18, Height - 12);
+            Rectangle chip = new Rectangle(9, (Height - chipSize) / 2, chipSize, chipSize);
+            using (SolidBrush cb = new SolidBrush(Color.FromArgb(hovered ? 56 : 34, accent)))
+                Draw.FillRoundRect(g, cb, chip, 5);
+            TextRenderer.DrawText(g, glyph, Theme.Small, chip, accent,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+            Rectangle textRect = new Rectangle(chip.Right + 9, 0, Math.Max(20, Width - chip.Right - 28), Height);
+            TextRenderer.DrawText(g, Text, Font, textRect, hovered ? Theme.Text : Theme.Dim,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            Rectangle chevRect = new Rectangle(Width - 22, 0, 14, Height);
+            TextRenderer.DrawText(g, "\u203A", Scaling.Font("Segoe UI Semibold", 11f), chevRect,
+                hovered ? accent : Theme.Muted,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    class LogoLinkCard : Control
+    {
+        bool hovered;
+        bool pressed;
+        Image logo;
+        Color accent = Theme.Accent;
+
+        public LogoLinkCard()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            Size = new Size(212, 62);
+        }
+
+        public Image Logo
+        {
+            get { return logo; }
+            set { logo = value; Invalidate(); }
+        }
+
+        public Color AccentColor
+        {
+            get { return accent; }
+            set { accent = value; Invalidate(); }
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hovered = false; pressed = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { pressed = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { pressed = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Color bg = Parent != null ? Parent.BackColor : Theme.Surface;
+            using (SolidBrush b = new SolidBrush(bg))
+                e.Graphics.FillRectangle(b, ClientRectangle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+
+            Color top = pressed ? Color.FromArgb(52, accent) : hovered ? Color.FromArgb(34, accent) : Theme.Panel;
+            Color bot = pressed ? Theme.Panel : hovered ? Theme.SurfaceAlt : Color.FromArgb(20, 19, 30);
+            using (LinearGradientBrush fill = new LinearGradientBrush(rect, top, bot, 15f))
+                Draw.FillRoundRect(g, fill, rect, 8);
+
+            using (Pen border = new Pen(hovered || Focused ? Color.FromArgb(180, accent) : Theme.Border, 1f))
+                Draw.DrawRoundRect(g, border, rect, 8);
+
+            if (logo != null)
+            {
+                int padX = 16;
+                int padY = 8;
+                int availW = Math.Max(16, Width - padX * 2);
+                int availH = Math.Max(16, Height - padY * 2);
+                float ratio = Math.Min((float)availW / logo.Width, (float)availH / logo.Height);
+                int dw = Math.Max(1, (int)Math.Round(logo.Width * ratio));
+                int dh = Math.Max(1, (int)Math.Round(logo.Height * ratio));
+                int dx = (Width - dw) / 2;
+                int dy = (Height - dh) / 2;
+                g.DrawImage(logo, dx, dy, dw, dh);
+            }
+            else if (Text.Length > 0)
+            {
+                TextRenderer.DrawText(g, Text, Theme.Small, rect, Theme.Text,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
         }
     }

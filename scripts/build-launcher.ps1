@@ -12,7 +12,8 @@ $resources = @(
     "-resource:$(Join-Path $repo 'launcher\defaults.txt'),OceanDrive.DefaultSettings",
     "-resource:$(Join-Path $repo 'CREDITS.txt'),OceanDrive.Credits",
     "-resource:$(Join-Path $repo 'launcher\update-public-key.txt'),OceanDrive.UpdatePublicKey",
-    "-resource:$(Join-Path $repo 'launcher\KeroseneLogo.png'),OceanDrive.KeroseneLogo"
+    "-resource:$(Join-Path $repo 'launcher\KeroseneLogo.png'),OceanDrive.KeroseneLogo",
+    "-resource:$(Join-Path $repo 'launcher\StopKillingGamesLogo.png'),OceanDrive.StopKillingGamesLogo"
 )
 $versionArgs = @()
 $versionSources = @()

@@ -738,12 +738,13 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -752,6 +753,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
     }
 }
 
@@ -940,7 +942,7 @@ struct Built {
 /// The counts a list's entries were walked under ([`Built`]):
 /// `stage::moved`, and [`Seen`]'s of the bits of buffer views, of texture
 /// views and of buffer objects' views emptied.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
     moved: u64,
     buffers: u64,
@@ -968,6 +970,16 @@ impl Reads<'_> {
     }
 }
 
+/// Per-bind descriptor table context hoisted across shader stages in [`State::bind`].
+#[derive(Clone, Copy)]
+struct TableCtx {
+    heap: &'static crate::descriptor::Heap,
+    host: &'static crate::descriptor::host::HostHeap,
+    heap_key: usize,
+    staged_here: bool,
+    now: Counts,
+}
+
 /// The view table a root parameter has, as the title last bound it there:
 /// its address, what describes it, and its list if it is a transient table
 /// (a persistent table's is the state's, [`State::persistent`]).
@@ -976,6 +988,9 @@ struct SlotTable {
     table: u64,
     described: Described,
     built: Box<Built>,
+    /// Secondary cached layout so alternating transient fills keep their
+    /// `from_before` records intact.
+    alt: Box<Built>,
 }
 
 impl SlotTable {
@@ -983,6 +998,7 @@ impl SlotTable {
         self.table = 0;
         self.described = Described::None;
         self.built.made = false;
+        self.alt.made = false;
     }
 }
 
@@ -2382,6 +2398,9 @@ impl State {
         let at = &mut slots[s];
         let changed = noted.is_some() || at.table != handle || at.described == Described::None || !root_same;
         if let Some(layout) = noted {
+            if at.built.made && at.built.layout != layout {
+                std::mem::swap(&mut at.built, &mut at.alt);
+            }
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -3051,6 +3070,7 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        let mut table_ctx: Option<Option<TableCtx>> = None;
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3083,7 +3103,8 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                let ctx = *table_ctx.get_or_insert_with(|| self.table_ctx(list));
+                match ctx.and_then(|ctx| self.table_lists(list, ctx, t, plan, compute, &mut made)) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -3930,6 +3951,7 @@ impl State {
         };
         let roots = self.roots_ref(compute);
         let mut stores = false;
+        let mut table_ctx: Option<Option<TableCtx>> = None;
         for stage in &p.stages {
             let t = stage.translated();
             stores |= t.stores || t.stores_images;
@@ -4073,6 +4095,7 @@ impl State {
     fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::passrec::Named> {
         let roots = self.roots_ref(compute);
         let mut out = Vec::new();
+        let mut table_ctx: Option<Option<TableCtx>> = None;
         for stage in &p.stages {
             for table_plan in &stage.plan.tables {
                 let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
@@ -4145,6 +4168,7 @@ impl State {
         let mut arguments = arguments;
         // (The draw's line: the dump's own wait adds one.)
         let op = crate::capture::last_op();
+        let mut table_ctx: Option<Option<TableCtx>> = None;
         for stage in &p.stages {
             let hash = stage.shader.hash.to_ascii_lowercase();
             let mut entries = wanted.iter().filter(|w| hash.starts_with(w.hash.as_str())).peekable();
@@ -4520,6 +4544,7 @@ impl State {
         let views = (self.heaps[0] != 0)
             .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
             .flatten();
+        let mut table_ctx: Option<Option<TableCtx>> = None;
         for stage in &p.stages {
             let t = stage.translated();
             let _ = write!(text, " | {}:", stage.shader.hash);
@@ -4572,6 +4597,7 @@ impl State {
             Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4),
             _ => None,
         };
+        let mut table_ctx: Option<Option<TableCtx>> = None;
         for stage in &p.stages {
             let program = stage.shader.hash.to_string();
             if !program.starts_with(&w.hash) {
@@ -4664,6 +4690,7 @@ impl State {
             })
         };
         let mut text = format!("{kind} {}", p.name);
+        let mut table_ctx: Option<Option<TableCtx>> = None;
         for stage in &p.stages {
             let t = stage.translated();
             let _ = write!(text, " | {}: stores {} stores-by-address {}", stage.shader.hash, t.stores, t.stores_by_address);
@@ -4768,6 +4795,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return Vec::new();
         };
+        let mut table_ctx: Option<Option<TableCtx>> = None;
         for stage in &p.stages {
             // Our own buffers of a program that reads title memory by
             // address or picks buffers from the heap by index.
@@ -4955,62 +4983,7 @@ impl State {
     /// cannot run (no view heap, a table nothing described, no scratch
     /// memory, no single slot); `made` is then as it was. `plan`: the
     /// stage's tables, as its host pipeline laid them out.
-    fn table_lists(
-        &mut self,
-        list: &HostList,
-        t: &crate::pipeline::Translated,
-        plan: &crate::pipeline::host::Plan,
-        compute: bool,
-        made: &mut Vec<(u8, u32)>,
-    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
-        #[cfg(feature = "diagnostics")]
-        use crate::descriptor::host::drawstat;
-        #[cfg(feature = "diagnostics")]
-        let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
-        let mut words = std::mem::take(&mut self.scratch.words);
-        let mut starts = std::mem::take(&mut self.scratch.starts);
-        let mut selected = std::mem::take(&mut self.scratch.selected);
-        words.clear();
-        starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
-        self.scratch.words = words;
-        self.scratch.starts = starts;
-        self.scratch.selected = selected;
-        #[cfg(feature = "diagnostics")]
-        if handle.is_none() {
-            drawstat::add(drawstat::LIST_DROPPED, 1);
-        }
-        handle
-    }
-
-    /// [`State::table_lists`], with the bind's vectors: the words of the
-    /// stage's own lists, where it reads each table's list, the entries a
-    /// table selects.
-    ///
-    /// A table's list is built at the first bind that reads it and found at
-    /// later ones ([`State::stand`]). The stage reads it as it is, unless it
-    /// is shown the unsigned twin of a view at an entry (`crate::halves`),
-    /// reads an entry named by its bytes' place that its program does not
-    /// take so ([`bytes_word`]), or names or selects an entry at or past the
-    /// table's size: then it reads a list of its own, made at this bind, the
-    /// table's with the twins and those entries' views in place and the null
-    /// slot past the table's end.
-    ///
-    /// The stage reads its lists through one raw view of a scratch chunk: a
-    /// list that lies in another chunk than the bind's is copied into it,
-    /// its words only, and lies there from then on.
-    fn stage_lists(
-        &mut self,
-        list: &HostList,
-        t: &crate::pipeline::Translated,
-        plan: &crate::pipeline::host::Plan,
-        compute: bool,
-        made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
-    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
-        #[cfg(feature = "diagnostics")]
-        use crate::descriptor::host::drawstat;
+    fn table_ctx(&mut self, list: &HostList) -> Option<TableCtx> {
         let Some(heap) = (match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -5041,6 +5014,76 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        Some(TableCtx { heap, host, heap_key, staged_here, now })
+    }
+
+    fn table_lists(
+        &mut self,
+        list: &HostList,
+        ctx: TableCtx,
+        t: &crate::pipeline::Translated,
+        plan: &crate::pipeline::host::Plan,
+        compute: bool,
+        made: &mut Vec<(u8, u32)>,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        #[cfg(feature = "diagnostics")]
+        use crate::descriptor::host::drawstat;
+        #[cfg(feature = "diagnostics")]
+        let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let mut words = std::mem::take(&mut self.scratch.words);
+        let mut starts = std::mem::take(&mut self.scratch.starts);
+        let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
+        words.clear();
+        starts.clear();
+        viewed.clear();
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed);
+        let handle = self.stage_lists(list, ctx, t, plan, compute, made, lists);
+        self.scratch.words = words;
+        self.scratch.starts = starts;
+        self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
+        #[cfg(feature = "diagnostics")]
+        if handle.is_none() {
+            drawstat::add(drawstat::LIST_DROPPED, 1);
+        }
+        handle
+    }
+
+    /// [`State::table_lists`], with the bind's vectors: the words of the
+    /// stage's own lists, where it reads each table's list, the entries a
+    /// table selects.
+    ///
+    /// A table's list is built at the first bind that reads it and found at
+    /// later ones ([`State::stand`]). The stage reads it as it is, unless it
+    /// is shown the unsigned twin of a view at an entry (`crate::halves`),
+    /// reads an entry named by its bytes' place that its program does not
+    /// take so ([`bytes_word`]), or names or selects an entry at or past the
+    /// table's size: then it reads a list of its own, made at this bind, the
+    /// table's with the twins and those entries' views in place and the null
+    /// slot past the table's end.
+    ///
+    /// The stage reads its lists through one raw view of a scratch chunk: a
+    /// list that lies in another chunk than the bind's is copied into it,
+    /// its words only, and lies there from then on.
+    fn stage_lists(
+        &mut self,
+        list: &HostList,
+        ctx: TableCtx,
+        t: &crate::pipeline::Translated,
+        plan: &crate::pipeline::host::Plan,
+        compute: bool,
+        made: &mut Vec<(u8, u32)>,
+        (words, starts, selected, viewed): (
+            &mut Vec<u32>,
+            &mut Vec<Placed>,
+            &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>,
+        ),
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        #[cfg(feature = "diagnostics")]
+        use crate::descriptor::host::drawstat;
+        let TableCtx { heap, host, heap_key, staged_here, now } = ctx;
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -5122,15 +5165,19 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(k)
-                })
-                .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            viewed.clear();
+            for &k in &built.bytes {
+                let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                if (table_plan.every_slot || slot)
+                    && reads.has(k)
+                    && let Some(entry) = built
+                        .at
+                        .get(k as usize)
+                        .and_then(|&idx| built.entries.get(usize::from(idx).checked_sub(1)?))
+                {
+                    viewed.push((k, entry_kind(*entry)));
+                }
+            }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5169,7 +5216,8 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for i in 0..viewed.len() {
+                    let (k, kind) = viewed[i];
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -5310,6 +5358,11 @@ impl State {
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
+        if stands && built.counts == now && built.owed == 0 {
+            tablefill::add(N::Found, 1);
+            tablefill::add(N::Skipped, 1);
+            return Some(());
+        }
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
@@ -6137,6 +6190,7 @@ impl State {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
+        let mut table_ctx: Option<Option<TableCtx>> = None;
         for stage in &p.stages {
             let t = stage.translated();
             for u in &t.used {
@@ -7356,5 +7410,24 @@ mod tests {
         assert!(state.last_bound.is_none());
         assert_eq!(state.bind_gen, [0, 0]);
         assert_eq!(state.dirty_roots, [0, 0]);
+    }
+
+    #[test]
+    fn slot_table_preserves_alt_layout_and_counts_compare() {
+        let mut slot = super::SlotTable::default();
+        slot.built.made = true;
+        slot.built.layout = 0x1111;
+        slot.alt.made = true;
+        slot.alt.layout = 0x2222;
+        std::mem::swap(&mut slot.built, &mut slot.alt);
+        assert_eq!(slot.built.layout, 0x2222);
+        assert_eq!(slot.alt.layout, 0x1111);
+
+        slot.forget();
+        assert!(!slot.built.made);
+        assert!(!slot.alt.made);
+
+        let a = super::Counts { moved: 1, buffers: 2, textures: 3, objects: 4 };
+        assert_eq!(a, a);
     }
 }

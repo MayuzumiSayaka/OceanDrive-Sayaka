@@ -343,29 +343,24 @@ namespace OceanDrive
                 Draw.DrawRoundRect(g, border, rect, 12);
 
             int pad = 26;
-            // Top badge row: BUILD pill + Status pill
+            // Top badge row: version pill + readiness pill
             int bx = pad;
-            int by = 22;
-            bx = DrawChip(g, bx, by, "VICTORY ENGINE", Theme.Cyan) + 8;
+            int by = 26;
             if (versionText.Length > 0)
                 bx = DrawChip(g, bx, by, "v" + versionText, Theme.Gold) + 8;
             if (statusTag.Length > 0)
                 DrawChip(g, bx, by, statusTag, statusColor);
 
-            // Title & tagline
-            Font titleFont = Scaling.Font("Bahnschrift", 30f, FontStyle.Bold);
-            Rectangle titleRect = new Rectangle(pad, 52, Width - pad * 2, 52);
+            // Title
+            Font titleFont = Scaling.Font("Bahnschrift", 32f, FontStyle.Bold);
+            Rectangle titleRect = new Rectangle(pad, 62, Width - pad * 2, 58);
             TextRenderer.DrawText(g, "OCEAN DRIVE", titleFont, titleRect, Theme.Text,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-            Rectangle subRect = new Rectangle(pad + 2, 108, Width - pad * 2, 24);
-            TextRenderer.DrawText(g, "Native Direct3D 12 compatibility hub  \u2022  Custom runtime, upscaling & trainer",
-                Theme.Body, subRect, Theme.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-
             if (gpuText.Length > 0)
             {
-                Rectangle gpuRect = new Rectangle(pad + 2, Height - 38, Width - pad * 2, 22);
-                TextRenderer.DrawText(g, "GPU: " + gpuText, Theme.Small, gpuRect, Theme.Cyan,
+                Rectangle gpuRect = new Rectangle(pad + 2, Height - 42, Width - pad * 2, 24);
+                TextRenderer.DrawText(g, "GPU: " + gpuText, Theme.Body, gpuRect, Theme.Cyan,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
         }

@@ -2144,9 +2144,9 @@ namespace OceanDrive
         readonly Store store = Store.Load();
         readonly Card card = Card.Detect();
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
-        readonly TextBox gameBox, streamlineBox, cacheBox, savesBox, extraBox;
+        readonly TextBox gameBox, streamlineBox, cacheBox, savesBox;
         readonly Label status;
-        readonly OptionsPanel panel;
+        readonly SettingsPage settingsPage;
         readonly List<LauncherPage> pages = new List<LauncherPage>();
         readonly List<NavButton> navigation = new List<NavButton>();
         readonly Panel shellSidebar, shellFooter, sidebarRule, headerRule, footerRule;
@@ -2291,7 +2291,7 @@ namespace OceanDrive
             int navY = 86;
             string[] pageDefs = {
                 "play|MAIN|Play|\u25B6|Your game library, live hardware status, and quick launch.",
-                "graphics|CUSTOMIZE|Graphics & system|\u2699|Tune resolution, upscaling, frame generation, and runtime.",
+                "graphics|CUSTOMIZE|Graphics & system|\u2699|Configure display, upscaling, input, and performance presets.",
                 "trainer|CUSTOMIZE|Trainer|\u26A1|Kerosene Mod Menu & Trainer (ACDevkit) \u2014 F7 in-game.",
                 "files|SYSTEM|Files|\u25A3|Manage your game folder, Streamline, cache, and shortcuts.",
                 "updates|SYSTEM|Updates|\u21BB|Check for signed launcher and runtime releases.",
@@ -2441,39 +2441,12 @@ namespace OceanDrive
             if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
 
             // Page 1: Graphics & System
-            Panel graphicsPage = pages[1].Content;
-            GamingCard graphicsBar = new GamingCard { Location = new Point(0, 2), Size = new Size(880, 62), AccentStripe = Theme.Accent };
-            Button recommend = Theme.Button("Recommended settings", false);
-            recommend.Location = new Point(18, 13); recommend.Size = new Size(198, 36);
-            recommend.Click += delegate
+            settingsPage = new SettingsPage(store, card, pages[1].Content);
+            settingsPage.Changed += delegate { ShowPaths(); };
+            settingsPage.RecommendRequested += delegate
             {
-                if (Recommended.Ask(this, store, card, false)) { panel.Fill(); RefreshDashboard(); status.Text = "Recommended settings applied."; }
+                if (Recommended.Ask(this, store, card, false)) { settingsPage.Fill(); ShowPaths(); status.Text = "Recommended settings applied."; }
             };
-            graphicsBar.Controls.Add(recommend);
-            Button graphicsCredits = Theme.Button("Credits", false);
-            graphicsCredits.Location = new Point(228, 13); graphicsCredits.Size = new Size(96, 36);
-            graphicsCredits.Click += delegate { ShowCredits(); }; graphicsBar.Controls.Add(graphicsCredits);
-            Label graphicsHint = Theme.Label("Changes apply the next time you start the game.", Theme.Small, Theme.Dim);
-            graphicsHint.Location = new Point(342, 22); graphicsBar.Controls.Add(graphicsHint);
-            graphicsPage.Controls.Add(graphicsBar);
-
-            panel = new OptionsPanel(store, card, false, 880);
-            panel.Location = new Point(0, 78); panel.Changed += delegate { ShowPaths(); };
-            graphicsPage.Controls.Add(panel);
-            int extraY = panel.Bottom + 16;
-            GamingCard extraCard = new GamingCard { Location = new Point(0, extraY), Size = new Size(880, 178), AccentStripe = Theme.BorderBright };
-            Label extraLabel = Theme.Label("Advanced runtime switches", Theme.CardTitle, Theme.Text);
-            extraLabel.Location = new Point(20, 14); extraCard.Controls.Add(extraLabel);
-            Label extraHint = Theme.Label("Optional. One NAME=value per line; overrides settings above.", Theme.Small, Theme.Dim);
-            extraHint.Location = new Point(20, 40); extraCard.Controls.Add(extraHint);
-            extraBox = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BackColor = Theme.Surface,
-                ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Scaling.Font("Consolas", 9f),
-                Location = new Point(20, 68), Size = new Size(840, 92) };
-            extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
-            extraCard.Controls.Add(extraBox);
-            graphicsPage.Controls.Add(extraCard);
-            graphicsPage.AutoScrollMinSize = new Size(0, extraCard.Bottom + 20);
 
             // Page 2: Trainer Hub
             trainerHub = new TrainerPage(store, pages[2].Content);
@@ -2563,7 +2536,7 @@ namespace OceanDrive
                 Location = new Point(36, 18), Size = new Size(640, 56),
                 Text = "Settings save automatically. Press F1 while playing to tune live options." };
             footer.Controls.Add(status);
-            playButton = new PlayCtaButton { Text = "Play game", Sublabel = "Direct3D 12 Runtime", Location = new Point(700, 18), Size = new Size(256, 56) };
+            playButton = new PlayCtaButton { Text = "Play game", Sublabel = "", Location = new Point(700, 18), Size = new Size(256, 56) };
             playButton.Click += delegate { Play(); }; footer.Controls.Add(playButton);
             Controls.Add(footer); AcceptButton = playButton;
             SelectPage(0);
@@ -2572,13 +2545,12 @@ namespace OceanDrive
             Shown += delegate { FirstStart(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
-                store.Set("extra", extraBox.Text.Replace("\r", ""));
-                store.Save();
+                settingsPage.SaveExtra();
                 if (installingUpdate) { e.Cancel = true; status.Text = "Please wait for the update operation to finish."; }
                 else if (game != null && !quitting) { e.Cancel = true; Hide(); }
             };
             ShowPaths();
-            panel.Fill();
+            settingsPage.Fill();
         }
 
         void ShowCredits()
@@ -3008,7 +2980,7 @@ namespace OceanDrive
                 if (store.Get("dlss", "off") == "off") store.Set("dlss", "balanced");
                 store.Save();
                 ShowPaths();
-                panel.Fill();
+                settingsPage.Fill();
             }
         }
 
@@ -3067,8 +3039,7 @@ namespace OceanDrive
                     return;
                 }
             }
-            store.Set("extra", extraBox.Text.Replace("\r", ""));
-            store.Save();
+            settingsPage.SaveExtra();
             if (!File.Exists(Victory)) { status.Text = "victory.exe is not beside this launcher."; return; }
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
@@ -3470,7 +3441,7 @@ namespace OceanDrive
             if (log != null) { lock (log) { log.Dispose(); } log = null; }
             window = IntPtr.Zero;
             status.Text = text;
-            panel.Fill();
+            settingsPage.Fill();
             Show();
             Activate();
         }

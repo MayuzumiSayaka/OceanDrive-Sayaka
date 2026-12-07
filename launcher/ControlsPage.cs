@@ -1,5 +1,6 @@
-// Interactive Controls page with Keyboard & Mouse first (inline settings + live tester + keybind editor)
-// and Controller second (clean XInput live tester & vibration), plus active Game Input selector.
+// Unified Controls page: single active input selector (Keyboard & Mouse or Controller) that switches the view below.
+// Keyboard & Mouse offers inline mouse/camera customization + quick bindings summary + gamified editor;
+// Controller offers a live XInput gamepad tester & vibration check.
 // C# 5 compatible (.NET Framework 4.0 csc.exe).
 using System;
 using System.Collections.Generic;
@@ -153,7 +154,7 @@ namespace OceanDrive
 
             ushort btn = connected ? pad.wButtons : (ushort)0;
 
-            // Top-center View / Guide / Menu row (high clearance above sticks & ABXY)
+            // Top-center View / Guide / Menu row
             int mid = w / 2;
             DrawPillButton(g, new Rectangle(mid - 86, 104, 52, 24), "VIEW", Has(btn, XInputNative.BACK), Theme.Gold);
             DrawPillButton(g, new Rectangle(mid + 34, 104, 52, 24), "MENU", Has(btn, XInputNative.START), Theme.Gold);
@@ -294,197 +295,25 @@ namespace OceanDrive
         }
     }
 
-    class KeyMouseTestPad : Control
-    {
-        readonly HashSet<Keys> heldKeys = new HashSet<Keys>();
-        readonly List<string> history = new List<string>();
-        bool leftBtn, rightBtn, midBtn, x1Btn, x2Btn;
-        string lastInput = "Click inside this box, then press keys or mouse buttons";
-        string wheelNote = "";
-
-        public KeyMouseTestPad()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
-                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
-            TabStop = true;
-            Cursor = Cursors.Hand;
-            BackColor = Theme.Panel;
-        }
-
-        protected override bool IsInputKey(Keys keyData) { return true; }
-
-        void Record(string item)
-        {
-            lastInput = item;
-            history.Insert(0, item);
-            if (history.Count > 10) history.RemoveAt(history.Count - 1);
-        }
-
-        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
-        protected override void OnLostFocus(EventArgs e)
-        {
-            heldKeys.Clear();
-            leftBtn = rightBtn = midBtn = x1Btn = x2Btn = false;
-            Invalidate();
-            base.OnLostFocus(e);
-        }
-
-        protected override void OnKeyDown(KeyEventArgs e)
-        {
-            heldKeys.Add(e.KeyCode);
-            Record(string.Format("Key: {0}  (0x{1:X2})", e.KeyCode, (int)e.KeyCode));
-            e.Handled = true;
-            e.SuppressKeyPress = true;
-            Invalidate();
-            base.OnKeyDown(e);
-        }
-
-        protected override void OnKeyUp(KeyEventArgs e)
-        {
-            heldKeys.Remove(e.KeyCode);
-            e.Handled = true;
-            Invalidate();
-            base.OnKeyUp(e);
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            Focus();
-            if (e.Button == MouseButtons.Left) { leftBtn = true; Record("Mouse: Left Click"); }
-            else if (e.Button == MouseButtons.Right) { rightBtn = true; Record("Mouse: Right Click"); }
-            else if (e.Button == MouseButtons.Middle) { midBtn = true; Record("Mouse: Middle Click"); }
-            else if (e.Button == MouseButtons.XButton1) { x1Btn = true; Record("Mouse: Side Back (X1)"); }
-            else if (e.Button == MouseButtons.XButton2) { x2Btn = true; Record("Mouse: Side Forward (X2)"); }
-            Invalidate();
-            base.OnMouseDown(e);
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            if (e.Button == MouseButtons.Left) leftBtn = false;
-            else if (e.Button == MouseButtons.Right) rightBtn = false;
-            else if (e.Button == MouseButtons.Middle) midBtn = false;
-            else if (e.Button == MouseButtons.XButton1) x1Btn = false;
-            else if (e.Button == MouseButtons.XButton2) x2Btn = false;
-            Invalidate();
-            base.OnMouseUp(e);
-        }
-
-        protected override void OnMouseWheel(MouseEventArgs e)
-        {
-            wheelNote = e.Delta > 0 ? "Wheel Up" : "Wheel Down";
-            Record("Mouse: " + wheelNote);
-            Invalidate();
-            base.OnMouseWheel(e);
-        }
-
-        protected override void OnPaintBackground(PaintEventArgs e)
-        {
-            Color bg = Parent != null ? Parent.BackColor : Theme.Panel;
-            using (SolidBrush b = new SolidBrush(bg))
-                e.Graphics.FillRectangle(b, ClientRectangle);
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
-
-            using (SolidBrush fill = new SolidBrush(Theme.Surface))
-                Draw.FillRoundRect(g, fill, rect, 10);
-            using (Pen border = new Pen(Focused ? Theme.Cyan : Theme.BorderBright, Focused ? 1.5f : 1f))
-                Draw.DrawRoundRect(g, border, rect, 10);
-
-            string focusLabel = Focused ? "LISTENING FOR KEYBOARD & MOUSE INPUT" : "CLICK HERE TO START INPUT TEST";
-            TextRenderer.DrawText(g, focusLabel, Theme.Kicker, new Rectangle(18, 14, Width - 36, 20),
-                Focused ? Theme.Good : Theme.Gold, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-
-            Rectangle heroBox = new Rectangle(18, 42, Width - 36, 48);
-            using (SolidBrush hb = new SolidBrush(Theme.Panel))
-                Draw.FillRoundRect(g, hb, heroBox, 8);
-            using (Pen hp = new Pen(Theme.Border, 1f))
-                Draw.DrawRoundRect(g, hp, heroBox, 8);
-            TextRenderer.DrawText(g, lastInput, Scaling.Font("Segoe UI Semibold", 11.5f, FontStyle.Bold), heroBox, Theme.Text,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-
-            DrawKeyCap(g, new Rectangle(24, 114, 54, 42), "ESC", heldKeys.Contains(Keys.Escape));
-            DrawKeyCap(g, new Rectangle(24, 166, 54, 42), "TAB", heldKeys.Contains(Keys.Tab));
-            DrawKeyCap(g, new Rectangle(92, 166, 54, 42), "Q", heldKeys.Contains(Keys.Q));
-            DrawKeyCap(g, new Rectangle(152, 166, 54, 42), "W", heldKeys.Contains(Keys.W));
-            DrawKeyCap(g, new Rectangle(212, 166, 54, 42), "E", heldKeys.Contains(Keys.E));
-            DrawKeyCap(g, new Rectangle(272, 166, 54, 42), "R", heldKeys.Contains(Keys.R));
-
-            DrawKeyCap(g, new Rectangle(24, 216, 60, 42), "CTRL", heldKeys.Contains(Keys.ControlKey) || heldKeys.Contains(Keys.LControlKey));
-            DrawKeyCap(g, new Rectangle(92, 216, 54, 42), "A", heldKeys.Contains(Keys.A));
-            DrawKeyCap(g, new Rectangle(152, 216, 54, 42), "S", heldKeys.Contains(Keys.S));
-            DrawKeyCap(g, new Rectangle(212, 216, 54, 42), "D", heldKeys.Contains(Keys.D));
-            DrawKeyCap(g, new Rectangle(272, 216, 54, 42), "F", heldKeys.Contains(Keys.F));
-
-            DrawKeyCap(g, new Rectangle(24, 266, 86, 42), "SHIFT", heldKeys.Contains(Keys.ShiftKey) || heldKeys.Contains(Keys.LShiftKey));
-            DrawKeyCap(g, new Rectangle(118, 266, 208, 42), "SPACE", heldKeys.Contains(Keys.Space));
-
-            int mx = 348;
-            DrawMouseTile(g, new Rectangle(mx, 114, 68, 56), "LMB", leftBtn, Theme.Cyan);
-            DrawMouseTile(g, new Rectangle(mx + 74, 114, 68, 56), "RMB", rightBtn, Theme.Accent);
-            DrawMouseTile(g, new Rectangle(mx, 178, 142, 38), "MIDDLE / WHEEL", midBtn, Theme.Gold);
-            DrawMouseTile(g, new Rectangle(mx, 224, 68, 38), "X1", x1Btn, Theme.Good);
-            DrawMouseTile(g, new Rectangle(mx + 74, 224, 68, 38), "X2", x2Btn, Theme.Good);
-            if (wheelNote.Length > 0)
-            {
-                TextRenderer.DrawText(g, wheelNote, Theme.Small, new Rectangle(mx, 270, 142, 24), Theme.Gold,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            }
-
-            TextRenderer.DrawText(g, "RECENT INPUT EVENTS", Theme.Kicker, new Rectangle(24, 326, Width - 48, 18), Theme.Muted,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            int hy = 348;
-            for (int i = 0; i < Math.Min(5, history.Count); i++)
-            {
-                TextRenderer.DrawText(g, "\u2022  " + history[i], Theme.Small, new Rectangle(26, hy, Width - 52, 20),
-                    i == 0 ? Theme.Cyan : Theme.Dim, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                hy += 22;
-            }
-        }
-
-        void DrawKeyCap(Graphics g, Rectangle rect, string label, bool active)
-        {
-            using (SolidBrush b = new SolidBrush(active ? Theme.Cyan : Theme.Panel))
-                Draw.FillRoundRect(g, b, rect, 6);
-            using (Pen p = new Pen(active ? Theme.Cyan : Theme.BorderBright, 1f))
-                Draw.DrawRoundRect(g, p, rect, 6);
-            TextRenderer.DrawText(g, label, Theme.Small, rect, active ? Theme.Back : Theme.Text,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        }
-
-        void DrawMouseTile(Graphics g, Rectangle rect, string label, bool active, Color color)
-        {
-            using (SolidBrush b = new SolidBrush(active ? color : Theme.Panel))
-                Draw.FillRoundRect(g, b, rect, 6);
-            using (Pen p = new Pen(active ? color : Theme.BorderBright, 1f))
-                Draw.DrawRoundRect(g, p, rect, 6);
-            TextRenderer.DrawText(g, label, Theme.Small, rect, active ? Theme.Back : Theme.Text,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        }
-    }
-
     class ControlsPage
     {
         readonly Form owner;
         readonly Store store;
-        readonly List<NavButton> tabs = new List<NavButton>();
         readonly Panel[] subPages = new Panel[2];
         readonly NavButton[] slotButtons = new NavButton[4];
 
-        // Active Input Mode selector
+        // Unified active input selector
         readonly NavButton modeKbm;
         readonly NavButton modeController;
 
         // KBM customization + summary widgets
         readonly PillBadge mouseLookBadge;
+        readonly PillBadge bindingsSummaryBadge;
         readonly ToggleSwitch mouseSwitch;
         readonly ToggleSwitch invertSwitch;
         readonly Label sensLabel;
+        readonly Label quickBindingsLabel;
+        readonly Label resetStatusLabel;
 
         // Controller widgets
         readonly GamepadVisual gamepadVisual;
@@ -506,42 +335,14 @@ namespace OceanDrive
             this.owner = owner;
             this.store = store;
 
-            // ---- Top Bar: Submenu Tabs (Left) + Active Game Input Selector (Right) ----
-            NavButton tabKbm = new NavButton
+            // ---- Top Bar: Single Input Selector (also switches content below) ----
+            modeKbm = new NavButton
             {
                 Text = "Keyboard & Mouse",
                 Glyph = "\u2328",
                 Location = new Point(0, 2),
-                Size = new Size(210, 36),
-                AccessibleName = "Keyboard and Mouse submenu"
-            };
-            tabKbm.Click += delegate { SelectSubmenu(0); };
-            tabs.Add(tabKbm);
-            page.Controls.Add(tabKbm);
-
-            NavButton tabController = new NavButton
-            {
-                Text = "Controller",
-                Glyph = "\u25CE",
-                Location = new Point(218, 2),
-                Size = new Size(150, 36),
-                AccessibleName = "Controller submenu"
-            };
-            tabController.Click += delegate { SelectSubmenu(1); };
-            tabs.Add(tabController);
-            page.Controls.Add(tabController);
-
-            Label modeCaption = Theme.Label("ACTIVE INPUT:", Theme.Kicker, Theme.Muted);
-            modeCaption.Location = new Point(466, 12);
-            page.Controls.Add(modeCaption);
-
-            modeKbm = new NavButton
-            {
-                Text = "KBM",
-                Glyph = "\u2328",
-                Location = new Point(562, 2),
-                Size = new Size(138, 36),
-                AccessibleName = "Use Keyboard and Mouse in game"
+                Size = new Size(248, 38),
+                AccessibleName = "Select Keyboard and Mouse controls"
             };
             modeKbm.Click += delegate { SetInputMode("kbm"); };
             page.Controls.Add(modeKbm);
@@ -550,61 +351,47 @@ namespace OceanDrive
             {
                 Text = "Controller",
                 Glyph = "\u25CE",
-                Location = new Point(708, 2),
-                Size = new Size(172, 36),
-                AccessibleName = "Use Controller in game"
+                Location = new Point(258, 2),
+                Size = new Size(196, 38),
+                AccessibleName = "Select Controller controls"
             };
             modeController.Click += delegate { SetInputMode("controller"); };
             page.Controls.Add(modeController);
 
-            // ---- Submenu 0: Keyboard & Mouse ----
+            Label modeHint = Theme.Label("Choose your active control device to play with and configure it below.", Theme.Small, Theme.Muted);
+            modeHint.Location = new Point(472, 12);
+            page.Controls.Add(modeHint);
+
+            // ---- Panel 0: Keyboard & Mouse ----
             Panel kbmPanel = new Panel
             {
-                Location = new Point(0, 50),
-                Size = new Size(880, 536),
+                Location = new Point(0, 52),
+                Size = new Size(880, 534),
                 BackColor = Theme.Back,
                 Visible = true
             };
             subPages[0] = kbmPanel;
 
-            GamingCard kbmCard = new GamingCard
+            GamingCard mouseCard = new GamingCard
             {
                 Location = Point.Empty,
-                Size = new Size(540, 536),
+                Size = new Size(540, 534),
                 AccentStripe = Theme.Cyan,
                 TopStripe = true
             };
-            Label kbmHead = Theme.Label("LIVE KEYBOARD & MOUSE TESTER", Theme.Kicker, Theme.Cyan);
-            kbmHead.Location = new Point(20, 16);
-            kbmCard.Controls.Add(kbmHead);
+            Label mouseHead = Theme.Label("MOUSE & CAMERA CUSTOMIZATION", Theme.Kicker, Theme.Cyan);
+            mouseHead.Location = new Point(22, 16);
+            mouseCard.Controls.Add(mouseHead);
 
-            KeyMouseTestPad testPad = new KeyMouseTestPad
-            {
-                Location = new Point(16, 44),
-                Size = new Size(508, 474)
-            };
-            kbmCard.Controls.Add(testPad);
-            kbmPanel.Controls.Add(kbmCard);
+            mouseLookBadge = new PillBadge { Location = new Point(22, 44), Size = new Size(496, 52) };
+            mouseCard.Controls.Add(mouseLookBadge);
 
-            GamingCard kbmSide = new GamingCard
-            {
-                Location = new Point(554, 0),
-                Size = new Size(326, 536),
-                AccentStripe = Theme.Accent,
-                TopStripe = true
-            };
-            Label kbmSideHead = Theme.Label("CUSTOMIZE KEYBOARD & MOUSE", Theme.Kicker, Theme.Accent);
-            kbmSideHead.Location = new Point(20, 16);
-            kbmSide.Controls.Add(kbmSideHead);
-
-            mouseLookBadge = new PillBadge { Location = new Point(20, 44), Size = new Size(286, 52) };
-            kbmSide.Controls.Add(mouseLookBadge);
-
-            Label mouseLbl = Theme.Label("Raw Mouse Look", Theme.Body, Theme.Text);
-            mouseLbl.Location = new Point(20, 114);
-            kbmSide.Controls.Add(mouseLbl);
-
-            mouseSwitch = new ToggleSwitch { Location = new Point(258, 110), OnColor = Theme.Cyan, AccessibleName = "Raw Mouse Look" };
+            // Raw Mouse Look row
+            Panel r1 = MakeRowPanel(22, 110, 496, 52);
+            Label mouseLbl = Theme.Label("Raw Mouse Look (cursor hidden over game)", Theme.Body, Theme.Text);
+            mouseLbl.Location = new Point(16, 16);
+            r1.Controls.Add(mouseLbl);
+            mouseSwitch = new ToggleSwitch { Location = new Point(434, 14), OnColor = Theme.Cyan, AccessibleName = "Raw Mouse Look" };
             mouseSwitch.CheckedChanged += delegate
             {
                 if (suppressingKbm) return;
@@ -613,13 +400,15 @@ namespace OceanDrive
                 cs.Save();
                 RefreshKbmSummary();
             };
-            kbmSide.Controls.Add(mouseSwitch);
+            r1.Controls.Add(mouseSwitch);
+            mouseCard.Controls.Add(r1);
 
+            // Invert Mouse Y row
+            Panel r2 = MakeRowPanel(22, 172, 496, 52);
             Label invLbl = Theme.Label("Invert Mouse Y-Axis", Theme.Body, Theme.Text);
-            invLbl.Location = new Point(20, 154);
-            kbmSide.Controls.Add(invLbl);
-
-            invertSwitch = new ToggleSwitch { Location = new Point(258, 150), OnColor = Theme.Gold, AccessibleName = "Invert Mouse Y-Axis" };
+            invLbl.Location = new Point(16, 16);
+            r2.Controls.Add(invLbl);
+            invertSwitch = new ToggleSwitch { Location = new Point(434, 14), OnColor = Theme.Gold, AccessibleName = "Invert Mouse Y-Axis" };
             invertSwitch.CheckedChanged += delegate
             {
                 if (suppressingKbm) return;
@@ -628,43 +417,73 @@ namespace OceanDrive
                 cs.Save();
                 RefreshKbmSummary();
             };
-            kbmSide.Controls.Add(invertSwitch);
+            r2.Controls.Add(invertSwitch);
+            mouseCard.Controls.Add(r2);
 
-            Label sensTitle = Theme.Label("Sensitivity", Theme.Body, Theme.Text);
-            sensTitle.Location = new Point(20, 198);
-            kbmSide.Controls.Add(sensTitle);
+            // Mouse Sensitivity row
+            Panel r3 = MakeRowPanel(22, 234, 496, 56);
+            Label sensTitle = Theme.Label("Mouse Sensitivity", Theme.Body, Theme.Text);
+            sensTitle.Location = new Point(16, 18);
+            r3.Controls.Add(sensTitle);
 
             Button sensMinus = Theme.Button("-", false);
-            sensMinus.Location = new Point(144, 192);
-            sensMinus.Size = new Size(36, 30);
+            sensMinus.Location = new Point(310, 13);
+            sensMinus.Size = new Size(38, 30);
             sensMinus.AccessibleName = "Decrease sensitivity";
             sensMinus.Click += delegate { StepSensitivity(-0.5); };
-            kbmSide.Controls.Add(sensMinus);
+            r3.Controls.Add(sensMinus);
 
             sensLabel = new Label
             {
-                Location = new Point(184, 194),
-                Size = new Size(80, 26),
-                Font = Scaling.Font("Segoe UI Semibold", 10.5f, FontStyle.Bold),
+                Location = new Point(352, 15),
+                Size = new Size(84, 26),
+                Font = Scaling.Font("Segoe UI Semibold", 11f, FontStyle.Bold),
                 ForeColor = Theme.Cyan,
-                BackColor = Theme.Panel,
+                BackColor = Theme.Surface,
                 TextAlign = ContentAlignment.MiddleCenter
             };
-            kbmSide.Controls.Add(sensLabel);
+            r3.Controls.Add(sensLabel);
 
             Button sensPlus = Theme.Button("+", false);
-            sensPlus.Location = new Point(268, 192);
-            sensPlus.Size = new Size(36, 30);
+            sensPlus.Location = new Point(440, 13);
+            sensPlus.Size = new Size(38, 30);
             sensPlus.AccessibleName = "Increase sensitivity";
             sensPlus.Click += delegate { StepSensitivity(0.5); };
-            kbmSide.Controls.Add(sensPlus);
+            r3.Controls.Add(sensPlus);
+            mouseCard.Controls.Add(r3);
 
-            Panel kbmRule = new Panel { BackColor = Theme.Border, Location = new Point(20, 240), Size = new Size(286, 1) };
-            kbmSide.Controls.Add(kbmRule);
+            Label previewHead = Theme.Label("CURRENT KEYBIND SNAPSHOT", Theme.Kicker, Theme.Muted);
+            previewHead.Location = new Point(22, 312);
+            mouseCard.Controls.Add(previewHead);
 
-            Button editBindings = Theme.Button("Edit Keybindings & Mouse", true);
-            editBindings.Location = new Point(20, 258);
-            editBindings.Size = new Size(286, 44);
+            quickBindingsLabel = new Label
+            {
+                Location = new Point(22, 336),
+                Size = new Size(496, 176),
+                Font = Theme.Body,
+                ForeColor = Theme.Dim,
+                BackColor = Theme.Panel
+            };
+            mouseCard.Controls.Add(quickBindingsLabel);
+            kbmPanel.Controls.Add(mouseCard);
+
+            GamingCard kbmSide = new GamingCard
+            {
+                Location = new Point(554, 0),
+                Size = new Size(326, 534),
+                AccentStripe = Theme.Accent,
+                TopStripe = true
+            };
+            Label kbmSideHead = Theme.Label("KEYBINDINGS & ACTIONS", Theme.Kicker, Theme.Accent);
+            kbmSideHead.Location = new Point(20, 16);
+            kbmSide.Controls.Add(kbmSideHead);
+
+            bindingsSummaryBadge = new PillBadge { Location = new Point(20, 44), Size = new Size(286, 52) };
+            kbmSide.Controls.Add(bindingsSummaryBadge);
+
+            Button editBindings = Theme.Button("Customize Keybindings", true);
+            editBindings.Location = new Point(20, 114);
+            editBindings.Size = new Size(286, 46);
             editBindings.Click += delegate
             {
                 using (ControlsForm form = new ControlsForm(false))
@@ -673,26 +492,53 @@ namespace OceanDrive
             };
             kbmSide.Controls.Add(editBindings);
 
+            Button resetKeys = Theme.Button("Reset Default Keys", false);
+            resetKeys.Location = new Point(20, 172);
+            resetKeys.Size = new Size(286, 36);
+            resetKeys.Click += delegate
+            {
+                ActionBindings ab = new ActionBindings();
+                ab.Reset();
+                ab.Save();
+                resetStatusLabel.Text = "Default keyboard bindings restored.";
+                RefreshKbmSummary();
+            };
+            kbmSide.Controls.Add(resetKeys);
+
+            resetStatusLabel = new Label
+            {
+                Location = new Point(20, 218),
+                Size = new Size(286, 24),
+                Font = Theme.Small,
+                ForeColor = Theme.Good,
+                BackColor = Theme.Panel,
+                Text = ""
+            };
+            kbmSide.Controls.Add(resetStatusLabel);
+
+            Panel kbmRule = new Panel { BackColor = Theme.Border, Location = new Point(20, 250), Size = new Size(286, 1) };
+            kbmSide.Controls.Add(kbmRule);
+
             Label kbmHelp = new Label
             {
-                Location = new Point(20, 320),
-                Size = new Size(286, 190),
+                Location = new Point(20, 266),
+                Size = new Size(286, 240),
                 Font = Theme.Body,
                 ForeColor = Theme.Dim,
                 BackColor = Theme.Panel,
                 Text =
-                    "Customize walking, driving, flying, and combat keys, adjust raw mouse look, or search every game action.\r\n\r\n" +
-                    "Test any key press or mouse click on the left before launching."
+                    "Customize walking, driving, flying, combat, and menu keys across every category, or search all game actions.\r\n\r\n" +
+                    "Keyboard & Mouse mode uses native PC bindings without controller aim assist."
             };
             kbmSide.Controls.Add(kbmHelp);
             kbmPanel.Controls.Add(kbmSide);
             page.Controls.Add(kbmPanel);
 
-            // ---- Submenu 1: Controller ----
+            // ---- Panel 1: Controller ----
             Panel controllerPanel = new Panel
             {
-                Location = new Point(0, 50),
-                Size = new Size(880, 536),
+                Location = new Point(0, 52),
+                Size = new Size(880, 534),
                 BackColor = Theme.Back,
                 Visible = false
             };
@@ -701,7 +547,7 @@ namespace OceanDrive
             GamingCard padCard = new GamingCard
             {
                 Location = Point.Empty,
-                Size = new Size(540, 536),
+                Size = new Size(540, 534),
                 AccentStripe = Theme.Cyan,
                 TopStripe = true
             };
@@ -712,7 +558,7 @@ namespace OceanDrive
             gamepadVisual = new GamepadVisual
             {
                 Location = new Point(14, 42),
-                Size = new Size(512, 480)
+                Size = new Size(512, 478)
             };
             padCard.Controls.Add(gamepadVisual);
             controllerPanel.Controls.Add(padCard);
@@ -720,7 +566,7 @@ namespace OceanDrive
             GamingCard padSide = new GamingCard
             {
                 Location = new Point(554, 0),
-                Size = new Size(326, 536),
+                Size = new Size(326, 534),
                 AccentStripe = Theme.Accent,
                 TopStripe = true
             };
@@ -782,7 +628,7 @@ namespace OceanDrive
                 Font = Theme.Small,
                 ForeColor = Theme.Dim,
                 BackColor = Theme.Panel,
-                Text = "Supports Xbox (XInput) & DualSense / DualShock 4.\r\nChoose \"Controller\" in the top bar above to play with a gamepad."
+                Text = "Supports Xbox (XInput) & DualSense / DualShock 4.\r\nController mode uses native console stick & aim response."
             };
             padSide.Controls.Add(padNote);
             controllerPanel.Controls.Add(padSide);
@@ -798,7 +644,16 @@ namespace OceanDrive
 
             SyncInputMode();
             RefreshKbmSummary();
-            SelectSubmenu(store.Get("input", "kbm") == "controller" ? 1 : 0);
+        }
+
+        static Panel MakeRowPanel(int x, int y, int w, int h)
+        {
+            return new Panel
+            {
+                Location = new Point(x, y),
+                Size = new Size(w, h),
+                BackColor = Theme.Surface
+            };
         }
 
         public void SetActive(bool active)
@@ -819,9 +674,13 @@ namespace OceanDrive
         {
             bool controller = store.Get("input", "kbm") == "controller";
             modeKbm.Selected = !controller;
-            modeKbm.SetBadge(!controller ? "ON" : "", Theme.Good);
+            modeKbm.SetBadge(!controller ? "ACTIVE" : "", Theme.Good);
             modeController.Selected = controller;
-            modeController.SetBadge(controller ? "ON" : "", Theme.Good);
+            modeController.SetBadge(controller ? "ACTIVE" : "", Theme.Good);
+            subPages[0].Visible = !controller;
+            subPages[1].Visible = controller;
+            if (!controller) RefreshKbmSummary();
+            UpdatePolling();
         }
 
         void SetInputMode(string mode)
@@ -829,20 +688,8 @@ namespace OceanDrive
             store.Set("input", mode);
             store.Save();
             SyncInputMode();
-            SelectSubmenu(mode == "controller" ? 1 : 0);
             EventHandler handler = InputModeChanged;
             if (handler != null) handler(this, EventArgs.Empty);
-        }
-
-        void SelectSubmenu(int index)
-        {
-            for (int i = 0; i < 2; i++)
-            {
-                tabs[i].Selected = i == index;
-                subPages[i].Visible = i == index;
-            }
-            if (index == 0) RefreshKbmSummary();
-            UpdatePolling();
         }
 
         void SelectSlot(int slot)
@@ -947,8 +794,38 @@ namespace OceanDrive
             sensLabel.Text = cs.Sensitivity.ToString("0.0#", CultureInfo.InvariantCulture) + "x";
             suppressingKbm = false;
 
-            mouseLookBadge.Set("Mouse Look", cs.Mouse ? string.Format("Enabled \u2022 {0:0.0#}x", cs.Sensitivity) : "Disabled",
+            mouseLookBadge.Set("Mouse Look", cs.Mouse ? string.Format("Enabled \u2022 {0:0.0#}x Sensitivity", cs.Sensitivity) : "Disabled",
                 cs.Mouse ? Theme.Cyan : Theme.Muted);
+
+            ActionBindings ab = ActionBindings.Load();
+            int customCount = 0;
+            for (int i = 0; i < ActionBindings.Rows.Length; i++)
+            {
+                if (ab.Keys[i * 2] != ActionBindings.Rows[i].Primary || ab.Keys[i * 2 + 1] != ActionBindings.Rows[i].Secondary)
+                    customCount++;
+            }
+            bindingsSummaryBadge.Set("Keyboard Profile",
+                customCount == 0 ? "Default Presets" : customCount + " Customized Binding" + (customCount == 1 ? "" : "s"),
+                customCount == 0 ? Theme.Cyan : Theme.Accent);
+
+            quickBindingsLabel.Text =
+                string.Format("Move:  {0} / {1} / {2} / {3}    \u2022    Sprint:  {4}    \u2022    Jump:  {5}\r\n",
+                    KeyFor(ab, "forward"), KeyFor(ab, "left"), KeyFor(ab, "back"), KeyFor(ab, "right"),
+                    KeyFor(ab, "sprint"), KeyFor(ab, "jump")) +
+                string.Format("Enter Vehicle:  {0}    \u2022    Reload:  {1}    \u2022    Aim / Fire:  {2} / {3}\r\n",
+                    KeyFor(ab, "enter"), KeyFor(ab, "reload"), KeyFor(ab, "aim"), KeyFor(ab, "fire")) +
+                string.Format("Weapon Wheel:  {0}    \u2022    Cover:  {1}    \u2022    Map:  {2}",
+                    KeyFor(ab, "wheel"), KeyFor(ab, "cover"), KeyFor(ab, "map"));
+        }
+
+        static string KeyFor(ActionBindings ab, string id)
+        {
+            for (int i = 0; i < ActionBindings.Rows.Length; i++)
+            {
+                if (ActionBindings.Rows[i].Id == id)
+                    return ControlSet.KeyName(ab.Keys[i * 2] != 0 ? ab.Keys[i * 2] : ab.Keys[i * 2 + 1]);
+            }
+            return "-";
         }
     }
 }

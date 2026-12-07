@@ -667,6 +667,21 @@ namespace OceanDrive
             return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
         }
 
+        // Default folder where the runtime keeps saves and player data for the active profile.
+        public static string DefaultSavesDir(Store s)
+        {
+            string profile = s.Get("profile", "1");
+            string folder = (profile == "2" || profile == "3" || profile == "4") ? "data-profile" + profile : "data";
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", folder);
+        }
+
+        // The custom saves folder chosen in the launcher, if it is still there ("": the default).
+        public static string SavesDir(Store s)
+        {
+            string dir = s.Get("saves_dir", "");
+            return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
+        }
+
         public static bool DlssUsable(Store s, Card card)
         {
             return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Gb == 0);
@@ -782,9 +797,11 @@ namespace OceanDrive
             env["VICTORY_FRAME_INTERVAL_MS"] = "0";
             // Profiles 2-4: saves and settings in a data folder of their own (issue #11).
             string profile = s.Get("profile", "1");
+            string customSaves = SavesDir(s);
+            if (customSaves.Length > 0) env["VICTORY_DATA_DIR"] = customSaves;
             if (profile == "2" || profile == "3" || profile == "4")
             {
-                env["VICTORY_DATA_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "data-profile" + profile);
+                if (customSaves.Length == 0) env["VICTORY_DATA_DIR"] = DefaultSavesDir(s);
                 env["VICTORY_GAMERTAG"] = "Player " + profile;
             }
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
@@ -2127,7 +2144,7 @@ namespace OceanDrive
         readonly Store store = Store.Load();
         readonly Card card = Card.Detect();
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
-        readonly TextBox gameBox, streamlineBox, cacheBox, extraBox;
+        readonly TextBox gameBox, streamlineBox, cacheBox, savesBox, extraBox;
         readonly Label status;
         readonly OptionsPanel panel;
         readonly List<LauncherPage> pages = new List<LauncherPage>();
@@ -2441,7 +2458,7 @@ namespace OceanDrive
             graphicsPage.Controls.Add(graphicsBar);
 
             panel = new OptionsPanel(store, card, false, 880);
-            panel.Location = new Point(0, 78); panel.Changed += delegate { RefreshDashboard(); };
+            panel.Location = new Point(0, 78); panel.Changed += delegate { ShowPaths(); };
             graphicsPage.Controls.Add(panel);
             int extraY = panel.Bottom + 16;
             GamingCard extraCard = new GamingCard { Location = new Point(0, extraY), Size = new Size(880, 178), AccentStripe = Theme.BorderBright };
@@ -2464,21 +2481,33 @@ namespace OceanDrive
 
             // Page 3: Files
             Panel filesPage = pages[3].Content;
-            GamingCard pathsCard = new GamingCard { Location = new Point(0, 4), Size = new Size(880, 328), AccentStripe = Theme.Cyan };
+            GamingCard pathsCard = new GamingCard { Location = new Point(0, 4), Size = new Size(880, 424), AccentStripe = Theme.Cyan };
             gameBox = PathRow("Game folder", 22, 18, 836, PickGame, pathsCard);
             streamlineBox = PathRow("NVIDIA Streamline", 22, 114, 836, PickStreamline, pathsCard);
             cacheBox = PathRow("Shader & pipeline cache", 22, 210, 836, PickCache, pathsCard);
+            savesBox = PathRow("Saves folder", 22, 306, 836, PickSaves, pathsCard);
             Label ownCopy = Theme.Label("Ocean Drive updates never include or replace your game files.", Theme.Small, Theme.Dim);
-            ownCopy.Location = new Point(22, 294); pathsCard.Controls.Add(ownCopy);
+            ownCopy.Location = new Point(22, 390); pathsCard.Controls.Add(ownCopy);
             filesPage.Controls.Add(pathsCard);
             Button logs = Theme.Button("Open logs folder", false);
-            logs.Location = new Point(0, 348); logs.Size = new Size(168, 36);
+            logs.Location = new Point(0, 444); logs.Size = new Size(168, 36);
             logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
             filesPage.Controls.Add(logs);
+            Button openSaves = Theme.Button("Open saves folder", false);
+            openSaves.Location = new Point(182, 444); openSaves.Size = new Size(176, 36);
+            openSaves.Click += delegate
+            {
+                string savesDir = Settings.SavesDir(store);
+                if (savesDir.Length == 0) savesDir = Settings.DefaultSavesDir(store);
+                Directory.CreateDirectory(savesDir);
+                Process.Start("explorer.exe", "\"" + savesDir + "\"");
+            };
+            filesPage.Controls.Add(openSaves);
             Button shortcut = Theme.Button("Create desktop shortcut", false);
-            shortcut.Location = new Point(182, 348); shortcut.Size = new Size(212, 36);
+            shortcut.Location = new Point(372, 444); shortcut.Size = new Size(212, 36);
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "Desktop shortcut created." : "Could not create the shortcut. Try moving Ocean Drive to a writable folder."; };
             filesPage.Controls.Add(shortcut);
+            filesPage.AutoScrollMinSize = new Size(0, shortcut.Bottom + 16);
 
             // Page 4: Updates
             Panel updatesPage = pages[4].Content;
@@ -2833,6 +2862,8 @@ namespace OceanDrive
             streamlineBox.Text = sl.Length > 0 ? sl : "(not set: no DLSS)";
             string cache = Settings.CacheDir(store);
             cacheBox.Text = cache.Length > 0 ? cache : "(default: " + Settings.DefaultCacheDir + ")";
+            string saves = Settings.SavesDir(store);
+            savesBox.Text = saves.Length > 0 ? saves : "(default: " + Settings.DefaultSavesDir(store) + ")";
             RefreshDashboard();
         }
 
@@ -2936,6 +2967,25 @@ namespace OceanDrive
                 string chosen = Path.GetFullPath(d.SelectedPath);
                 bool isDefault = string.Equals(chosen.TrimEnd(Path.DirectorySeparatorChar), Settings.DefaultCacheDir.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
                 store.Set("cache_dir", isDefault ? "" : chosen);
+                store.Save();
+                ShowPaths();
+            }
+        }
+
+        void PickSaves()
+        {
+            using (FolderBrowserDialog d = new FolderBrowserDialog())
+            {
+                string defaultDir = Settings.DefaultSavesDir(store);
+                d.Description = "A folder for your game saves and profile data. Choose the default folder (" + defaultDir + ") to go back.";
+                d.ShowNewFolderButton = true;
+                string active = Settings.SavesDir(store);
+                if (active.Length > 0) d.SelectedPath = active;
+                else if (Directory.Exists(defaultDir)) d.SelectedPath = defaultDir;
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                string chosen = Path.GetFullPath(d.SelectedPath);
+                bool isDefault = string.Equals(chosen.TrimEnd(Path.DirectorySeparatorChar), defaultDir.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
+                store.Set("saves_dir", isDefault ? "" : chosen);
                 store.Save();
                 ShowPaths();
             }

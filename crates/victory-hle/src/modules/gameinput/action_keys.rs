@@ -709,13 +709,14 @@ impl State {
         if modified.is_some() && modified != self.modified {
             match std::fs::read_to_string(&self.file) {
                 Ok(text) => {
+                    let text = text.trim_start_matches('\u{feff}');
                     if TITLE_MOD.load(Relaxed) {
                         self.modified = modified;
                         tracing::info!("title action bindings change on restart");
                         return;
                     }
-                    self.bindings = parse_keys(&text);
-                    read_pad_keys(&text);
+                    self.bindings = parse_keys(text);
+                    read_pad_keys(text);
                     self.modified = modified;
                     tracing::info!("game action bindings reloaded");
                 }
@@ -1191,8 +1192,9 @@ pub fn start_for(blake3_hex: &str, base: usize, file: PathBuf) -> std::io::Resul
 /// Call only for the exact supported build, before executing the mapped image.
 pub fn start(base: usize, file: PathBuf) -> std::io::Result<()> {
     let text = std::fs::read_to_string(&file)?;
-    let bindings = parse_keys(&text);
-    read_pad_keys(&text);
+    let text = text.trim_start_matches('\u{feff}');
+    let bindings = parse_keys(text);
+    read_pad_keys(text);
     if std::env::var_os("VICTORY_TITLE_BINDINGS").is_some_and(|value| value == "1") {
         let mut records = Vec::new();
         let mut axes = Vec::new();

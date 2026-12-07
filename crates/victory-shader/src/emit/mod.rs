@@ -120,10 +120,13 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{
+    heap_first_lane, heap_nonuniform_programs, host_uses_wave32, set_host_amd, set_host_max_wave,
+    set_host_rdna2,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -422,13 +425,102 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// The pixel programs an AMD host translates with their killed lanes leaving at the kill
+/// when `VICTORY_NO_LIVE_QUADS` is not set: those device-removed reports name, in sorted order.
+const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xc10e_7d95_d826_6d2a,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoLiveQuads {
+    ByHost,
+    None,
+    All,
+    Named(Vec<u64>),
+}
+
+fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
+    let v = value.map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    match v.as_str() {
+        "" => NoLiveQuads::ByHost,
+        "0" | "off" | "none" => NoLiveQuads::None,
+        "1" | "on" | "all" => NoLiveQuads::All,
+        list => {
+            let hash = |h: &str| (h.len() == 16).then(|| u64::from_str_radix(h, 16).ok()).flatten();
+            let named: Option<Vec<u64>> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(hash)
+                .collect();
+            match named {
+                Some(mut named) if !named.is_empty() => {
+                    named.sort_unstable();
+                    named.dedup();
+                    NoLiveQuads::Named(named)
+                }
+                _ => NoLiveQuads::ByHost,
+            }
+        }
+    }
+}
+
+impl NoLiveQuads {
+    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+        match self {
+            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+            NoLiveQuads::None => false,
+            NoLiveQuads::All => true,
+            NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    fn key(&self, host_amd: bool) -> Option<String> {
+        match self {
+            NoLiveQuads::ByHost => host_amd.then(|| {
+                DEFAULT_NO_LIVE_QUADS
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }),
+            NoLiveQuads::None => None,
+            NoLiveQuads::All => Some("all".to_owned()),
+            NoLiveQuads::Named(named) => Some(
+                named
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+        }
+    }
+}
+
+fn no_live_quads() -> &'static NoLiveQuads {
+    static ASKED: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| parse_no_live_quads(std::env::var("VICTORY_NO_LIVE_QUADS").ok().as_deref()))
+}
+
+/// `VICTORY_NO_LIVE_QUADS` as it comes out on this host, for the translation cache key and log.
+pub fn no_live_quads_key() -> Option<String> {
+    no_live_quads().key(lower::host_is_amd())
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
-/// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
+/// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
+/// one `VICTORY_NO_LIVE_QUADS` takes, without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    let h = by_hash::hash(c);
+    if no_live_quads().takes(lower::host_is_amd(), h) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {

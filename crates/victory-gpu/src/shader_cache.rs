@@ -74,6 +74,23 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(victory_shader::emit::host_uses_wave32())]);
+        // AMD-specific translation modes: keyed only when active so non-AMD caches stay unchanged.
+        if let Some(value) = victory_shader::emit::no_live_quads_key() {
+            hash.update(b"VICTORY_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+        if victory_shader::emit::heap_first_lane() {
+            hash.update(b"VICTORY_HEAP_FIRST_LANE=1\0");
+        }
+        let nonuniform = victory_shader::emit::heap_nonuniform_programs();
+        if !nonuniform.is_empty() {
+            hash.update(b"VICTORY_HEAP_NONUNIFORM=");
+            for h in nonuniform {
+                hash.update(&h.to_le_bytes());
+            }
+            hash.update(&[0]);
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

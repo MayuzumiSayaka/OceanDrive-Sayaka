@@ -44,9 +44,17 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
 
-/// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
-/// (4.0.2).
-const HEADERS_VERSION: u32 = (4 << 22) | 2;
+/// `FFX_FRAMEGENERATION_VERSION`: default to 3.1.0 (tested on AMD RX 9000 / RDNA 4, where
+/// 4.0.x crashes on start). Set `VICTORY_FSR_FG_VERSION=4` to request 4.0.2.
+const HEADERS_VERSION_31: u32 = (3 << 22) | (1 << 12);
+const HEADERS_VERSION_40: u32 = (4 << 22) | 2;
+
+fn requested_version() -> u32 {
+    match std::env::var("VICTORY_FSR_FG_VERSION").ok().as_deref().map(str::trim) {
+        Some("4" | "4.0" | "4.0.2") => HEADERS_VERSION_40,
+        _ => HEADERS_VERSION_31,
+    }
+}
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
@@ -241,8 +249,10 @@ impl Context {
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
+        let mut version = CreateVersion {
+            header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header },
+            version: requested_version(),
+        };
         let mut desc = CreateDesc {
             header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
             flags,

@@ -117,6 +117,14 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        say_amd_left_out();
+        if amd_left_out(&self.shaders) {
+            let _ = self.made.set(None);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        }
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -411,8 +419,12 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 fn feeds_always() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_D3D12_DEBUG").is_some()
-            && std::env::var_os("VICTORY_D3D12_GBV").is_some()
+        let disabled = std::env::var("VICTORY_TITLE_WATCHDOG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        disabled
+            || (std::env::var_os("VICTORY_D3D12_DEBUG").is_some()
+                && std::env::var_os("VICTORY_D3D12_GBV").is_some())
     })
 }
 
@@ -634,7 +646,7 @@ fn feeder() {
                     if !fed {
                         fed = true;
                         if feeds_always() {
-                            tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
+                            tracing::info!("title's watchdog: fed for the whole run (VICTORY_TITLE_WATCHDOG=0 or GPU-based validation)");
                         } else {
                             tracing::info!("title's watchdog: fed while pipelines are being made");
                         }
@@ -720,6 +732,77 @@ fn make_here(p: &Pending) {
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
+}
+
+/// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
+/// (page fault, 0x887A0006). Left out by default on RX 9000 cards (`VICTORY_AMD_LEAVE_OUT`).
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+
+/// Second mesh program seen in RX 9000 crash records; left out only when named in `VICTORY_AMD_LEAVE_OUT`.
+const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+
+fn amd_rx9000(device_id: u32) -> bool {
+    device_id & 0xff00 == 0x7500
+}
+
+fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let add = match token.as_str() {
+            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
+            "default" => continue,
+            "on" | "1" => AMD_MESH_RX9000.to_owned(),
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
+            _ => continue,
+        };
+        if !list.contains(&add) {
+            list.push(add);
+        }
+    }
+    list
+}
+
+fn amd_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let ids = crate::host::host().and_then(|h| h.adapter_ids());
+        match ids {
+            Some((0x1002, device)) => {
+                amd_leave_out_list(std::env::var("VICTORY_AMD_LEAVE_OUT").ok().as_deref(), amd_rx9000(device))
+            }
+            _ => Vec::new(),
+        }
+    })
+}
+
+fn amd_left_out(shaders: &[Arc<Shader>]) -> bool {
+    let list = amd_leave_out();
+    !list.is_empty() && shaders.iter().any(|s| list.iter().any(|h| s.hash.eq_ignore_ascii_case(h)))
+}
+
+fn say_amd_left_out() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let list = amd_leave_out();
+        if !list.is_empty() {
+            let names: Vec<String> = list
+                .iter()
+                .map(|h| {
+                    let why = match h.as_str() {
+                        AMD_MESH_RX9000 => "AMD RX 9000 mesh crash workaround (VICTORY_AMD_LEAVE_OUT=off draws it)",
+                        AMD_MESH_ASKED => "named in VICTORY_AMD_LEAVE_OUT (secondary RX 9000 crash shader)",
+                        _ => "named in VICTORY_AMD_LEAVE_OUT",
+                    };
+                    format!("{h} ({why})")
+                })
+                .collect();
+            tracing::info!(pipelines = ?names, "pipelines: leaving out AMD crash shaders");
+        }
+    });
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).

@@ -43,7 +43,22 @@ impl Config {
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     let dir = root.join(sub);
     ensure_outside_repo(&dir)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            if dir.is_dir() {
+                return Ok(dir);
+            }
+            // A stale file or broken reparse point at the cache/data subdir path causes
+            // Windows `create_dir_all` to fail with os error 183 (ERROR_ALREADY_EXISTS).
+            if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
+                let _ = std::fs::remove_file(&dir);
+                std::fs::create_dir_all(&dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+                return Ok(dir);
+            }
+        }
+        return Err(err).with_context(|| format!("creating {}", dir.display()));
+    }
     Ok(dir)
 }
 

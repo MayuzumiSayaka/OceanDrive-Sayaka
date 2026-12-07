@@ -516,7 +516,10 @@ fn config() -> Option<&'static Bindings> {
     CONFIG
         .get_or_init(|| {
             if let Some(file) = std::env::var_os("VICTORY_MNK_BINDINGS") {
-                return match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|s| parse(&s)) {
+                return match std::fs::read_to_string(&file)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| parse(s.trim_start_matches('\u{feff}')))
+                {
                     Ok(b) => {
                         tracing::info!(
                             file = %std::path::Path::new(&file).display(),

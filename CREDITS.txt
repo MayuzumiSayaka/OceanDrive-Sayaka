@@ -59,3 +59,7 @@ VIctory-xmem performance work: lobomfz, lucalocastro and contributors
 https://github.com/lobomfz/VIctory-xmem
 Texture-block draining design: crbns/victory-tapin
 https://github.com/crbns/victory-tapin
+
+AMD Radeon support (RDNA 2/3/4 fixes, PCI generation detection, view heap cap, low-4GiB cushion, RT heap-slot validation, no-live-quads):
+iceboerg00/larp-amd, gamingwithhomie/larp, Dyll-Dot and contributors
+https://github.com/iceboerg00/larp-amd

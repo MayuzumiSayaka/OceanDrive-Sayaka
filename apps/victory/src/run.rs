@@ -158,6 +158,10 @@ pub fn run(
         println!("prepared       {} into {}", exe.display(), images.display());
         return Ok(());
     }
+    // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
+    // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
+    // heap reservation always fits.
+    victory_hle::modules::xmem::reserve_low4g_cushion();
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
     victory_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;

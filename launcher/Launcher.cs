@@ -2441,6 +2441,12 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.14",
+                    "Button Prompt Selector (Xbox, PlayStation, Keyboard)",
+                    "- Added a Button prompts dropdown in the launcher (Auto, Keyboard & Mouse, Xbox, PlayStation) to switch in-game button icons independently of input mode.\n" +
+                    "- Added PlayStation vector prompts (Cross, Circle, Square, Triangle, L1/R1/L2/R2/L3/R3, OPT/PAD) while keeping native Xbox icons and Ocean Drive keycaps selectable without re-translating shaders."
+                },
+                new string[] {
                     "v0.9.11",
                     "Frame Generation Unlocker (RTX 20/30) & README Benchmarks",
                     "- Bundled open-source dlssg-to-fsr3 and OptiScaler under streamline/unlocker/ with a new FG Unlocker (RTX 20/30) launcher option (Off by default so RTX 40/50 cards use native NVIDIA Streamline untouched).\n" +
@@ -2452,11 +2458,6 @@ namespace OceanDrive
                     "Async Depth-Only & Quad-Mask PSO Compilation",
                     "- Expanded async background PSO compilation to depth-only/shadow-map passes and quad-masked world-geometry variants (Pending::quad_of), cutting runtime gameplay stutters while keeping lighting/sky/LUT and compute passes synchronous.\n" +
                     "- Added pipeline category (kind and rts) logging to >50 ms compile stalls for diagnostics."
-                },
-                new string[] {
-                    "v0.9.9",
-                    "Focus Mode Single-Key Binding",
-                    "- Pressing H alone on KBM now triggers Focus Mode directly (sending both stick clicks + INPUT_SPECIAL_ABILITY) without requiring Shift + H."
                 }
             };
             int y = 4;

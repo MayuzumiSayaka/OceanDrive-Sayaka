@@ -55,7 +55,7 @@ namespace OceanDrive
             };
             heroCard.Controls.Add(logoBox);
 
-            Label title = Theme.Label("Kerosene Mod Menu & Trainer", Scaling.Font("Bahnschrift", 16f, FontStyle.Bold), Theme.Text);
+            Label title = Theme.Label("Kerosene Mod Menu & Trainer", Scaling.Font("Segoe UI Semibold", 15.5f, FontStyle.Bold), Theme.Text);
             title.Location = new Point(108, 20);
             heroCard.Controls.Add(title);
 

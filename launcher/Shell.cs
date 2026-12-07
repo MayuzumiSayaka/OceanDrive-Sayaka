@@ -192,7 +192,7 @@ namespace OceanDrive
                 rightPad += bw + 6;
             }
 
-            Font textFont = selected ? Scaling.Font("Bahnschrift", 10f, FontStyle.Bold) : Theme.Body;
+            Font textFont = selected ? Scaling.Font("Segoe UI", 10f, FontStyle.Bold) : Theme.Body;
             Color textColor = selected ? Theme.Text : hovered ? Theme.Text : Theme.Dim;
             Rectangle textRect = new Rectangle(left, 0, Math.Max(20, Width - left - rightPad), Height);
             TextRenderer.DrawText(g, Text, textFont, textRect, textColor,
@@ -372,7 +372,7 @@ namespace OceanDrive
                 DrawChip(g, bx, by, statusTag, statusColor);
 
             // Title
-            Font titleFont = Scaling.Font("Bahnschrift", 32f, FontStyle.Bold);
+            Font titleFont = Scaling.Font("Bahnschrift SemiBold", 32f, FontStyle.Bold);
             Rectangle titleRect = new Rectangle(pad, 62, Width - pad * 2, 58);
             TextRenderer.DrawText(g, "OCEAN DRIVE", titleFont, titleRect, Theme.Text,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
@@ -449,7 +449,7 @@ namespace OceanDrive
                 TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
             Rectangle valRect = new Rectangle(12, 24, Math.Max(20, Width - 22), Math.Max(18, Height - 28));
-            TextRenderer.DrawText(g, value, Scaling.Font("Bahnschrift", 10f, FontStyle.Bold), valRect, Theme.Text,
+            TextRenderer.DrawText(g, value, Scaling.Font("Segoe UI", 10f, FontStyle.Bold), valRect, Theme.Text,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
     }
@@ -556,7 +556,7 @@ namespace OceanDrive
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
             Cursor = Cursors.Hand;
             Size = new Size(256, 56);
-            Font = Scaling.Font("Bahnschrift", 12.5f, FontStyle.Bold);
+            Font = Scaling.Font("Bahnschrift SemiBold", 13f, FontStyle.Bold);
             TabStop = true;
         }
 
@@ -660,7 +660,7 @@ namespace OceanDrive
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
             Cursor = Cursors.Hand;
-            Font = Scaling.Font("Bahnschrift", 9.8f, FontStyle.Bold);
+            Font = Scaling.Font("Segoe UI Semibold", 9.8f, FontStyle.Bold);
             TabStop = true;
             Size = new Size(212, 34);
         }
@@ -735,7 +735,7 @@ namespace OceanDrive
                 TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
             Rectangle chevRect = new Rectangle(Width - 22, 0, 14, Height);
-            TextRenderer.DrawText(g, "\u203A", Scaling.Font("Bahnschrift", 12f, FontStyle.Bold), chevRect,
+            TextRenderer.DrawText(g, "\u203A", Scaling.Font("Segoe UI", 12f, FontStyle.Bold), chevRect,
                 hovered ? accent : Theme.Muted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }

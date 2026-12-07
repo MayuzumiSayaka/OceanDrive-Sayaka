@@ -176,7 +176,7 @@ namespace OceanDrive
 
             Rectangle step = StepperRect;
             Rectangle titleRect = new Rectangle(14, 0, Math.Max(40, step.Left - 20), Height);
-            TextRenderer.DrawText(g, option.Label, Scaling.Font("Bahnschrift", 10.5f, FontStyle.Bold), titleRect,
+            TextRenderer.DrawText(g, option.Label, Scaling.Font("Segoe UI Semibold", 10.2f, FontStyle.Bold), titleRect,
                 Enabled ? Theme.Text : Theme.Dim,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
@@ -201,7 +201,7 @@ namespace OceanDrive
                     Draw.FillRoundRect(g, hb, Rectangle.Inflate(nextRect, -2, -2), 4);
             }
 
-            Font arrowFont = Scaling.Font("Bahnschrift", 11.5f, FontStyle.Bold);
+            Font arrowFont = Scaling.Font("Segoe UI", 11.5f, FontStyle.Bold);
             Color arrowColor = Enabled ? (hovered || inspected ? Theme.Cyan : Theme.Dim) : Theme.Muted;
             TextRenderer.DrawText(g, "\u25C2", arrowFont, prevRect, arrowColor,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
@@ -211,7 +211,7 @@ namespace OceanDrive
             string rawName = option.Names.Length > selectedIndex ? option.Names[selectedIndex] : "";
             string valueText = ShortValue(rawName);
             Rectangle valRect = new Rectangle(prevRect.Right + 2, step.Top, Math.Max(20, nextRect.Left - prevRect.Right - 4), step.Height);
-            TextRenderer.DrawText(g, valueText, Scaling.Font("Bahnschrift", 9.8f, FontStyle.Bold), valRect,
+            TextRenderer.DrawText(g, valueText, Scaling.Font("Segoe UI Semibold", 9.8f, FontStyle.Bold), valRect,
                 Enabled ? Theme.Text : Theme.Muted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
@@ -436,7 +436,7 @@ namespace OceanDrive
             inspectCategory.Location = new Point(20, 18);
             inspectCard.Controls.Add(inspectCategory);
 
-            inspectTitle = Theme.Label("", Scaling.Font("Bahnschrift", 14.5f, FontStyle.Bold), Theme.Text);
+            inspectTitle = Theme.Label("", Scaling.Font("Segoe UI Semibold", 14.5f, FontStyle.Bold), Theme.Text);
             inspectTitle.Location = new Point(20, 42);
             inspectTitle.MaximumSize = new Size(286, 0);
             inspectCard.Controls.Add(inspectTitle);

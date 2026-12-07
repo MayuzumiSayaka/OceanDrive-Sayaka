@@ -1115,11 +1115,11 @@ namespace OceanDrive
         public static readonly Color CyanSoft = Color.FromArgb(16, 52, 62);
         public static readonly Color Good = Color.FromArgb(62, 214, 142);
         public static readonly Color Gold = Color.FromArgb(255, 194, 76);
-        public static readonly Font Body = Scaling.Font("Bahnschrift", 10f);
-        public static readonly Font Small = Scaling.Font("Bahnschrift", 9f);
-        public static readonly Font Head = Scaling.Font("Bahnschrift", 18.5f, FontStyle.Bold);
-        public static readonly Font CardTitle = Scaling.Font("Bahnschrift", 12f, FontStyle.Bold);
-        public static readonly Font Kicker = Scaling.Font("Bahnschrift", 8.5f, FontStyle.Bold);
+        public static readonly Font Body = Scaling.Font("Segoe UI Semibold", 10f);
+        public static readonly Font Small = Scaling.Font("Segoe UI Semibold", 9f);
+        public static readonly Font Head = Scaling.Font("Bahnschrift SemiBold", 19f, FontStyle.Bold);
+        public static readonly Font CardTitle = Scaling.Font("Segoe UI Semibold", 12f, FontStyle.Bold);
+        public static readonly Font Kicker = Scaling.Font("Segoe UI", 8.5f, FontStyle.Bold);
 
         public static void StyleWindow(Form form)
         {
@@ -1144,7 +1144,7 @@ namespace OceanDrive
             b.ForeColor = accent ? Back : Text;
             b.FlatAppearance.MouseOverBackColor = accent ? Color.FromArgb(255, 110, 162) : SurfaceAlt;
             b.FlatAppearance.MouseDownBackColor = accent ? Color.FromArgb(228, 52, 118) : Border;
-            b.Font = accent ? Scaling.Font("Bahnschrift", 10.5f, FontStyle.Bold) : Body;
+            b.Font = accent ? Scaling.Font("Segoe UI", 10.5f, FontStyle.Bold) : Body;
             b.Cursor = Cursors.Hand;
             b.Height = 34;
             b.EnabledChanged += delegate
@@ -2281,7 +2281,7 @@ namespace OceanDrive
             PictureBox mark = new PictureBox { Image = Brand.AppIcon.ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom,
                 Location = new Point(20, 22), Size = new Size(34, 34) };
             sidebar.Controls.Add(mark);
-            Label name = Theme.Label("OCEAN DRIVE", Scaling.Font("Bahnschrift", 13.5f, FontStyle.Bold), Theme.Text);
+            Label name = Theme.Label("OCEAN DRIVE", Scaling.Font("Bahnschrift SemiBold", 14f, FontStyle.Bold), Theme.Text);
             name.Location = new Point(62, 20); sidebar.Controls.Add(name);
             Label byline = Theme.Label("by SpaYco", Theme.Small, Theme.Dim);
             byline.Location = new Point(64, 44); sidebar.Controls.Add(byline);
@@ -2444,7 +2444,7 @@ namespace OceanDrive
                 Size = new Size(880, 112),
                 AccentStripe = Theme.Accent
             };
-            libraryState = Theme.Label("", Scaling.Font("Bahnschrift", 13.5f, FontStyle.Bold), Theme.Text);
+            libraryState = Theme.Label("", Scaling.Font("Segoe UI Semibold", 13.5f, FontStyle.Bold), Theme.Text);
             libraryState.Location = new Point(22, 18); libraryCard.Controls.Add(libraryState);
             libraryPath = new Label
             {
@@ -2563,7 +2563,7 @@ namespace OceanDrive
             GamingCard updateCard = new GamingCard { Location = new Point(0, 4), Size = new Size(880, 338), AccentStripe = Theme.Accent, TopStripe = true };
             Label updateHead = Theme.Label("RELEASE STATUS", Theme.Kicker, Theme.Accent);
             updateHead.Location = new Point(22, 16); updateCard.Controls.Add(updateHead);
-            updateVersion = Theme.Label("Installed: Ocean Drive " + Updates.Version, Scaling.Font("Bahnschrift", 14.5f, FontStyle.Bold), Theme.Text);
+            updateVersion = Theme.Label("Installed: Ocean Drive " + Updates.Version, Scaling.Font("Segoe UI Semibold", 14.5f, FontStyle.Bold), Theme.Text);
             updateVersion.Location = new Point(22, 40); updateCard.Controls.Add(updateVersion);
             updateStatus = new Label { Font = Theme.Body, ForeColor = Theme.Dim, BackColor = Theme.Panel, Location = new Point(22, 72), Size = new Size(836, 42),
                 Text = "Check for a newer release. Your settings and game files stay in place." };
@@ -2693,8 +2693,8 @@ namespace OceanDrive
                 }
             };
             int y = 4;
-            Font titleFont = Scaling.Font("Bahnschrift", 14f, FontStyle.Bold);
-            Font subFont = Scaling.Font("Bahnschrift", 11f, FontStyle.Bold);
+            Font titleFont = Scaling.Font("Segoe UI Semibold", 14f, FontStyle.Bold);
+            Font subFont = Scaling.Font("Segoe UI Semibold", 11f, FontStyle.Bold);
             Color[] accents = { Theme.Accent, Theme.Cyan, Theme.Gold };
             for (int i = 0; i < releases.Length; i++)
             {
@@ -2788,7 +2788,7 @@ namespace OceanDrive
 
         TextBox PathRow(string label, int x, int y, int w, Action pick, Control parent)
         {
-            Label l = Theme.Label(label, Scaling.Font("Bahnschrift", 11f, FontStyle.Bold), Theme.Text);
+            Label l = Theme.Label(label, Scaling.Font("Segoe UI Semibold", 11f, FontStyle.Bold), Theme.Text);
             l.Location = new Point(x, y);
             TextBox t = new TextBox();
             t.ReadOnly = true; t.BackColor = Theme.Surface; t.ForeColor = Theme.Text; t.BorderStyle = BorderStyle.FixedSingle;

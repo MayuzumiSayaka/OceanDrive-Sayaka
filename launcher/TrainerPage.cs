@@ -40,7 +40,7 @@ namespace OceanDrive
             GamingCard heroCard = new GamingCard
             {
                 Location = new Point(0, 4),
-                Size = new Size(760, 232),
+                Size = new Size(880, 246),
                 AccentStripe = Theme.Cyan,
                 TopStripe = true
             };
@@ -66,39 +66,39 @@ namespace OceanDrive
             heroCard.Controls.Add(subtitle);
 
             Label toggleLabel = Theme.Label("ENABLE", Theme.Kicker, Theme.Dim);
-            toggleLabel.Location = new Point(640, 34);
+            toggleLabel.Location = new Point(758, 34);
             heroCard.Controls.Add(toggleLabel);
 
             enableSwitch = new ToggleSwitch
             {
-                Location = new Point(692, 29),
+                Location = new Point(812, 29),
                 OnColor = Theme.Cyan,
                 AccessibleName = "Enable Kerosene Trainer"
             };
             enableSwitch.CheckedChanged += delegate { OnToggleChanged(); };
             heroCard.Controls.Add(enableSwitch);
 
-            statusBadge = new PillBadge { Location = new Point(108, 82), Size = new Size(216, 48) };
+            statusBadge = new PillBadge { Location = new Point(108, 86), Size = new Size(260, 48) };
             heroCard.Controls.Add(statusBadge);
 
-            versionBadge = new PillBadge { Location = new Point(336, 82), Size = new Size(220, 48) };
+            versionBadge = new PillBadge { Location = new Point(380, 86), Size = new Size(280, 48) };
             heroCard.Controls.Add(versionBadge);
 
             installButton = Theme.Button("Install Kerosene", true);
-            installButton.Location = new Point(22, 146);
-            installButton.Size = new Size(168, 34);
+            installButton.Location = new Point(22, 152);
+            installButton.Size = new Size(182, 34);
             installButton.Click += delegate { InstallOrUpdate(false); };
             heroCard.Controls.Add(installButton);
 
             checkButton = Theme.Button("Check updates", false);
-            checkButton.Location = new Point(202, 146);
-            checkButton.Size = new Size(134, 34);
+            checkButton.Location = new Point(216, 152);
+            checkButton.Size = new Size(140, 34);
             checkButton.Click += delegate { CheckForUpdates(false, null, null); };
             heroCard.Controls.Add(checkButton);
 
             Button modsFolderButton = Theme.Button("Open mods folder", false);
-            modsFolderButton.Location = new Point(348, 146);
-            modsFolderButton.Size = new Size(148, 34);
+            modsFolderButton.Location = new Point(368, 152);
+            modsFolderButton.Size = new Size(154, 34);
             modsFolderButton.Click += delegate
             {
                 Directory.CreateDirectory(KeroseneManager.ModsDir);
@@ -107,23 +107,23 @@ namespace OceanDrive
             heroCard.Controls.Add(modsFolderButton);
 
             uninstallButton = Theme.Button("Uninstall", false);
-            uninstallButton.Location = new Point(508, 146);
-            uninstallButton.Size = new Size(104, 34);
+            uninstallButton.Location = new Point(534, 152);
+            uninstallButton.Size = new Size(110, 34);
             uninstallButton.Click += delegate { UninstallKerosene(); };
             heroCard.Controls.Add(uninstallButton);
 
             progressBar = new ProgressBar
             {
-                Location = new Point(22, 188),
-                Size = new Size(716, 6),
+                Location = new Point(22, 196),
+                Size = new Size(836, 6),
                 Visible = false
             };
             heroCard.Controls.Add(progressBar);
 
             statusLabel = new Label
             {
-                Location = new Point(22, 198),
-                Size = new Size(440, 22),
+                Location = new Point(22, 208),
+                Size = new Size(560, 24),
                 Font = Theme.Small,
                 ForeColor = Theme.Dim,
                 BackColor = Theme.Panel,
@@ -136,7 +136,7 @@ namespace OceanDrive
             {
                 Text = "Auto-update Kerosene on startup",
                 AutoSize = true,
-                Location = new Point(508, 196),
+                Location = new Point(610, 206),
                 Font = Theme.Small,
                 ForeColor = Theme.Text,
                 BackColor = Theme.Panel,
@@ -154,7 +154,7 @@ namespace OceanDrive
             GamingCard featuresCard = new GamingCard
             {
                 Location = new Point(0, heroCard.Bottom + 14),
-                Size = new Size(760, 142),
+                Size = new Size(880, 164),
                 AccentStripe = Theme.Accent
             };
 
@@ -165,7 +165,7 @@ namespace OceanDrive
             Label featText = new Label
             {
                 Location = new Point(22, 42),
-                Size = new Size(716, 86),
+                Size = new Size(836, 108),
                 Font = Theme.Body,
                 ForeColor = Theme.Dim,
                 BackColor = Theme.Panel,
@@ -181,7 +181,7 @@ namespace OceanDrive
             GamingCard creditsCard = new GamingCard
             {
                 Location = new Point(0, featuresCard.Bottom + 14),
-                Size = new Size(760, 152),
+                Size = new Size(880, 166),
                 AccentStripe = Theme.Gold
             };
 
@@ -192,7 +192,7 @@ namespace OceanDrive
             Label credBody = new Label
             {
                 Location = new Point(22, 42),
-                Size = new Size(510, 96),
+                Size = new Size(620, 110),
                 Font = Theme.Small,
                 ForeColor = Theme.Dim,
                 BackColor = Theme.Panel,
@@ -205,14 +205,14 @@ namespace OceanDrive
             creditsCard.Controls.Add(credBody);
 
             Button githubBtn = Theme.Button("GitHub Repository", false);
-            githubBtn.Location = new Point(558, 46);
-            githubBtn.Size = new Size(180, 34);
+            githubBtn.Location = new Point(674, 46);
+            githubBtn.Size = new Size(184, 34);
             githubBtn.Click += delegate { Process.Start(KeroseneManager.RepoUrl); };
             creditsCard.Controls.Add(githubBtn);
 
             Button siteBtn = Theme.Button("Visit kerosene.gg", false);
-            siteBtn.Location = new Point(558, 88);
-            siteBtn.Size = new Size(180, 34);
+            siteBtn.Location = new Point(674, 90);
+            siteBtn.Size = new Size(184, 34);
             siteBtn.Click += delegate { Process.Start(KeroseneManager.SiteUrl); };
             creditsCard.Controls.Add(siteBtn);
 

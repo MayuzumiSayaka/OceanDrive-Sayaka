@@ -789,6 +789,7 @@ namespace OceanDrive
             }
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
+            TrainerPage.ApplyEnv(s, env);
             bool softViewsExplicit = false;
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
@@ -1083,15 +1084,26 @@ namespace OceanDrive
 
     static class Theme
     {
-        public static readonly Color Back = Color.FromArgb(17, 16, 22);
-        public static readonly Color Panel = Color.FromArgb(33, 27, 42);
-        public static readonly Color Text = Color.FromArgb(248, 237, 244);
-        public static readonly Color Dim = Color.FromArgb(191, 176, 194);
-        public static readonly Color Accent = Color.FromArgb(255, 82, 142);
-        public static readonly Color Good = Color.FromArgb(120, 200, 130);
+        public static readonly Color Back = Color.FromArgb(11, 11, 18);
+        public static readonly Color Surface = Color.FromArgb(18, 18, 28);
+        public static readonly Color Panel = Color.FromArgb(26, 25, 39);
+        public static readonly Color SurfaceAlt = Color.FromArgb(35, 33, 52);
+        public static readonly Color Border = Color.FromArgb(54, 49, 76);
+        public static readonly Color BorderBright = Color.FromArgb(92, 74, 118);
+        public static readonly Color Text = Color.FromArgb(244, 241, 249);
+        public static readonly Color Dim = Color.FromArgb(166, 160, 184);
+        public static readonly Color Muted = Color.FromArgb(116, 111, 136);
+        public static readonly Color Accent = Color.FromArgb(255, 72, 138);
+        public static readonly Color AccentSoft = Color.FromArgb(62, 24, 46);
+        public static readonly Color Cyan = Color.FromArgb(0, 218, 214);
+        public static readonly Color CyanSoft = Color.FromArgb(16, 52, 62);
+        public static readonly Color Good = Color.FromArgb(62, 214, 142);
+        public static readonly Color Gold = Color.FromArgb(255, 194, 76);
         public static readonly Font Body = Scaling.Font("Segoe UI", 9.5f);
         public static readonly Font Small = Scaling.Font("Segoe UI", 8.5f);
         public static readonly Font Head = Scaling.Font("Segoe UI Semibold", 17f);
+        public static readonly Font CardTitle = Scaling.Font("Segoe UI Semibold", 11.5f);
+        public static readonly Font Kicker = Scaling.Font("Segoe UI Semibold", 7.8f);
 
         public static void StyleWindow(Form form)
         {
@@ -1111,26 +1123,27 @@ namespace OceanDrive
             b.Text = text;
             b.UseMnemonic = false;
             b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = accent ? Accent : Color.FromArgb(101, 77, 101);
+            b.FlatAppearance.BorderColor = accent ? Accent : Border;
             b.BackColor = accent ? Accent : Panel;
             b.ForeColor = accent ? Back : Text;
-            b.FlatAppearance.MouseOverBackColor = accent ? Color.FromArgb(255, 126, 172) : Color.FromArgb(50, 39, 61);
-            b.FlatAppearance.MouseDownBackColor = accent ? Color.FromArgb(237, 68, 128) : Color.FromArgb(61, 43, 67);
+            b.FlatAppearance.MouseOverBackColor = accent ? Color.FromArgb(255, 110, 162) : SurfaceAlt;
+            b.FlatAppearance.MouseDownBackColor = accent ? Color.FromArgb(228, 52, 118) : Border;
             b.Font = accent ? Scaling.Font("Segoe UI Semibold", 10.5f) : Body;
+            b.Cursor = Cursors.Hand;
             b.Height = 34;
             b.EnabledChanged += delegate
             {
                 b.BackColor = b.Enabled && accent ? Accent : Panel;
-                b.ForeColor = !b.Enabled ? Dim : accent ? Back : Text;
-                b.FlatAppearance.BorderColor = b.Enabled && accent ? Accent : Color.FromArgb(101, 77, 101);
+                b.ForeColor = !b.Enabled ? Muted : accent ? Back : Text;
+                b.FlatAppearance.BorderColor = b.Enabled && accent ? Accent : Border;
             };
             b.Paint += delegate(object sender, PaintEventArgs e)
             {
                 if (b.Enabled) return;
                 Color background = SystemInformation.HighContrast ? SystemColors.Control : Panel;
-                Color foreground = SystemInformation.HighContrast ? SystemColors.GrayText : Dim;
+                Color foreground = SystemInformation.HighContrast ? SystemColors.GrayText : Muted;
                 using (SolidBrush fill = new SolidBrush(background)) e.Graphics.FillRectangle(fill, b.ClientRectangle);
-                ControlPaint.DrawBorder(e.Graphics, b.ClientRectangle, Color.FromArgb(101, 77, 101), ButtonBorderStyle.Solid);
+                ControlPaint.DrawBorder(e.Graphics, b.ClientRectangle, Border, ButtonBorderStyle.Solid);
                 TextRenderer.DrawText(e.Graphics, b.Text, b.Font, b.ClientRectangle, foreground,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             };
@@ -2118,13 +2131,18 @@ namespace OceanDrive
         readonly TextBox gameBox, streamlineBox, cacheBox, extraBox;
         readonly Label status;
         readonly OptionsPanel panel;
-        readonly List<Panel> pages = new List<Panel>();
-        readonly List<Button> navigation = new List<Button>();
-        readonly Panel shellSidebar, shellFooter;
-        readonly Label pageTitle, pageSubtitle, libraryState, libraryPath, settingsSummary;
+        readonly List<LauncherPage> pages = new List<LauncherPage>();
+        readonly List<NavButton> navigation = new List<NavButton>();
+        readonly Panel shellSidebar, shellFooter, sidebarRule, headerRule, footerRule;
+        readonly Label pageTitle, pageSubtitle, libraryState, libraryPath;
+        readonly HeroBanner heroBanner;
+        readonly PillBadge badgeRes, badgeUpscaler, badgeFg, badgeRt, badgeTrainer, badgeProfile;
         readonly Label updateStatus, updateVersion;
         readonly TextBox feedBox, releaseNotes;
-        readonly Button checkUpdates, installUpdate, playButton;
+        readonly Button checkUpdates, installUpdate;
+        readonly PlayCtaButton playButton;
+        readonly NavButton updatesNav, trainerNav;
+        readonly TrainerPage trainerHub;
         readonly ProgressBar updateProgress;
         ReleaseUpdate availableUpdate;
         bool updateBusy;
@@ -2241,156 +2259,283 @@ namespace OceanDrive
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(1000, 740);
-            Panel sidebar = new Panel { BackColor = Theme.Panel, Location = Point.Empty, Size = new Size(208, 740) };
+            ClientSize = new Size(1120, 760);
+            Panel sidebar = new Panel { BackColor = Theme.Surface, Location = Point.Empty, Size = new Size(236, 760) };
             shellSidebar = sidebar;
             PictureBox mark = new PictureBox { Image = Brand.AppIcon.ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom,
-                Location = new Point(24, 26), Size = new Size(38, 38) };
+                Location = new Point(20, 22), Size = new Size(34, 34) };
             sidebar.Controls.Add(mark);
-            Label name = Theme.Label("Ocean\nDrive", Brand.Wordmark, Theme.Text);
-            name.Location = new Point(20, 80); sidebar.Controls.Add(name);
-            Label byline = Theme.Label("by SpaYco", Theme.Body, Theme.Dim);
-            byline.Location = new Point(24, 178); sidebar.Controls.Add(byline);
-            string[] names = { "Play", "Graphics & system", "Files", "Updates", "Changelog" };
-            for (int i = 0; i < names.Length; i++)
+            Label name = Theme.Label("OCEAN DRIVE", Scaling.Font("Bahnschrift", 13.5f, FontStyle.Bold), Theme.Text);
+            name.Location = new Point(62, 20); sidebar.Controls.Add(name);
+            Label byline = Theme.Label("by SpaYco", Theme.Small, Theme.Dim);
+            byline.Location = new Point(64, 44); sidebar.Controls.Add(byline);
+            Panel brandRule = new Panel { BackColor = Theme.Border, Location = new Point(18, 72), Size = new Size(200, 1) };
+            sidebar.Controls.Add(brandRule);
+
+            int navY = 86;
+            string[] pageDefs = {
+                "play|MAIN|Play|\u25B6|Your game library, live hardware status, and quick launch.",
+                "graphics|CUSTOMIZE|Graphics & system|\u2699|Tune resolution, upscaling, frame generation, and runtime.",
+                "trainer|CUSTOMIZE|Trainer|\u26A1|Toggle gameplay cheats and runtime mods before launch.",
+                "files|SYSTEM|Files|\u25A3|Manage your game folder, Streamline, cache, and shortcuts.",
+                "updates|SYSTEM|Updates|\u21BB|Check for signed launcher and runtime releases.",
+                "changelog|SYSTEM|Changelog|\u2630|Recent changes and milestones in Ocean Drive."
+            };
+            string currentGroup = "";
+            for (int i = 0; i < pageDefs.Length; i++)
             {
+                string[] parts = pageDefs[i].Split('|');
+                if (parts[1] != currentGroup)
+                {
+                    if (currentGroup.Length > 0) navY += 10;
+                    currentGroup = parts[1];
+                    Label grp = Theme.Label(currentGroup, Theme.Kicker, Theme.Muted);
+                    grp.Location = new Point(22, navY);
+                    sidebar.Controls.Add(grp);
+                    navY += 20;
+                }
+
                 int selected = i;
-                Button nav = Theme.Button(names[i], false);
-                nav.Location = new Point(16, 242 + i * 44); nav.Size = new Size(176, 38);
-                nav.TextAlign = ContentAlignment.MiddleLeft; nav.Padding = new Padding(12, 0, 0, 0);
-                nav.FlatAppearance.BorderSize = 0;
+                NavButton nav = new NavButton();
+                nav.Text = parts[2];
+                nav.Glyph = parts[3];
+                nav.Location = new Point(18, navY);
+                nav.Size = new Size(200, 36);
+                nav.AccessibleName = parts[2];
                 nav.Click += delegate { SelectPage(selected); };
-                navigation.Add(nav); sidebar.Controls.Add(nav);
+                navigation.Add(nav);
+                sidebar.Controls.Add(nav);
+                if (parts[0] == "updates") updatesNav = nav;
+                if (parts[0] == "trainer") trainerNav = nav;
+
+                Panel content = new Panel
+                {
+                    Location = new Point(272, 108),
+                    Size = new Size(812, 540),
+                    BackColor = Theme.Back,
+                    AutoScroll = true,
+                    Visible = false
+                };
+                Controls.Add(content);
+
+                pages.Add(new LauncherPage
+                {
+                    Key = parts[0],
+                    Group = parts[1],
+                    Title = parts[2],
+                    Subtitle = parts[4],
+                    Glyph = parts[3],
+                    Button = nav,
+                    Content = content
+                });
+                navY += 40;
             }
+
+            Panel toolsRule = new Panel { BackColor = Theme.Border, Location = new Point(18, navY + 8), Size = new Size(200, 1) };
+            sidebar.Controls.Add(toolsRule);
+            Label toolsLabel = Theme.Label("TOOLS & LINKS", Theme.Kicker, Theme.Muted);
+            toolsLabel.Location = new Point(22, navY + 20);
+            sidebar.Controls.Add(toolsLabel);
+            int toolY = navY + 42;
+
             Button controls = Theme.Button("Keyboard & mouse", false);
-            controls.Location = new Point(16, 480); controls.Size = new Size(176, 36);
+            controls.Location = new Point(18, toolY); controls.Size = new Size(200, 34);
             controls.Click += delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); };
             sidebar.Controls.Add(controls);
             Button uploadLogs = Theme.Button("Upload logs", false);
-            uploadLogs.Location = new Point(16, 522); uploadLogs.Size = new Size(176, 36);
+            uploadLogs.Location = new Point(18, toolY + 40); uploadLogs.Size = new Size(200, 34);
             uploadLogs.Click += delegate { using (UploadLogsForm f = new UploadLogsForm(store, card)) f.ShowDialog(this); };
             sidebar.Controls.Add(uploadLogs);
             Button creditsButton = Theme.Button("Credits", false);
-            creditsButton.Location = new Point(16, 572); creditsButton.Size = new Size(176, 34);
+            creditsButton.Location = new Point(18, toolY + 80); creditsButton.Size = new Size(200, 34);
             creditsButton.Click += delegate { ShowCredits(); }; sidebar.Controls.Add(creditsButton);
             Button follow = Theme.Button("Follow SpaYco on X", false);
-            follow.Location = new Point(16, 612); follow.Size = new Size(176, 34);
+            follow.Location = new Point(18, toolY + 120); follow.Size = new Size(200, 34);
             follow.Click += delegate { Process.Start("https://x.com/SpaYco"); }; sidebar.Controls.Add(follow);
-            Label version = Theme.Label("Version " + Updates.Version, Theme.Small, Theme.Dim);
-            version.Location = new Point(24, 690); sidebar.Controls.Add(version);
+            Label version = Theme.Label("Ocean Drive v" + Updates.Version, Theme.Small, Theme.Muted);
+            version.Location = new Point(22, 718); sidebar.Controls.Add(version);
             Controls.Add(sidebar);
+
+            sidebarRule = new Panel { BackColor = Theme.Border, Location = new Point(236, 0), Size = new Size(1, 760) };
+            Controls.Add(sidebarRule);
+
             pageTitle = Theme.Label("Play", Theme.Head, Theme.Text);
-            pageTitle.Location = new Point(244, 27); Controls.Add(pageTitle);
-            pageSubtitle = Theme.Label("Your game, your settings. Ready when you are.", Theme.Body, Theme.Dim);
-            pageSubtitle.Location = new Point(246, 65); Controls.Add(pageSubtitle);
-            Panel rule = new Panel { BackColor = Theme.Panel, Location = new Point(244, 103), Size = new Size(720, 1) };
-            Controls.Add(rule);
-            for (int i = 0; i < names.Length; i++)
+            pageTitle.Location = new Point(272, 22); Controls.Add(pageTitle);
+            pageSubtitle = Theme.Label("", Theme.Body, Theme.Dim);
+            pageSubtitle.Location = new Point(274, 58); Controls.Add(pageSubtitle);
+            headerRule = new Panel { BackColor = Theme.Border, Location = new Point(272, 92), Size = new Size(812, 1) };
+            Controls.Add(headerRule);
+
+            // Page 0: Home / Play
+            Panel homePage = pages[0].Content;
+            heroBanner = new HeroBanner
             {
-                Panel page = new Panel { Location = new Point(244, 124), Size = new Size(720, 486), AutoScroll = true, Visible = false };
-                pages.Add(page); Controls.Add(page);
-            }
-            Label hero = Theme.Label("Ocean Drive", Scaling.Font("Bahnschrift", 38f, FontStyle.Bold), Theme.Text);
-            hero.Location = new Point(0, 8); pages[0].Controls.Add(hero);
-            Label intro = Theme.Label("Make yourself at home. Your settings are saved automatically.", Theme.Body, Theme.Dim);
-            intro.Location = new Point(3, 83); pages[0].Controls.Add(intro);
-            libraryState = Theme.Label("", Scaling.Font("Segoe UI Semibold", 15f), Theme.Text);
-            libraryState.Location = new Point(3, 160); pages[0].Controls.Add(libraryState);
-            libraryPath = new Label { Font = Theme.Body, ForeColor = Theme.Dim, Location = new Point(4, 198),
-                Size = new Size(688, 40), AutoEllipsis = true };
-            pages[0].Controls.Add(libraryPath);
+                Location = new Point(0, 2),
+                Size = new Size(764, 178),
+                VersionText = Updates.Version,
+                GpuText = card.Name.Length > 0 ? card.Name : "Graphics adapter not detected"
+            };
+            homePage.Controls.Add(heroBanner);
+
+            GamingCard libraryCard = new GamingCard
+            {
+                Location = new Point(0, 196),
+                Size = new Size(764, 108),
+                AccentStripe = Theme.Accent
+            };
+            libraryState = Theme.Label("", Scaling.Font("Segoe UI Semibold", 13f), Theme.Text);
+            libraryState.Location = new Point(22, 18); libraryCard.Controls.Add(libraryState);
+            libraryPath = new Label
+            {
+                Font = Theme.Body, ForeColor = Theme.Dim, BackColor = Theme.Panel,
+                Location = new Point(22, 48), Size = new Size(520, 42), AutoEllipsis = true
+            };
+            libraryCard.Controls.Add(libraryPath);
             Button chooseGame = Theme.Button("Change game folder", false);
-            chooseGame.Location = new Point(4, 250); chooseGame.Size = new Size(184, 36);
-            chooseGame.Click += delegate { PickGame(); }; pages[0].Controls.Add(chooseGame);
-            Panel homeRule = new Panel { BackColor = Theme.Panel, Location = new Point(4, 318), Size = new Size(684, 1) };
-            pages[0].Controls.Add(homeRule);
-            Label setup = Theme.Label("Your current setup", Scaling.Font("Segoe UI Semibold", 12f), Theme.Text);
-            setup.Location = new Point(4, 341); pages[0].Controls.Add(setup);
-            settingsSummary = new Label { Font = Theme.Body, ForeColor = Theme.Dim, Location = new Point(4, 378), Size = new Size(684, 78) };
-            pages[0].Controls.Add(settingsSummary);
+            chooseGame.Location = new Point(564, 36); chooseGame.Size = new Size(178, 36);
+            chooseGame.Click += delegate { PickGame(); }; libraryCard.Controls.Add(chooseGame);
+            homePage.Controls.Add(libraryCard);
+
+            GamingCard setupCard = new GamingCard
+            {
+                Location = new Point(0, 320),
+                Size = new Size(764, 184),
+                AccentStripe = Theme.Cyan
+            };
+            Label setupHeading = Theme.Label("ACTIVE CONFIGURATION", Theme.Kicker, Theme.Cyan);
+            setupHeading.Location = new Point(22, 18); setupCard.Controls.Add(setupHeading);
+            Button tuneButton = Theme.Button("Tune graphics", false);
+            tuneButton.Location = new Point(474, 12); tuneButton.Size = new Size(130, 28);
+            tuneButton.Click += delegate { SelectPage(1); }; setupCard.Controls.Add(tuneButton);
+            Button openTrainerButton = Theme.Button("Open trainer", false);
+            openTrainerButton.Location = new Point(612, 12); openTrainerButton.Size = new Size(130, 28);
+            openTrainerButton.Click += delegate { SelectPage(2); }; setupCard.Controls.Add(openTrainerButton);
+
+            badgeRes = new PillBadge { Location = new Point(22, 50), Size = new Size(232, 52) };
+            badgeUpscaler = new PillBadge { Location = new Point(266, 50), Size = new Size(232, 52) };
+            badgeFg = new PillBadge { Location = new Point(510, 50), Size = new Size(232, 52) };
+            badgeRt = new PillBadge { Location = new Point(22, 114), Size = new Size(232, 52) };
+            badgeTrainer = new PillBadge { Location = new Point(266, 114), Size = new Size(232, 52) };
+            badgeProfile = new PillBadge { Location = new Point(510, 114), Size = new Size(232, 52) };
+            setupCard.Controls.AddRange(new Control[] { badgeRes, badgeUpscaler, badgeFg, badgeRt, badgeTrainer, badgeProfile });
+            homePage.Controls.Add(setupCard);
+            homePage.AutoScrollMinSize = new Size(0, setupCard.Bottom + 16);
+
             if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
             if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
+
+            // Page 1: Graphics & System
+            Panel graphicsPage = pages[1].Content;
+            GamingCard graphicsBar = new GamingCard { Location = new Point(0, 2), Size = new Size(760, 62), AccentStripe = Theme.Accent };
             Button recommend = Theme.Button("Recommended settings", false);
-            recommend.Location = new Point(0, 0); recommend.Size = new Size(194, 36);
+            recommend.Location = new Point(18, 13); recommend.Size = new Size(194, 36);
             recommend.Click += delegate
             {
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); RefreshDashboard(); status.Text = "Recommended settings applied."; }
             };
-            pages[1].Controls.Add(recommend);
+            graphicsBar.Controls.Add(recommend);
             Button graphicsCredits = Theme.Button("Credits", false);
-            graphicsCredits.Location = new Point(206, 0); graphicsCredits.Size = new Size(94, 36);
-            graphicsCredits.Click += delegate { ShowCredits(); }; pages[1].Controls.Add(graphicsCredits);
-            Label graphicsHint = Theme.Label("Changes apply the next time you start the game.", Theme.Small, Theme.Dim);
-            graphicsHint.Location = new Point(0, 51); pages[1].Controls.Add(graphicsHint);
-            panel = new OptionsPanel(store, card, false, 680);
-            panel.Location = new Point(0, 84); panel.Changed += delegate { RefreshDashboard(); };
-            pages[1].Controls.Add(panel);
-            int extraY = panel.Bottom + 24;
-            Label extraLabel = Theme.Label("Advanced runtime switches", Scaling.Font("Segoe UI Semibold", 12f), Theme.Text);
-            extraLabel.Location = new Point(0, extraY); pages[1].Controls.Add(extraLabel);
-            Label extraHint = Theme.Label("Optional. One NAME=value per line; overrides the settings above.", Theme.Small, Theme.Dim);
-            extraHint.Location = new Point(0, extraY + 31); pages[1].Controls.Add(extraHint);
-            extraBox = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BackColor = Theme.Panel,
+            graphicsCredits.Location = new Point(224, 13); graphicsCredits.Size = new Size(94, 36);
+            graphicsCredits.Click += delegate { ShowCredits(); }; graphicsBar.Controls.Add(graphicsCredits);
+            Label graphicsHint = Theme.Label("Changes apply next launch.", Theme.Small, Theme.Dim);
+            graphicsHint.Location = new Point(336, 22); graphicsBar.Controls.Add(graphicsHint);
+            graphicsPage.Controls.Add(graphicsBar);
+
+            panel = new OptionsPanel(store, card, false, 760);
+            panel.Location = new Point(0, 78); panel.Changed += delegate { RefreshDashboard(); };
+            graphicsPage.Controls.Add(panel);
+            int extraY = panel.Bottom + 16;
+            GamingCard extraCard = new GamingCard { Location = new Point(0, extraY), Size = new Size(760, 176), AccentStripe = Theme.BorderBright };
+            Label extraLabel = Theme.Label("Advanced runtime switches", Theme.CardTitle, Theme.Text);
+            extraLabel.Location = new Point(20, 14); extraCard.Controls.Add(extraLabel);
+            Label extraHint = Theme.Label("Optional. One NAME=value per line; overrides settings above.", Theme.Small, Theme.Dim);
+            extraHint.Location = new Point(20, 40); extraCard.Controls.Add(extraHint);
+            extraBox = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BackColor = Theme.Surface,
                 ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Scaling.Font("Consolas", 9f),
-                Location = new Point(0, extraY + 59), Size = new Size(680, 90) };
+                Location = new Point(20, 68), Size = new Size(720, 90) };
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
             extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
-            pages[1].Controls.Add(extraBox); pages[1].AutoScrollMinSize = new Size(0, extraBox.Bottom + 20);
-            gameBox = PathRow("Game folder", 0, 0, 684, PickGame, pages[2]);
-            streamlineBox = PathRow("NVIDIA Streamline", 0, 105, 684, PickStreamline, pages[2]);
-            cacheBox = PathRow("Shader & pipeline cache", 0, 210, 684, PickCache, pages[2]);
+            extraCard.Controls.Add(extraBox);
+            graphicsPage.Controls.Add(extraCard);
+            graphicsPage.AutoScrollMinSize = new Size(0, extraCard.Bottom + 20);
+
+            // Page 2: Trainer Hub
+            trainerHub = new TrainerPage(store, pages[2].Content);
+            trainerHub.Changed += delegate { RefreshDashboard(); };
+
+            // Page 3: Files
+            Panel filesPage = pages[3].Content;
+            GamingCard pathsCard = new GamingCard { Location = new Point(0, 4), Size = new Size(760, 326), AccentStripe = Theme.Cyan };
+            gameBox = PathRow("Game folder", 22, 18, 716, PickGame, pathsCard);
+            streamlineBox = PathRow("NVIDIA Streamline", 22, 114, 716, PickStreamline, pathsCard);
+            cacheBox = PathRow("Shader & pipeline cache", 22, 210, 716, PickCache, pathsCard);
             Label ownCopy = Theme.Label("Ocean Drive updates never include or replace your game files.", Theme.Small, Theme.Dim);
-            ownCopy.Location = new Point(0, 318); pages[2].Controls.Add(ownCopy);
+            ownCopy.Location = new Point(22, 294); pathsCard.Controls.Add(ownCopy);
+            filesPage.Controls.Add(pathsCard);
             Button logs = Theme.Button("Open logs folder", false);
-            logs.Location = new Point(0, 370); logs.Size = new Size(160, 36);
+            logs.Location = new Point(0, 348); logs.Size = new Size(168, 36);
             logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
-            pages[2].Controls.Add(logs);
+            filesPage.Controls.Add(logs);
             Button shortcut = Theme.Button("Create desktop shortcut", false);
-            shortcut.Location = new Point(174, 370); shortcut.Size = new Size(208, 36);
+            shortcut.Location = new Point(182, 348); shortcut.Size = new Size(212, 36);
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "Desktop shortcut created." : "Could not create the shortcut. Try moving Ocean Drive to a writable folder."; };
-            pages[2].Controls.Add(shortcut);
-            updateVersion = Theme.Label("Installed: Ocean Drive " + Updates.Version, Scaling.Font("Segoe UI Semibold", 14f), Theme.Text);
-            updateVersion.Location = new Point(0, 4); pages[3].Controls.Add(updateVersion);
-            updateStatus = new Label { Font = Theme.Body, ForeColor = Theme.Dim, Location = new Point(0, 46), Size = new Size(684, 57),
+            filesPage.Controls.Add(shortcut);
+
+            // Page 4: Updates
+            Panel updatesPage = pages[4].Content;
+            GamingCard updateCard = new GamingCard { Location = new Point(0, 4), Size = new Size(760, 304), AccentStripe = Theme.Accent };
+            updateVersion = Theme.Label("Installed: Ocean Drive " + Updates.Version, Scaling.Font("Segoe UI Semibold", 13.5f), Theme.Text);
+            updateVersion.Location = new Point(22, 18); updateCard.Controls.Add(updateVersion);
+            updateStatus = new Label { Font = Theme.Body, ForeColor = Theme.Dim, BackColor = Theme.Panel, Location = new Point(22, 54), Size = new Size(716, 48),
                 Text = "Check for a newer release. Your settings and game files stay in place." };
-            pages[3].Controls.Add(updateStatus);
+            updateCard.Controls.Add(updateStatus);
             checkUpdates = Theme.Button("Check for updates", false);
-            checkUpdates.Location = new Point(0, 115); checkUpdates.Size = new Size(170, 36);
-            checkUpdates.Click += delegate { CheckForUpdates(false); }; pages[3].Controls.Add(checkUpdates);
+            checkUpdates.Location = new Point(22, 114); checkUpdates.Size = new Size(170, 36);
+            checkUpdates.Click += delegate { CheckForUpdates(false); }; updateCard.Controls.Add(checkUpdates);
             installUpdate = Theme.Button("Download & install", true);
-            installUpdate.Location = new Point(184, 115); installUpdate.Size = new Size(190, 36); installUpdate.Enabled = false;
+            installUpdate.Location = new Point(206, 114); installUpdate.Size = new Size(190, 36); installUpdate.Enabled = false;
             installUpdate.Click += delegate
             {
                 if (installingUpdate) { cancelUpdate = true; installUpdate.Enabled = false; updateStatus.Text = "Canceling download..."; }
                 else DownloadUpdate();
             };
-            pages[3].Controls.Add(installUpdate);
-            updateProgress = new ProgressBar { Location = new Point(0, 166), Size = new Size(684, 6), Visible = false };
-            pages[3].Controls.Add(updateProgress);
+            updateCard.Controls.Add(installUpdate);
+            updateProgress = new ProgressBar { Location = new Point(22, 164), Size = new Size(716, 6), Visible = false };
+            updateCard.Controls.Add(updateProgress);
             releaseNotes = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
-                BorderStyle = BorderStyle.None, Font = Theme.Body, BackColor = Theme.Back, ForeColor = Theme.Text,
-                Location = new Point(0, 191), Size = new Size(684, 102), Text = "Release notes will appear here when an update is available." };
-            pages[3].Controls.Add(releaseNotes);
-            Label feedLabel = Theme.Label("Update feed", Theme.Body, Theme.Text);
-            feedLabel.Location = new Point(0, 315); pages[3].Controls.Add(feedLabel);
-            feedBox = new TextBox { Location = new Point(0, 343), Size = new Size(684, 26), BackColor = Theme.Panel,
+                BorderStyle = BorderStyle.FixedSingle, Font = Theme.Body, BackColor = Theme.Surface, ForeColor = Theme.Text,
+                Location = new Point(22, 182), Size = new Size(716, 102), Text = "Release notes will appear here when an update is available." };
+            updateCard.Controls.Add(releaseNotes);
+            updatesPage.Controls.Add(updateCard);
+
+            GamingCard feedCard = new GamingCard { Location = new Point(0, 324), Size = new Size(760, 152), AccentStripe = Theme.BorderBright };
+            Label feedLabel = Theme.Label("Update feed", Theme.CardTitle, Theme.Text);
+            feedLabel.Location = new Point(22, 16); feedCard.Controls.Add(feedLabel);
+            feedBox = new TextBox { Location = new Point(22, 46), Size = new Size(716, 26), BackColor = Theme.Surface,
                 ForeColor = Theme.Text, Font = Theme.Body, Text = Updates.CurrentFeed(store), AccessibleName = "Trusted HTTPS update feed" };
-            pages[3].Controls.Add(feedBox);
+            feedCard.Controls.Add(feedBox);
             Label feedHint = new Label { Text = "Use SpaYco's official feed, or a mirror you trust. The feed controls which software is installed.",
-                Font = Theme.Small, ForeColor = Theme.Dim, Location = new Point(0, 381), Size = new Size(684, 38) };
-            pages[3].Controls.Add(feedHint);
+                Font = Theme.Small, ForeColor = Theme.Dim, BackColor = Theme.Panel, Location = new Point(22, 82), Size = new Size(716, 24) };
+            feedCard.Controls.Add(feedHint);
             CheckBox autoUpdates = new CheckBox { Text = "Check for updates when the launcher opens", AutoSize = true,
-                Location = new Point(0, 435), Font = Theme.Body, ForeColor = Theme.Text, Checked = store.Get("auto_updates", "1") == "1" };
+                Location = new Point(22, 114), Font = Theme.Body, ForeColor = Theme.Text, Checked = store.Get("auto_updates", "1") == "1" };
             autoUpdates.CheckedChanged += delegate { store.Set("auto_updates", autoUpdates.Checked ? "1" : "0"); store.Save(); };
-            pages[3].Controls.Add(autoUpdates);
-            BuildChangelog(pages[4]);
-            Panel footer = new Panel { BackColor = Theme.Panel, Location = new Point(208, 630), Size = new Size(792, 110) };
+            feedCard.Controls.Add(autoUpdates);
+            updatesPage.Controls.Add(feedCard);
+
+            // Page 5: Changelog
+            BuildChangelog(pages[5].Content);
+
+            // Bottom Play Dock
+            Panel footer = new Panel { BackColor = Theme.Surface, Location = new Point(237, 668), Size = new Size(883, 92) };
             shellFooter = footer;
-            status = new Label { Font = Theme.Small, ForeColor = Theme.Dim, Location = new Point(36, 20), Size = new Size(440, 68),
-                Text = "Your settings are saved automatically. F1 opens them while playing." };
+            footerRule = new Panel { BackColor = Theme.Border, Location = Point.Empty, Size = new Size(883, 1) };
+            footer.Controls.Add(footerRule);
+            status = new Label { Font = Theme.Small, ForeColor = Theme.Dim, BackColor = Theme.Surface,
+                Location = new Point(36, 18), Size = new Size(540, 56),
+                Text = "Settings save automatically. Press F1 while playing to tune live options." };
             footer.Controls.Add(status);
-            playButton = Theme.Button("Play game", true);
-            playButton.Location = new Point(512, 27); playButton.Size = new Size(244, 52);
+            playButton = new PlayCtaButton { Text = "Play game", Sublabel = "Direct3D 12 Runtime", Location = new Point(592, 18), Size = new Size(256, 56) };
             playButton.Click += delegate { Play(); }; footer.Controls.Add(playButton);
             Controls.Add(footer); AcceptButton = playButton;
             SelectPage(0);
@@ -2421,19 +2566,23 @@ namespace OceanDrive
             // rather than hiding the Play button below a whole-window scrollbar.
             AutoScroll = false; AutoScrollMinSize = Size.Empty;
             shellSidebar.Height = ClientSize.Height;
+            sidebarRule.Left = shellSidebar.Right;
+            sidebarRule.Height = ClientSize.Height;
+            shellFooter.Left = sidebarRule.Right;
             shellFooter.Top = ClientSize.Height - shellFooter.Height;
             shellFooter.Width = ClientSize.Width - shellFooter.Left;
-            int gap = shellFooter.Left / 6;
+            footerRule.Width = shellFooter.Width;
+            int gap = Math.Max(20, shellSidebar.Width / 7);
             playButton.Left = shellFooter.Width - gap - playButton.Width;
             status.Width = Math.Max(40, playButton.Left - status.Left - gap);
-            foreach (Panel page in pages)
+            headerRule.Width = Math.Max(160, ClientSize.Width - headerRule.Left - gap);
+            foreach (LauncherPage entry in pages)
             {
-                page.Height = Math.Max(80, shellFooter.Top - page.Top - gap / 2);
-                page.Width = Math.Max(160, ClientSize.Width - page.Left - gap);
+                entry.Content.Height = Math.Max(80, shellFooter.Top - entry.Content.Top - gap / 2);
+                entry.Content.Width = Math.Max(160, ClientSize.Width - entry.Content.Left - gap);
             }
             pageSubtitle.AutoSize = false; pageSubtitle.AutoEllipsis = true;
-            pageSubtitle.Size = new Size(pages[0].Width, gap);
-            // Navigation stays compact; utility links scroll on very small displays.
+            pageSubtitle.Size = new Size(pages[0].Content.Width, Math.Max(24, gap));
             shellSidebar.AutoScroll = true;
         }
 
@@ -2465,24 +2614,25 @@ namespace OceanDrive
             Font subFont = Scaling.Font("Segoe UI Semibold", 10.5f);
             foreach (string[] entry in releases)
             {
-                Panel card = new Panel { BackColor = Theme.Panel, Location = new Point(0, y), Width = 684 };
+                GamingCard card = new GamingCard { Location = new Point(0, y), Width = 760, AccentStripe = Theme.Accent };
                 Label ver = Theme.Label(entry[0], titleFont, Theme.Accent);
-                ver.Location = new Point(18, 14);
+                ver.Location = new Point(22, 16);
                 card.Controls.Add(ver);
-                Label sub = Theme.Label(entry[1], subFont, Theme.Dim);
-                sub.Location = new Point(18 + ver.PreferredWidth + 10, 17);
+                Label sub = Theme.Label(entry[1], subFont, Theme.Text);
+                sub.Location = new Point(22 + ver.PreferredWidth + 12, 19);
                 card.Controls.Add(sub);
                 Label notes = new Label
                 {
                     Text = entry[2],
                     Font = Theme.Body,
-                    ForeColor = Theme.Text,
-                    Location = new Point(18, 46),
-                    MaximumSize = new Size(648, 0),
+                    ForeColor = Theme.Dim,
+                    BackColor = Theme.Panel,
+                    Location = new Point(22, 48),
+                    MaximumSize = new Size(716, 0),
                     AutoSize = true
                 };
                 card.Controls.Add(notes);
-                card.Height = notes.Location.Y + notes.PreferredHeight + 16;
+                card.Height = notes.Location.Y + notes.PreferredHeight + 18;
                 page.Controls.Add(card);
                 y = card.Bottom + 14;
             }
@@ -2491,19 +2641,16 @@ namespace OceanDrive
 
         void SelectPage(int selected)
         {
-            string[] subtitles = { "Your game, your settings. Ready when you are.", "Tune the picture, performance and runtime.",
-                "Keep your game, runtime and cache in the right place.", "New builds, without setting everything up again.",
-                "Recent changes and improvements in Ocean Drive." };
             for (int i = 0; i < pages.Count; i++)
             {
-                pages[i].Visible = i == selected;
-                navigation[i].BackColor = i == selected ? Theme.Accent : Theme.Panel;
-                navigation[i].ForeColor = i == selected ? Theme.Back : Theme.Text;
-                navigation[i].AccessibleDescription = i == selected ? "Selected page" : "Open page";
+                bool active = i == selected;
+                pages[i].Content.Visible = active;
+                pages[i].Button.Selected = active;
+                pages[i].Button.AccessibleDescription = active ? "Selected page" : "Open page";
             }
-            pageTitle.Text = navigation[selected].Text;
-            pageSubtitle.Text = subtitles[selected];
-            AcceptButton = selected == 3 ? checkUpdates : playButton;
+            pageTitle.Text = pages[selected].Title;
+            pageSubtitle.Text = pages[selected].Subtitle;
+            AcceptButton = pages[selected].Key == "updates" ? (IButtonControl)checkUpdates : playButton;
         }
 
         void RefreshDashboard()
@@ -2511,13 +2658,36 @@ namespace OceanDrive
             string exe = store.Get("game_exe", "");
             bool exists = File.Exists(exe);
             libraryState.Text = exists ? "Game folder connected" : "Connect your game folder";
-            libraryState.ForeColor = exists ? Theme.Text : Theme.Accent;
+            libraryState.ForeColor = exists ? Theme.Good : Theme.Accent;
             libraryPath.Text = exists ? Path.GetDirectoryName(exe) : "Choose the folder containing your own copy to get started.";
-            settingsSummary.Text = (card.Name.Length > 0 ? card.Name : "Graphics adapter not detected") + "\r\n" +
-                store.Get("resolution", "1080") + (store.Get("resolution", "1080") == "4k" ? "" : "p") +
-                "  /  DLSS: " + store.Get("dlss", "balanced") + "  /  Frame generation: " +
-                (store.Get("framegen", "1") == "0" ? "off" : store.Get("framegen", "1") == "1" ? "2x" : store.Get("framegen", "1") == "3" ? "3x" : store.Get("framegen", "1") == "4" ? "4x" : store.Get("framegen", "1")) +
-                "  /  RT: " + store.Get("raytracing", "auto");
+            heroBanner.SetStatus(exists ? "READY TO LAUNCH" : "SETUP REQUIRED", exists ? Theme.Good : Theme.Gold);
+
+            string res = store.Get("resolution", "1080");
+            string resLabel = res == "4k" ? "4K UHD" : res + "p";
+            string disp = store.Get("display", "fullscreen");
+            badgeRes.Set("Display", resLabel + " \u2022 " + (disp == "borderless" ? "Borderless" : disp == "windowed" ? "Windowed" : "Fullscreen"), Theme.Cyan);
+
+            string dlss = store.Get("dlss", "balanced");
+            badgeUpscaler.Set("Upscaler", dlss == "off" ? "Native (Off)" : "DLSS " + CultureInfo.InvariantCulture.TextInfo.ToTitleCase(dlss),
+                dlss == "off" ? Theme.Dim : Theme.Cyan);
+
+            string fg = store.Get("framegen", "1");
+            string fgLabel = fg == "0" ? "Off" : fg == "1" ? "DLSS 2x" : fg == "3" ? "DLSS 3x MFG" : fg == "4" ? "DLSS 4x MFG"
+                : fg == "fsr" ? "AMD FSR 3" : fg == "lossless" ? "Lossless" : fg;
+            badgeFg.Set("Frame Gen", fgLabel, fg == "0" ? Theme.Muted : Theme.Good);
+
+            string rt = store.Get("raytracing", "auto");
+            badgeRt.Set("Ray Tracing", CultureInfo.InvariantCulture.TextInfo.ToTitleCase(rt), Theme.Accent);
+
+            int trainerActive = trainerHub != null ? trainerHub.ActiveCount : 0;
+            bool trainerOn = trainerHub != null && trainerHub.IsEnabled;
+            badgeTrainer.Set("Trainer", trainerOn ? (trainerActive == 0 ? "Armed" : trainerActive + " Active") : "Disabled",
+                trainerOn ? Theme.Cyan : Theme.Muted);
+            if (trainerNav != null) trainerNav.SetBadge(trainerOn ? (trainerActive > 0 ? trainerActive + " ON" : "ON") : "", Theme.Cyan);
+
+            string profile = store.Get("profile", "1");
+            string inputMode = store.Get("input", "kbm") == "controller" ? "Pad" : "KBM";
+            badgeProfile.Set("Input & Save", inputMode + " \u2022 Slot " + profile, Theme.Gold);
         }
 
         TextBox PathRow(string label, int x, int y, int w, Action pick, Control parent)
@@ -2525,7 +2695,7 @@ namespace OceanDrive
             Label l = Theme.Label(label, Scaling.Font("Segoe UI Semibold", 11f), Theme.Text);
             l.Location = new Point(x, y);
             TextBox t = new TextBox();
-            t.ReadOnly = true; t.BackColor = Theme.Panel; t.ForeColor = Theme.Text; t.BorderStyle = BorderStyle.FixedSingle;
+            t.ReadOnly = true; t.BackColor = Theme.Surface; t.ForeColor = Theme.Text; t.BorderStyle = BorderStyle.FixedSingle;
             t.Font = Theme.Body; t.AccessibleName = label;
             t.Location = new Point(x, y + 34); t.Width = w - 112;
             Button b = Theme.Button("Browse...", false);
@@ -2580,7 +2750,11 @@ namespace OceanDrive
                         : "You have the latest version on this feed.";
                     releaseNotes.Text = string.IsNullOrEmpty(release.notes) ? "No release notes provided." : release.notes.Replace("\n", "\r\n");
                     installUpdate.Enabled = newer;
-                    if (newer) { navigation[3].Text = "Updates (new)"; if (quiet) status.Text = "Ocean Drive " + release.version + " is available in Updates."; }
+                    if (newer)
+                    {
+                        if (updatesNav != null) updatesNav.SetBadge("NEW", Theme.Accent);
+                        if (quiet) status.Text = "Ocean Drive " + release.version + " is available in Updates.";
+                    }
                 });
             });
         }
@@ -3027,7 +3201,8 @@ namespace OceanDrive
                 FileInfo layer = new FileInfo(Victory);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in toolEnv)
-                    if (Array.IndexOf(Settings.NotOfShaders, p.Key.ToUpperInvariant()) < 0) parts.Add(p.Key + "=" + p.Value);
+                    if (!p.Key.StartsWith("VICTORY_TRAINER", StringComparison.OrdinalIgnoreCase)
+                        && Array.IndexOf(Settings.NotOfShaders, p.Key.ToUpperInvariant()) < 0) parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
                 string stamp = layer.Length + " " + layer.LastWriteTimeUtc.Ticks + " " + Path.GetDirectoryName(exe) + " " + string.Join(" ", parts.ToArray());
                 string stampFile = Path.Combine(Store.Dir, "prepared.txt");

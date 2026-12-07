@@ -1,0 +1,635 @@
+// Reusable gaming shell controls for Ocean Drive.
+// C# 5 compatible (.NET Framework 4.0 csc.exe).
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+
+namespace OceanDrive
+{
+    static class Draw
+    {
+        public static GraphicsPath RoundRect(Rectangle bounds, int radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            int w = Math.Max(1, bounds.Width);
+            int h = Math.Max(1, bounds.Height);
+            int d = Math.Min(Math.Max(1, radius * 2), Math.Min(w, h));
+            if (d <= 2)
+            {
+                path.AddRectangle(bounds);
+                return path;
+            }
+            Rectangle arc = new Rectangle(bounds.X, bounds.Y, d, d);
+            path.AddArc(arc, 180, 90);
+            arc.X = bounds.Right - d;
+            path.AddArc(arc, 270, 90);
+            arc.Y = bounds.Bottom - d;
+            path.AddArc(arc, 0, 90);
+            arc.X = bounds.Left;
+            path.AddArc(arc, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        public static void FillRoundRect(Graphics g, Brush brush, Rectangle bounds, int radius)
+        {
+            using (GraphicsPath path = RoundRect(bounds, radius))
+                g.FillPath(brush, path);
+        }
+
+        public static void DrawRoundRect(Graphics g, Pen pen, Rectangle bounds, int radius)
+        {
+            using (GraphicsPath path = RoundRect(bounds, radius))
+                g.DrawPath(pen, path);
+        }
+    }
+
+    class LauncherPage
+    {
+        public string Key;
+        public string Group;
+        public string Title;
+        public string Subtitle;
+        public string Glyph;
+        public Panel Content;
+        public NavButton Button;
+    }
+
+    class NavButton : Control
+    {
+        bool selected;
+        bool hovered;
+        string glyph = "";
+        string badge = "";
+        Color badgeColor = Theme.Cyan;
+
+        public NavButton()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Cursor = Cursors.Hand;
+            Font = Theme.Body;
+            TabStop = true;
+            Size = new Size(192, 38);
+        }
+
+        public bool Selected
+        {
+            get { return selected; }
+            set
+            {
+                if (selected == value) return;
+                selected = value;
+                Invalidate();
+            }
+        }
+
+        public string Glyph
+        {
+            get { return glyph; }
+            set { glyph = value ?? ""; Invalidate(); }
+        }
+
+        public void SetBadge(string text, Color color)
+        {
+            badge = text ?? "";
+            badgeColor = color;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hovered = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space)
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+
+            if (selected)
+            {
+                using (LinearGradientBrush bg = new LinearGradientBrush(rect,
+                    Color.FromArgb(58, Theme.Accent), Color.FromArgb(24, Theme.SurfaceAlt), 0f))
+                {
+                    Draw.FillRoundRect(g, bg, rect, 7);
+                }
+                using (Pen border = new Pen(Color.FromArgb(120, Theme.Accent), 1f))
+                    Draw.DrawRoundRect(g, border, rect, 7);
+
+                Rectangle bar = new Rectangle(3, 8, 4, Math.Max(8, Height - 16));
+                using (SolidBrush barBrush = new SolidBrush(Theme.Accent))
+                    Draw.FillRoundRect(g, barBrush, bar, 2);
+            }
+            else if (hovered)
+            {
+                using (SolidBrush bg = new SolidBrush(Theme.SurfaceAlt))
+                    Draw.FillRoundRect(g, bg, rect, 7);
+                using (Pen border = new Pen(Theme.Border, 1f))
+                    Draw.DrawRoundRect(g, border, rect, 7);
+            }
+
+            if (Focused)
+            {
+                using (Pen focusPen = new Pen(Theme.Cyan, 1f))
+                    Draw.DrawRoundRect(g, focusPen, Rectangle.Inflate(rect, -1, -1), 6);
+            }
+
+            int left = 14;
+            if (glyph.Length > 0)
+            {
+                Color glyphColor = selected ? Theme.Accent : hovered ? Theme.Text : Theme.Dim;
+                TextRenderer.DrawText(g, glyph, Theme.CardTitle, new Rectangle(left, 0, 22, Height),
+                    glyphColor, TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
+                left += 24;
+            }
+
+            int rightPad = 10;
+            if (badge.Length > 0)
+            {
+                Size badgeSize = TextRenderer.MeasureText(badge, Theme.Kicker);
+                int bw = badgeSize.Width + 10;
+                int bh = Math.Max(16, Height - 20);
+                Rectangle bRect = new Rectangle(Width - bw - 10, (Height - bh) / 2, bw, bh);
+                using (SolidBrush bb = new SolidBrush(Color.FromArgb(42, badgeColor)))
+                    Draw.FillRoundRect(g, bb, bRect, bh / 2);
+                using (Pen bp = new Pen(Color.FromArgb(140, badgeColor), 1f))
+                    Draw.DrawRoundRect(g, bp, bRect, bh / 2);
+                TextRenderer.DrawText(g, badge, Theme.Kicker, bRect, badgeColor,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
+                rightPad += bw + 6;
+            }
+
+            Font textFont = selected ? Scaling.Font("Segoe UI Semibold", 9.5f) : Theme.Body;
+            Color textColor = selected ? Theme.Text : hovered ? Theme.Text : Theme.Dim;
+            Rectangle textRect = new Rectangle(left, 0, Math.Max(20, Width - left - rightPad), Height);
+            TextRenderer.DrawText(g, Text, textFont, textRect, textColor,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    class GamingCard : Panel
+    {
+        Color accentColor = Color.Empty;
+        bool topStripe;
+
+        public GamingCard()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Panel;
+        }
+
+        public Color AccentStripe
+        {
+            get { return accentColor; }
+            set { accentColor = value; Invalidate(); }
+        }
+
+        public bool TopStripe
+        {
+            get { return topStripe; }
+            set { topStripe = value; Invalidate(); }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // Filled in OnPaint inside rounded region; paint parent BackColor outside corners.
+            Color bg = Parent != null ? Parent.BackColor : Theme.Back;
+            using (SolidBrush b = new SolidBrush(bg))
+                e.Graphics.FillRectangle(b, ClientRectangle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+
+            using (SolidBrush fill = new SolidBrush(BackColor))
+                Draw.FillRoundRect(g, fill, rect, 10);
+
+            using (Pen border = new Pen(Theme.Border, 1f))
+                Draw.DrawRoundRect(g, border, rect, 10);
+
+            if (!accentColor.IsEmpty)
+            {
+                if (topStripe)
+                {
+                    Rectangle stripe = new Rectangle(12, 1, Math.Max(24, Width - 24), 3);
+                    using (LinearGradientBrush sb = new LinearGradientBrush(stripe,
+                        accentColor, Color.FromArgb(40, accentColor), 0f))
+                        g.FillRectangle(sb, stripe);
+                }
+                else
+                {
+                    Rectangle stripe = new Rectangle(1, 14, 3, Math.Max(16, Height - 28));
+                    using (SolidBrush sb = new SolidBrush(accentColor))
+                        Draw.FillRoundRect(g, sb, stripe, 2);
+                }
+            }
+        }
+    }
+
+    class HeroBanner : Control
+    {
+        string versionText = "";
+        string gpuText = "";
+        string statusTag = "READY";
+        Color statusColor = Theme.Good;
+
+        public HeroBanner()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Panel;
+        }
+
+        public string VersionText
+        {
+            get { return versionText; }
+            set { versionText = value ?? ""; Invalidate(); }
+        }
+
+        public string GpuText
+        {
+            get { return gpuText; }
+            set { gpuText = value ?? ""; Invalidate(); }
+        }
+
+        public void SetStatus(string label, Color color)
+        {
+            statusTag = label ?? "";
+            statusColor = color;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+
+            using (GraphicsPath clip = Draw.RoundRect(rect, 12))
+            {
+                g.SetClip(clip);
+
+                // Deep neon-noir skyline backdrop
+                using (LinearGradientBrush bg = new LinearGradientBrush(rect,
+                    Color.FromArgb(24, 21, 44), Color.FromArgb(48, 18, 42), 25f))
+                {
+                    g.FillRectangle(bg, rect);
+                }
+
+                // Glowing sunset orb on right horizon
+                int sunSize = Math.Max(90, Height - 32);
+                Rectangle sunRect = new Rectangle(Width - sunSize - 32, (Height - sunSize) / 2 - 4, sunSize, sunSize);
+                using (LinearGradientBrush sunBrush = new LinearGradientBrush(sunRect,
+                    Color.FromArgb(95, Theme.Gold), Color.FromArgb(75, Theme.Accent), 90f))
+                {
+                    g.FillEllipse(sunBrush, sunRect);
+                }
+
+                // Subtle synthwave horizon lines across lower third
+                int horizonY = (int)(Height * 0.62f);
+                using (Pen gridPen = new Pen(Color.FromArgb(26, Theme.Cyan), 1f))
+                {
+                    for (int i = 0; i < 6; i++)
+                    {
+                        int y = horizonY + i * Math.Max(6, (Height - horizonY) / 6);
+                        g.DrawLine(gridPen, 0, y, Width, y);
+                    }
+                }
+
+                // Subtle palm/city silhouette blocks on right
+                using (SolidBrush city = new SolidBrush(Color.FromArgb(135, 12, 11, 20)))
+                {
+                    int rx = Width - 220;
+                    int[] widths = { 22, 16, 30, 18, 28, 14, 24, 34 };
+                    int[] heights = { 46, 72, 58, 92, 66, 48, 84, 52 };
+                    int cx = rx;
+                    for (int i = 0; i < widths.Length && cx < Width; i++)
+                    {
+                        int bh = Math.Min(Height - 16, heights[i]);
+                        g.FillRectangle(city, cx, Height - bh, widths[i], bh);
+                        cx += widths[i] + 4;
+                    }
+                }
+
+                // Left dark readability scrim
+                using (LinearGradientBrush scrim = new LinearGradientBrush(
+                    new Rectangle(0, 0, (int)(Width * 0.72f), Height),
+                    Color.FromArgb(215, 14, 13, 24), Color.FromArgb(0, 14, 13, 24), 0f))
+                {
+                    g.FillRectangle(scrim, 0, 0, (int)(Width * 0.72f), Height);
+                }
+
+                g.ResetClip();
+            }
+
+            using (Pen border = new Pen(Theme.BorderBright, 1f))
+                Draw.DrawRoundRect(g, border, rect, 12);
+
+            int pad = 26;
+            // Top badge row: BUILD pill + Status pill
+            int bx = pad;
+            int by = 22;
+            bx = DrawChip(g, bx, by, "VICTORY ENGINE", Theme.Cyan) + 8;
+            if (versionText.Length > 0)
+                bx = DrawChip(g, bx, by, "v" + versionText, Theme.Gold) + 8;
+            if (statusTag.Length > 0)
+                DrawChip(g, bx, by, statusTag, statusColor);
+
+            // Title & tagline
+            Font titleFont = Scaling.Font("Bahnschrift", 30f, FontStyle.Bold);
+            Rectangle titleRect = new Rectangle(pad, 52, Width - pad * 2, 52);
+            TextRenderer.DrawText(g, "OCEAN DRIVE", titleFont, titleRect, Theme.Text,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+            Rectangle subRect = new Rectangle(pad + 2, 108, Width - pad * 2, 24);
+            TextRenderer.DrawText(g, "Native Direct3D 12 compatibility hub  \u2022  Custom runtime, upscaling & trainer",
+                Theme.Body, subRect, Theme.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            if (gpuText.Length > 0)
+            {
+                Rectangle gpuRect = new Rectangle(pad + 2, Height - 38, Width - pad * 2, 22);
+                TextRenderer.DrawText(g, "GPU: " + gpuText, Theme.Small, gpuRect, Theme.Cyan,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        static int DrawChip(Graphics g, int x, int y, string text, Color color)
+        {
+            Size s = TextRenderer.MeasureText(text, Theme.Kicker);
+            int w = s.Width + 14;
+            int h = 21;
+            Rectangle r = new Rectangle(x, y, w, h);
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(44, color)))
+                Draw.FillRoundRect(g, bg, r, h / 2);
+            using (Pen border = new Pen(Color.FromArgb(145, color), 1f))
+                Draw.DrawRoundRect(g, border, r, h / 2);
+            TextRenderer.DrawText(g, text, Theme.Kicker, r, color,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
+            return x + w;
+        }
+    }
+
+    class PillBadge : Control
+    {
+        string caption = "";
+        string value = "";
+        Color accent = Theme.Cyan;
+
+        public PillBadge()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Size = new Size(192, 52);
+        }
+
+        public void Set(string newCaption, string newValue, Color newAccent)
+        {
+            caption = newCaption ?? "";
+            value = newValue ?? "";
+            accent = newAccent;
+            Invalidate();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Color bg = Parent != null ? Parent.BackColor : Theme.Panel;
+            using (SolidBrush b = new SolidBrush(bg))
+                e.Graphics.FillRectangle(b, ClientRectangle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+
+            using (SolidBrush fill = new SolidBrush(Theme.SurfaceAlt))
+                Draw.FillRoundRect(g, fill, rect, 8);
+            using (Pen border = new Pen(Theme.Border, 1f))
+                Draw.DrawRoundRect(g, border, rect, 8);
+
+            // Status indicator dot
+            using (SolidBrush dot = new SolidBrush(accent))
+                g.FillEllipse(dot, 12, 13, 7, 7);
+
+            Rectangle capRect = new Rectangle(24, 7, Math.Max(20, Width - 32), 18);
+            TextRenderer.DrawText(g, caption.ToUpperInvariant(), Theme.Kicker, capRect, Theme.Dim,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            Rectangle valRect = new Rectangle(12, 24, Math.Max(20, Width - 22), Math.Max(18, Height - 28));
+            TextRenderer.DrawText(g, value, Scaling.Font("Segoe UI Semibold", 9.5f), valRect, Theme.Text,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    class ToggleSwitch : Control
+    {
+        bool isChecked;
+        bool hovered;
+        Color onColor = Theme.Cyan;
+
+        public event EventHandler CheckedChanged;
+
+        public ToggleSwitch()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Size = new Size(46, 24);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+        }
+
+        public bool Checked
+        {
+            get { return isChecked; }
+            set
+            {
+                if (isChecked == value) return;
+                isChecked = value;
+                Invalidate();
+                EventHandler handler = CheckedChanged;
+                if (handler != null) handler(this, EventArgs.Empty);
+            }
+        }
+
+        public Color OnColor
+        {
+            get { return onColor; }
+            set { onColor = value; Invalidate(); }
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hovered = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnClick(EventArgs e)
+        {
+            if (Enabled) Checked = !Checked;
+            base.OnClick(e);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if ((e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter) && Enabled)
+            {
+                Checked = !Checked;
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Color bg = Parent != null ? Parent.BackColor : Theme.Panel;
+            using (SolidBrush b = new SolidBrush(bg))
+                e.Graphics.FillRectangle(b, ClientRectangle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle track = new Rectangle(1, 1, Width - 3, Height - 3);
+            int radius = track.Height / 2;
+
+            Color fill = !Enabled ? Theme.Surface : isChecked ? Color.FromArgb(46, onColor) : Theme.SurfaceAlt;
+            Color stroke = !Enabled ? Theme.Border : isChecked ? onColor : hovered ? Theme.BorderBright : Theme.Border;
+            Color thumb = !Enabled ? Theme.Muted : isChecked ? onColor : Theme.Dim;
+
+            using (SolidBrush tb = new SolidBrush(fill))
+                Draw.FillRoundRect(g, tb, track, radius);
+            using (Pen tp = new Pen(stroke, 1.2f))
+                Draw.DrawRoundRect(g, tp, track, radius);
+
+            int knobSize = track.Height - 6;
+            int knobX = isChecked ? track.Right - knobSize - 3 : track.Left + 3;
+            int knobY = track.Top + 3;
+            using (SolidBrush kb = new SolidBrush(thumb))
+                g.FillEllipse(kb, knobX, knobY, knobSize, knobSize);
+        }
+    }
+
+    class PlayCtaButton : Control, IButtonControl
+    {
+        bool hovered;
+        bool pressed;
+        bool isDefault;
+        DialogResult dialogResult = DialogResult.None;
+        string sublabel = "Direct3D 12 Runtime";
+
+        public PlayCtaButton()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Cursor = Cursors.Hand;
+            Size = new Size(256, 56);
+            Font = Scaling.Font("Segoe UI Semibold", 11.5f);
+            TabStop = true;
+        }
+
+        public string Sublabel
+        {
+            get { return sublabel; }
+            set { sublabel = value ?? ""; Invalidate(); }
+        }
+
+        public DialogResult DialogResult
+        {
+            get { return dialogResult; }
+            set { dialogResult = value; }
+        }
+
+        public void NotifyDefault(bool value)
+        {
+            isDefault = value;
+            Invalidate();
+        }
+
+        public void PerformClick()
+        {
+            if (CanSelect && Enabled) OnClick(EventArgs.Empty);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hovered = false; pressed = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { pressed = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { pressed = false; Invalidate(); base.OnMouseUp(e); }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if ((e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter) && Enabled)
+            {
+                PerformClick();
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Color bg = Parent != null ? Parent.BackColor : Theme.Surface;
+            using (SolidBrush b = new SolidBrush(bg))
+                e.Graphics.FillRectangle(b, ClientRectangle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+
+            if (!Enabled)
+            {
+                using (SolidBrush disabledBg = new SolidBrush(Theme.Panel))
+                    Draw.FillRoundRect(g, disabledBg, rect, 10);
+                using (Pen border = new Pen(Theme.Border, 1f))
+                    Draw.DrawRoundRect(g, border, rect, 10);
+                TextRenderer.DrawText(g, Text, Font, rect, Theme.Muted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            Color c1 = pressed ? Color.FromArgb(220, 48, 112) : hovered ? Color.FromArgb(255, 102, 158) : Theme.Accent;
+            Color c2 = pressed ? Color.FromArgb(225, 86, 68) : hovered ? Color.FromArgb(255, 132, 98) : Color.FromArgb(255, 106, 86);
+
+            using (LinearGradientBrush fill = new LinearGradientBrush(rect, c1, c2, 12f))
+                Draw.FillRoundRect(g, fill, rect, 10);
+
+            if (isDefault || Focused)
+            {
+                using (Pen glow = new Pen(Color.FromArgb(140, 255, 220, 236), 1.2f))
+                    Draw.DrawRoundRect(g, glow, rect, 10);
+            }
+
+            int centerOffset = sublabel.Length > 0 ? -7 : 0;
+            Rectangle mainRect = new Rectangle(14, centerOffset, Width - 28, Height);
+            TextRenderer.DrawText(g, "\u25B6  " + Text.ToUpperInvariant(), Font, mainRect, Theme.Back,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+            if (sublabel.Length > 0)
+            {
+                Rectangle subRect = new Rectangle(14, Height / 2 + 4, Width - 28, Height / 2 - 8);
+                TextRenderer.DrawText(g, sublabel, Theme.Kicker, subRect, Color.FromArgb(220, 18, 12, 22),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
+            }
+        }
+    }
+}

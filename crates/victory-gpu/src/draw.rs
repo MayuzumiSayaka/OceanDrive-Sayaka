@@ -441,8 +441,11 @@ pub(crate) struct State {
     /// Generation bumped on root/heap/target/upload changes for graphics
     /// (`[0]`) and compute (`[1]`).
     bind_gen: [u64; 2],
+    /// Bitmask of graphics (`[0]`) / compute (`[1]`) root slots `< 64`
+    /// modified via `set_view` or `set_constants` since the last bind.
+    dirty_roots: [u64; 2],
     /// Snapshot of the last pure-read graphics `bind` that succeeded,
-    /// allowing consecutive identical draws to skip redundant host binding.
+    /// allowing consecutive identical or root-only draws to skip table work.
     last_bound: Option<BoundKey>,
 }
 
@@ -1904,6 +1907,11 @@ impl Sent {
         &mut had[param as usize]
     }
 
+    fn words(&self, compute: bool, param: u32) -> Option<&[u32]> {
+        let had = self.had[usize::from(compute)].get(param as usize)?;
+        (had.kind == Arg::Constants as u8).then_some(had.words.as_slice())
+    }
+
     /// Sets the view at address `value`, or the table at handle `value`, at
     /// root parameter `param`, unless the list has it there.
     ///
@@ -2051,6 +2059,7 @@ impl State {
             input_index,
             input_copies,
             bind_gen,
+            dirty_roots,
             last_bound,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
@@ -2112,11 +2121,14 @@ impl State {
         *input_index = None;
         input_copies.clear();
         *bind_gen = [0; 2];
+        *dirty_roots = [0; 2];
         *last_bound = None;
     }
 
     fn invalidate_bind(&mut self, compute: bool) {
-        self.bind_gen[usize::from(compute)] += 1;
+        let ci = usize::from(compute);
+        self.bind_gen[ci] += 1;
+        self.dirty_roots[ci] = 0;
         if !compute {
             self.last_bound = None;
         }
@@ -2125,6 +2137,7 @@ impl State {
     fn invalidate_all_binds(&mut self) {
         self.bind_gen[0] += 1;
         self.bind_gen[1] += 1;
+        self.dirty_roots = [0; 2];
         self.last_bound = None;
     }
 
@@ -2372,12 +2385,20 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
-        self.invalidate_bind(compute);
+        if !compute && slot < 64 {
+            self.dirty_roots[0] |= 1u64 << slot;
+        } else {
+            self.invalidate_bind(compute);
+        }
         set(self.roots(compute), slot, Root::View(address, size));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
-        self.invalidate_bind(compute);
+        if !compute && slot < 64 {
+            self.dirty_roots[0] |= 1u64 << slot;
+        } else {
+            self.invalidate_bind(compute);
+        }
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -2962,9 +2983,20 @@ impl State {
         }
         let reusable = cfg!(not(feature = "diagnostics")) && !compute && p.can_reuse_bind();
         if reusable && self.last_bound == Some(self.bound_key(list, p.pso.as_raw() as usize)) {
-            return true;
+            let dirty = self.dirty_roots[0];
+            if dirty == 0 {
+                return true;
+            }
+            if p.can_partial_bind() {
+                self.dirty_roots[0] = 0;
+                if self.bind_dirty_roots(list, p, dirty) {
+                    self.last_bound = Some(self.bound_key(list, p.pso.as_raw() as usize));
+                    return true;
+                }
+            }
         }
         self.last_bound = None;
+        self.dirty_roots[usize::from(compute)] = 0;
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -3174,38 +3206,9 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
-                    else {
-                        once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
-                            return false;
-                        }
-                        continue;
-                    };
-                    if srv {
-                        #[cfg(feature = "diagnostics")]
-                        crate::nullviews::clear();
-                        // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
-                            return false;
-                        }
-                        #[cfg(feature = "diagnostics")]
-                        crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
-                        continue;
+                    if !self.bind_title_root_view(list, stage, slot, param, compute, srv) {
+                        return false;
                     }
-                    // A constant buffer view inside a block the list handed
-                    // out: the block's bytes (on 256 bytes of it only).
-                    let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -3263,6 +3266,95 @@ impl State {
         }
         if reusable {
             self.last_bound = Some(self.bound_key(list, p.pso.as_raw() as usize));
+        }
+        true
+    }
+
+    fn bind_title_root_view(
+        &mut self,
+        list: &HostList,
+        stage: &crate::pipeline::host::Stage,
+        slot: u8,
+        param: u32,
+        compute: bool,
+        srv: bool,
+    ) -> bool {
+        let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            once!(slot, "root view: a shader reads one the title did not set");
+            return !srv || root_srv_at(&mut self.sent, list, None, param, compute);
+        };
+        if srv {
+            #[cfg(feature = "diagnostics")]
+            crate::nullviews::clear();
+            let gpu = self.root_srv(list, address, size, stage.plan.biased(slot));
+            if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
+            return true;
+        }
+        let block = self
+            .upload_view(list, address)
+            .map(|(_, _, gpu, _)| gpu)
+            .filter(|gpu| gpu % 256 == 0);
+        let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+            return true;
+        };
+        // SAFETY: an open list; the address is in live memory.
+        unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+        true
+    }
+
+    /// Updates only root slots in `dirty` for a pure-read graphics draw whose
+    /// pipeline, heaps, descriptor tables, and list epochs match the last bind.
+    fn bind_dirty_roots(&mut self, list: &HostList, p: &HostPipeline, dirty: u64) -> bool {
+        for stage in &p.stages {
+            if stage.user_slot_mask & dirty != 0
+                && let Some((param, dwords)) = stage.user_data
+            {
+                let Some(prev) = self.sent.words(false, param) else {
+                    return false;
+                };
+                if prev.len() != dwords as usize {
+                    return false;
+                }
+                let t = stage.translated();
+                let mut values = std::mem::take(&mut self.scratch.values);
+                values.clear();
+                values.extend_from_slice(prev);
+                for u in &t.host.user_data {
+                    if u.slot >= 64 || dirty & (1u64 << u.slot) == 0 {
+                        continue;
+                    }
+                    if u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS) {
+                        values[u.index as usize] = view_bias(&self.graphics, &self.upload_blocks, u.slot, |a| {
+                            self.memo.find(a, 1, Asker::ViewBias)
+                        });
+                    } else if !matches!(u.root, RootType::Table | RootType::Other(_)) {
+                        values[u.index as usize] = self.user_value(false, u.slot, u.root, u.dword);
+                    }
+                }
+                // SAFETY: an open list with the same root signature; `values` covers the parameter.
+                unsafe { self.sent.constants(list, false, param, &values) };
+                self.scratch.values = values;
+            }
+            if stage.root_view_mask & dirty != 0 {
+                for &(slot, param) in &stage.root_cbvs {
+                    if slot < 64 && dirty & (1u64 << slot) != 0 && !self.bind_title_root_view(list, stage, slot, param, false, false) {
+                        return false;
+                    }
+                }
+                for &(slot, param) in &stage.root_srvs {
+                    if slot < 64
+                        && dirty & (1u64 << slot) != 0
+                        && !crate::pipeline::host::is_internal_srv(slot)
+                        && !self.bind_title_root_view(list, stage, slot, param, false, true)
+                    {
+                        return false;
+                    }
+                }
+            }
         }
         true
     }
@@ -7202,33 +7294,42 @@ mod tests {
         state.set_constants(true, 0, &[1], 0);
         assert_eq!(state.last_bound, Some(dummy));
         assert_eq!(state.bind_gen, [0, 1]);
+        assert_eq!(state.dirty_roots, [0, 0]);
 
-        state.set_constants(false, 0, &[2], 0);
+        state.set_constants(false, 2, &[2], 0);
+        assert_eq!(state.last_bound, Some(dummy));
+        assert_eq!(state.bind_gen, [0, 1]);
+        assert_eq!(state.dirty_roots, [1u64 << 2, 0]);
+
+        state.set_view(false, 5, 0x2000, 64);
+        assert_eq!(state.last_bound, Some(dummy));
+        assert_eq!(state.bind_gen, [0, 1]);
+        assert_eq!(state.dirty_roots, [(1u64 << 2) | (1u64 << 5), 0]);
+
+        state.set_quad_mask(0);
         assert!(state.last_bound.is_none());
-        assert_eq!(state.bind_gen, [1, 1]);
+        assert_eq!(state.bind_gen[0], 1);
+        assert_eq!(state.dirty_roots, [0, 0]);
 
         state.last_bound = Some(dummy);
-        state.set_view(false, 1, 0x2000, 64);
+        state.set_table(false, 1, 0x4000);
         assert!(state.last_bound.is_none());
         assert_eq!(state.bind_gen[0], 2);
 
         state.last_bound = Some(dummy);
-        state.set_quad_mask(0);
-        assert!(state.last_bound.is_none());
-        assert_eq!(state.bind_gen[0], 3);
-
-        state.last_bound = Some(dummy);
         state.upload_block(0x3000, 256);
         assert!(state.last_bound.is_none());
-        assert_eq!(state.bind_gen, [4, 2]);
+        assert_eq!(state.bind_gen, [3, 2]);
 
         state.last_bound = Some(dummy);
         state.host_compute_lost();
         assert!(state.last_bound.is_none());
 
         state.last_bound = Some(dummy);
+        state.dirty_roots = [0xff, 0];
         state.clear();
         assert!(state.last_bound.is_none());
         assert_eq!(state.bind_gen, [0, 0]);
+        assert_eq!(state.dirty_roots, [0, 0]);
     }
 }

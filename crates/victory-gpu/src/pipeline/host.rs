@@ -360,8 +360,25 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// Bitmask of title root slots `< 64` whose changes update `user_data`
+    /// without altering tables (`USER_VIEW_BIAS` and root constants).
+    pub(crate) user_slot_mask: u64,
+    /// Bitmask of title root slots `< 64` bound via `root_cbvs` or title
+    /// `root_srvs`.
+    pub(crate) root_view_mask: u64,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
+}
+
+/// Whether root SRV `slot` holds a layer-managed binding rather than a
+/// title view.
+pub(crate) fn is_internal_srv(slot: u8) -> bool {
+    use victory_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites};
+    slot == SLOT_MEMORY
+        || sites::is_rtas_slot(slot)
+        || slot == SLOT_TABLES
+        || slot == SLOT_STRIDES
+        || slot == SLOT_SHIFTS
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -580,6 +597,16 @@ impl HostPipeline {
             })
     }
 
+    /// Whether a cached graphics bind can apply partial root constant and
+    /// root CBV/SRV updates without rescanning descriptor tables.
+    pub(crate) fn can_partial_bind(&self) -> bool {
+        self.can_reuse_bind()
+            && self
+                .stages
+                .iter()
+                .all(|stage| stage.plan.tables.iter().all(|table| table.indexed.is_empty()))
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -647,6 +674,21 @@ impl HostPipeline {
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
+            let user_slot_mask = t.user_data.iter().fold(0u64, |mask, u| {
+                if u.slot < 64
+                    && (u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                        || !matches!(u.root, victory_shader::RootType::Table | victory_shader::RootType::Other(_)))
+                {
+                    mask | (1u64 << u.slot)
+                } else {
+                    mask
+                }
+            });
+            let root_view_mask = t.root_cbvs.iter().fold(0u64, |mask, &s| {
+                if s < 64 { mask | (1u64 << s) } else { mask }
+            }) | t.root_srvs.iter().fold(0u64, |mask, &s| {
+                if s < 64 && !is_internal_srv(s) { mask | (1u64 << s) } else { mask }
+            });
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -657,6 +699,8 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(victory_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                user_slot_mask,
+                root_view_mask,
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();

@@ -2231,9 +2231,11 @@ impl State {
     /// next pipeline set. (The order of the four is inferred from the
     /// hardware's layout of these masks, not read in code.)
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
-        self.invalidate_bind(false);
-        self.quad_mask = Some(mask);
-        self.quad_classed = None;
+        if self.quad_mask != Some(mask) {
+            self.invalidate_bind(false);
+            self.quad_mask = Some(mask);
+            self.quad_classed = None;
+        }
         #[cfg(feature = "diagnostics")]
         {
             quad_count(QuadN::Set, 1);
@@ -2339,13 +2341,16 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.invalidate_all_binds();
-        self.heaps = [0; 2];
+        let mut next = [0; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                next[usize::from(samplers)] = h as usize;
             }
+        }
+        if next != self.heaps {
+            self.invalidate_all_binds();
+            self.heaps = next;
         }
     }
 
@@ -2367,21 +2372,26 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
-        self.invalidate_bind(compute);
-        let slots = &mut self.table_slots[usize::from(compute)];
+        let noted = crate::tablefill::noted(handle);
         let s = slot as usize;
+        let root_same = matches!(self.roots_ref(compute).get(s), Some(Root::Table(h)) if *h == handle);
+        let slots = &mut self.table_slots[usize::from(compute)];
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        let changed = noted.is_some() || at.table != handle || at.described == Described::None || !root_same;
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
-        set(self.roots(compute), slot, Root::Table(handle));
+        if changed {
+            self.invalidate_bind(compute);
+            set(self.roots(compute), slot, Root::Table(handle));
+        }
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
@@ -7312,14 +7322,29 @@ mod tests {
         assert_eq!(state.dirty_roots, [0, 0]);
 
         state.last_bound = Some(dummy);
-        state.set_table(false, 1, 0x4000);
+        state.set_quad_mask(0);
+        assert_eq!(state.last_bound, Some(dummy));
+        assert_eq!(state.bind_gen[0], 1);
+
+        state.set_quad_mask(1);
         assert!(state.last_bound.is_none());
         assert_eq!(state.bind_gen[0], 2);
 
         state.last_bound = Some(dummy);
+        state.set_table(false, 1, 0x4000);
+        assert!(state.last_bound.is_none());
+        assert_eq!(state.bind_gen[0], 3);
+
+        state.table_slots[0][1].described = super::Described::Persistent(0);
+        state.last_bound = Some(dummy);
+        state.set_table(false, 1, 0x4000);
+        assert_eq!(state.last_bound, Some(dummy));
+        assert_eq!(state.bind_gen[0], 3);
+
+        state.last_bound = Some(dummy);
         state.upload_block(0x3000, 256);
         assert!(state.last_bound.is_none());
-        assert_eq!(state.bind_gen, [3, 2]);
+        assert_eq!(state.bind_gen, [4, 2]);
 
         state.last_bound = Some(dummy);
         state.host_compute_lost();

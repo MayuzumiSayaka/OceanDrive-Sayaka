@@ -1312,8 +1312,8 @@ namespace OceanDrive
 
     class LoadingForm : ScaledForm
     {
-        readonly Label stage, detail;
-        readonly ProgressBar bar;
+        readonly Label stage, detail, percentLabel;
+        readonly NeonProgressBar bar;
         readonly Button skip;
         public event Action Cancelled, Skipped;
 
@@ -1326,25 +1326,93 @@ namespace OceanDrive
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(560, 236);
-            Label head = Theme.Label("Getting ready", Theme.Head, Theme.Text);
-            head.Location = new Point(24, 18);
-            stage = Theme.Label("", Theme.Body, Theme.Text);
-            stage.Location = new Point(26, 66);
-            bar = new ProgressBar();
-            bar.Location = new Point(26, 94); bar.Size = new Size(508, 14);
-            bar.Style = ProgressBarStyle.Marquee; bar.MarqueeAnimationSpeed = 25;
-            detail = new Label();
-            detail.Font = Theme.Small; detail.ForeColor = Theme.Dim;
-            detail.Location = new Point(26, 114); detail.Size = new Size(508, 66);
-            Button cancel = Theme.Button("Cancel", false);
-            cancel.Location = new Point(444, 186); cancel.Width = 90;
-            cancel.Click += delegate { if (Cancelled != null) Cancelled(); };
+            ClientSize = new Size(640, 292);
+
+            GamingCard card = new GamingCard
+            {
+                Location = new Point(14, 14),
+                Size = new Size(612, 264),
+                AccentStripe = Theme.Cyan,
+                TopStripe = true
+            };
+            Controls.Add(card);
+
+            PictureBox mark = new PictureBox
+            {
+                Image = Brand.AppIcon.ToBitmap(),
+                SizeMode = PictureBoxSizeMode.Zoom,
+                Location = new Point(22, 18),
+                Size = new Size(34, 34),
+                BackColor = Theme.Panel
+            };
+            card.Controls.Add(mark);
+
+            Label kicker = Theme.Label("PREPARING LAUNCH", Theme.Kicker, Theme.Cyan);
+            kicker.Location = new Point(66, 17);
+            card.Controls.Add(kicker);
+
+            Label head = Theme.Label("OCEAN DRIVE", Scaling.Font("Bahnschrift SemiBold", 15f, FontStyle.Bold), Theme.Text);
+            head.Location = new Point(66, 33);
+            card.Controls.Add(head);
+
+            percentLabel = new Label
+            {
+                Location = new Point(386, 22),
+                Size = new Size(204, 30),
+                Font = Scaling.Font("Bahnschrift SemiBold", 13.5f, FontStyle.Bold),
+                ForeColor = Theme.Cyan,
+                BackColor = Theme.Panel,
+                TextAlign = ContentAlignment.MiddleRight,
+                Text = "WORKING..."
+            };
+            card.Controls.Add(percentLabel);
+
+            Panel rule = new Panel { BackColor = Theme.Border, Location = new Point(22, 66), Size = new Size(568, 1) };
+            card.Controls.Add(rule);
+
+            stage = new Label
+            {
+                Location = new Point(22, 80),
+                Size = new Size(568, 26),
+                Font = Scaling.Font("Segoe UI Semibold", 11.5f, FontStyle.Bold),
+                ForeColor = Theme.Text,
+                BackColor = Theme.Panel,
+                AutoEllipsis = true
+            };
+            card.Controls.Add(stage);
+
+            bar = new NeonProgressBar
+            {
+                Location = new Point(22, 114),
+                Size = new Size(568, 24)
+            };
+            card.Controls.Add(bar);
+
+            detail = new Label
+            {
+                Font = Theme.Body,
+                ForeColor = Theme.Dim,
+                BackColor = Theme.Panel,
+                Location = new Point(22, 148),
+                Size = new Size(568, 52),
+                AutoEllipsis = true
+            };
+            card.Controls.Add(detail);
+
             skip = Theme.Button("Skip: compile while playing", false);
-            skip.Location = new Point(236, 186); skip.Width = 198;
+            skip.Location = new Point(22, 212);
+            skip.Size = new Size(224, 34);
             skip.Visible = false;
             skip.Click += delegate { skip.Enabled = false; if (Skipped != null) Skipped(); };
-            Controls.AddRange(new Control[] { head, stage, bar, detail, skip, cancel });
+            card.Controls.Add(skip);
+
+            Button cancel = Theme.Button("Cancel", false);
+            cancel.Location = new Point(486, 212);
+            cancel.Size = new Size(104, 34);
+            cancel.Click += delegate { if (Cancelled != null) Cancelled(); };
+            card.Controls.Add(cancel);
+
+            FormClosing += delegate { bar.StopAnimation(); };
         }
 
         // done < 0 or total <= 0: no known end (the bar runs to and fro).
@@ -1355,12 +1423,18 @@ namespace OceanDrive
         {
             stage.Text = stageText;
             detail.Text = detailText;
+            bar.SetProgress(done, total);
             if (total > 0 && done >= 0)
             {
-                bar.Style = ProgressBarStyle.Continuous;
-                bar.Maximum = total; bar.Value = Math.Min(done, total);
+                int pct = (int)Math.Min(100, (long)done * 100 / total);
+                percentLabel.Text = pct + "%  (" + Math.Min(done, total) + "/" + total + ")";
+                percentLabel.ForeColor = pct >= 100 ? Theme.Good : Theme.Cyan;
             }
-            else bar.Style = ProgressBarStyle.Marquee;
+            else
+            {
+                percentLabel.Text = "PREPARING";
+                percentLabel.ForeColor = Theme.Accent;
+            }
         }
     }
 

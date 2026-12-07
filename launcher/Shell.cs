@@ -828,4 +828,132 @@ namespace OceanDrive
             }
         }
     }
+
+    class NeonProgressBar : Control
+    {
+        readonly Timer animTimer = new Timer();
+        int done;
+        int total;
+        bool marquee = true;
+        float phase;
+
+        public NeonProgressBar()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Size = new Size(568, 22);
+            BackColor = Theme.Panel;
+            animTimer.Interval = 30;
+            animTimer.Tick += delegate
+            {
+                phase += 0.032f;
+                if (phase > 2.0f) phase -= 2.0f;
+                Invalidate();
+            };
+            animTimer.Start();
+        }
+
+        public void SetProgress(int newDone, int newTotal)
+        {
+            done = newDone;
+            total = newTotal;
+            marquee = !(newTotal > 0 && newDone >= 0);
+            if (!animTimer.Enabled) animTimer.Start();
+            Invalidate();
+        }
+
+        public void StopAnimation()
+        {
+            animTimer.Stop();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) animTimer.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Color bg = Parent != null ? Parent.BackColor : Theme.Panel;
+            using (SolidBrush b = new SolidBrush(bg))
+                e.Graphics.FillRectangle(b, ClientRectangle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            int radius = Math.Max(4, Math.Min(10, Height / 2));
+
+            // Dark inset track
+            using (SolidBrush trackBrush = new SolidBrush(Theme.Surface))
+                Draw.FillRoundRect(g, trackBrush, rect, radius);
+
+            // Subtle HUD tick segments inside track
+            using (Pen tickPen = new Pen(Color.FromArgb(40, Theme.BorderBright), 1f))
+            {
+                for (int tx = 20; tx < Width - 12; tx += 20)
+                    g.DrawLine(tickPen, tx, 4, tx, Height - 5);
+            }
+
+            Rectangle inner = new Rectangle(2, 2, Math.Max(4, Width - 5), Math.Max(4, Height - 5));
+            using (GraphicsPath clip = Draw.RoundRect(inner, Math.Max(3, radius - 2)))
+            {
+                g.SetClip(clip);
+                if (marquee)
+                {
+                    // Smooth ping-pong neon sweep capsule
+                    double t = phase <= 1.0f ? phase : 2.0f - phase;
+                    int pulseW = Math.Max(64, (int)(inner.Width * 0.28));
+                    int travel = Math.Max(1, inner.Width - pulseW);
+                    int px = inner.Left + (int)(t * travel);
+                    Rectangle pulse = new Rectangle(px, inner.Top, pulseW, inner.Height);
+                    using (LinearGradientBrush pb = new LinearGradientBrush(pulse, Theme.Cyan, Theme.Accent, 0f))
+                        Draw.FillRoundRect(g, pb, pulse, Math.Max(3, radius - 2));
+
+                    using (SolidBrush core = new SolidBrush(Color.FromArgb(95, 255, 255, 255)))
+                        Draw.FillRoundRect(g, core, new Rectangle(px + pulseW / 4, inner.Top + 2, pulseW / 2, Math.Max(2, inner.Height / 3)), 2);
+                }
+                else
+                {
+                    double ratio = Math.Max(0.0, Math.Min(1.0, (double)done / total));
+                    int fillW = (int)Math.Round(inner.Width * ratio);
+                    if (fillW > 2)
+                    {
+                        Rectangle fillRect = new Rectangle(inner.Left, inner.Top, fillW, inner.Height);
+                        using (LinearGradientBrush fb = new LinearGradientBrush(
+                            new Rectangle(inner.Left, inner.Top, Math.Max(8, inner.Width), inner.Height),
+                            Theme.Cyan, Theme.Accent, 0f))
+                        {
+                            Draw.FillRoundRect(g, fb, fillRect, Math.Max(3, radius - 2));
+                        }
+
+                        // Moving diagonal sheen highlight across active progress bar
+                        int sheenX = inner.Left + (int)((phase % 1.0f) * (fillW + 80)) - 40;
+                        Rectangle sheen = new Rectangle(sheenX, inner.Top, 40, inner.Height);
+                        using (LinearGradientBrush sb = new LinearGradientBrush(sheen,
+                            Color.FromArgb(0, 255, 255, 255), Color.FromArgb(90, 255, 255, 255), 25f))
+                        {
+                            sb.SetBlendTriangularShape(0.5f);
+                            g.FillRectangle(sb, Rectangle.Intersect(sheen, fillRect));
+                        }
+
+                        // Bright leading edge flare
+                        if (fillW > 6)
+                        {
+                            Rectangle edge = new Rectangle(fillRect.Right - 4, inner.Top + 1, 3, Math.Max(2, inner.Height - 2));
+                            using (SolidBrush eb = new SolidBrush(Color.FromArgb(180, 255, 255, 255)))
+                                g.FillRectangle(eb, edge);
+                        }
+                    }
+                }
+                g.ResetClip();
+            }
+
+            using (Pen border = new Pen(Theme.BorderBright, 1f))
+                Draw.DrawRoundRect(g, border, rect, radius);
+        }
+    }
 }

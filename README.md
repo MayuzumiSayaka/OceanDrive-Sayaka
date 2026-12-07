@@ -20,18 +20,18 @@ See [launcher/README.txt](launcher/README.txt) for controls, runtime options and
 
 ## Benchmarks
 
-Observed on SpaYco's PC on **6 December 2026**, using Ocean Drive **0.9.12**:
+Observed on SpaYco's PC on **7 December 2026**, using Ocean Drive **0.9.12**:
 
 - **CPU:** AMD Ryzen 9 9950X3D (16 cores / 32 threads).
 - **GPU:** NVIDIA GeForce RTX 5080, 16 GB VRAM.
 - **RAM:** 64 GB installed.
-- **Settings:** **4K (3840 x 2160)** output (`Series X` profile), hardware DXR ray tracing enabled, **DLSS Performance** (`1920 x 1088` internal -> `3840 x 2160`), **Frame Generation Off**, fullscreen, uncapped (`VICTORY_FRAME_INTERVAL_MS=0`).
+- **Settings:** **Native 4K (3840 x 2160)** output (`Series X` profile), hardware DXR ray tracing enabled, **DLSS Off**, **Frame Generation Off**, fullscreen, uncapped (`VICTORY_FRAME_INTERVAL_MS=0`).
 
 | Preset | Median sampled FPS | Middle 80% of samples | Average FPS | Range |
 | --- | ---: | ---: | ---: | ---: |
-| **4K RT + DLSS Performance** (16 gameplay intervals, `>= 1,000` draws/frame) | **57.6** | 44.5–60.0 | **54.0** | 36.5–60.0 |
+| **Native 4K RT** (16 gameplay intervals, `>= 1,000` draws/frame) | **48.6** | 39.9–50.8 | **46.2** | 28.6–50.8 |
 
-These are session observations from logged 5-second intervals with at least 1,000 draws/frame (averaging 4,053 draws/frame, from 2,454 to 11,399 draws/frame), not a fixed-scene replay or an external display capture. The percentile bands describe logged intervals, not individual-frame 1% lows. Scenes and settings affect results.
+These are session observations from logged 5-second intervals with at least 1,000 draws/frame (averaging 3,712 draws/frame, from 2,379 to 11,396 draws/frame), not a fixed-scene replay or an external display capture. The percentile bands describe logged intervals, not individual-frame 1% lows. Scenes and settings affect results.
 
 ## Source and builds
 

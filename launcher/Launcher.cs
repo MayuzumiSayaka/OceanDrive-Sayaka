@@ -789,7 +789,6 @@ namespace OceanDrive
             }
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
-            TrainerPage.ApplyEnv(s, env);
             bool softViewsExplicit = false;
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
@@ -2276,7 +2275,7 @@ namespace OceanDrive
             string[] pageDefs = {
                 "play|MAIN|Play|\u25B6|Your game library, live hardware status, and quick launch.",
                 "graphics|CUSTOMIZE|Graphics & system|\u2699|Tune resolution, upscaling, frame generation, and runtime.",
-                "trainer|CUSTOMIZE|Trainer|\u26A1|Toggle gameplay cheats and runtime mods before launch.",
+                "trainer|CUSTOMIZE|Trainer|\u26A1|Kerosene Mod Menu & Trainer (ACDevkit) \u2014 F7 in-game.",
                 "files|SYSTEM|Files|\u25A3|Manage your game folder, Streamline, cache, and shortcuts.",
                 "updates|SYSTEM|Updates|\u21BB|Check for signed launcher and runtime releases.",
                 "changelog|SYSTEM|Changelog|\u2630|Recent changes and milestones in Ocean Drive."
@@ -2679,11 +2678,19 @@ namespace OceanDrive
             string rt = store.Get("raytracing", "auto");
             badgeRt.Set("Ray Tracing", CultureInfo.InvariantCulture.TextInfo.ToTitleCase(rt), Theme.Accent);
 
-            int trainerActive = trainerHub != null ? trainerHub.ActiveCount : 0;
-            bool trainerOn = trainerHub != null && trainerHub.IsEnabled;
-            badgeTrainer.Set("Trainer", trainerOn ? (trainerActive == 0 ? "Armed" : trainerActive + " Active") : "Disabled",
-                trainerOn ? Theme.Cyan : Theme.Muted);
-            if (trainerNav != null) trainerNav.SetBadge(trainerOn ? (trainerActive > 0 ? trainerActive + " ON" : "ON") : "", Theme.Cyan);
+            bool trainerInstalled = trainerHub != null && trainerHub.IsInstalled;
+            bool trainerEnabled = trainerHub != null && trainerHub.IsEnabled;
+            bool trainerUpdate = trainerHub != null && trainerHub.HasUpdate;
+            string trainerVer = trainerHub != null ? trainerHub.InstalledVersion : "";
+            badgeTrainer.Set("Kerosene Trainer",
+                !trainerInstalled ? "Not Installed"
+                : trainerUpdate ? "Update Ready"
+                : trainerEnabled ? ("Active (" + trainerVer + ")")
+                : ("Disabled (" + trainerVer + ")"),
+                trainerUpdate ? Theme.Accent : trainerEnabled ? Theme.Good : trainerInstalled ? Theme.Gold : Theme.Muted);
+            if (trainerNav != null)
+                trainerNav.SetBadge(trainerUpdate ? "UPD" : trainerEnabled ? "ON" : "",
+                    trainerUpdate ? Theme.Accent : Theme.Cyan);
 
             string profile = store.Get("profile", "1");
             string inputMode = store.Get("input", "kbm") == "controller" ? "Pad" : "KBM";
@@ -2850,7 +2857,16 @@ namespace OceanDrive
                 store.Save();
             }
             if (playAtOnce && hasGame) Play();
-            else if (store.Get("auto_updates", "1") == "1") CheckForUpdates(true);
+            else
+            {
+                if (store.Get("auto_updates", "1") == "1") CheckForUpdates(true);
+                if (!playAtOnce)
+                {
+                    trainerHub.AutoCheckAndUpdate(
+                        delegate { return game == null && loading == null && tool == null; },
+                        delegate(string msg) { status.Text = msg; });
+                }
+            }
         }
 
         void PickGame()

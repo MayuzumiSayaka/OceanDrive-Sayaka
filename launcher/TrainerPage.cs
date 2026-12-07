@@ -1,275 +1,454 @@
-// Built-in extensible Trainer hub for Ocean Drive.
-// Add new cheats by appending a TrainerOption entry to Options[]; layout, persistence, and env export are automatic.
+// Kerosene Mod Menu / Trainer hub inside Ocean Drive.
+// Displays the embedded Kerosene logo, manages %LOCALAPPDATA%\victory\mods, auto-updates from GitHub Releases,
+// and gives attribution to ACDevkit and upstream contributors.
 // C# 5 compatible (.NET Framework 4.0 csc.exe).
 using System;
-using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
+using System.IO;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace OceanDrive
 {
-    class TrainerOption
-    {
-        public readonly string Key;
-        public readonly string EnvName;
-        public readonly string Category;
-        public readonly string Title;
-        public readonly string Description;
-        public readonly string Tag;
-
-        public TrainerOption(string key, string envName, string category, string title, string description, string tag)
-        {
-            Key = key;
-            EnvName = envName;
-            Category = category;
-            Title = title;
-            Description = description;
-            Tag = tag ?? "";
-        }
-    }
-
     class TrainerPage
     {
-        public static readonly TrainerOption[] Options = new TrainerOption[] {
-            new TrainerOption("god_mode", "VICTORY_TRAINER_GOD_MODE", "Player",
-                "Invincibility (God Mode)", "Ignore incoming player damage and fatal impacts.", "PLAYER"),
-            new TrainerOption("infinite_stamina", "VICTORY_TRAINER_INF_STAMINA", "Player",
-                "Infinite Sprint & Stamina", "Prevent stamina drain while running, climbing, or dodging.", "PLAYER"),
-            new TrainerOption("super_speed", "VICTORY_TRAINER_SPEED_BOOST", "Player",
-                "Movement Speed Boost", "Apply a faster on-foot movement and sprint multiplier.", "TUNING"),
-
-            new TrainerOption("freeze_time", "VICTORY_TRAINER_FREEZE_TIME", "World & Time",
-                "Freeze Time of Day", "Lock sun angle, sky lighting, and weather progression.", "WORLD"),
-            new TrainerOption("no_police", "VICTORY_TRAINER_NO_WANTED", "World & Time",
-                "Clear & Lock Wanted Level", "Keep pursuit intensity and police response at zero.", "STEALTH"),
-            new TrainerOption("free_camera", "VICTORY_TRAINER_FREE_CAM", "World & Time",
-                "Free Camera / Photo Mode", "Detach camera freely for exploration and screenshots.", "CAMERA"),
-
-            new TrainerOption("infinite_ammo", "VICTORY_TRAINER_INF_AMMO", "Vehicles & Weapons",
-                "Infinite Ammo & No Reload", "Freeze magazine and reserve ammunition counts.", "COMBAT"),
-            new TrainerOption("vehicle_god", "VICTORY_TRAINER_VEHICLE_GOD", "Vehicles & Weapons",
-                "Indestructible Vehicle", "Prevent chassis damage, tire blowouts, and engine stalls.", "VEHICLE"),
-            new TrainerOption("vehicle_boost", "VICTORY_TRAINER_VEHICLE_BOOST", "Vehicles & Weapons",
-                "Super Nitro & Torque", "Unlock boosted acceleration and top-speed scaling.", "VEHICLE")
-        };
-
-        static readonly string[] Categories = { "Player", "World & Time", "Vehicles & Weapons" };
-
         readonly Store store;
-        readonly List<ToggleSwitch> toggles = new List<ToggleSwitch>();
-        readonly ToggleSwitch masterSwitch;
-        readonly PillBadge masterBadge;
-        readonly Label masterSummary;
+        readonly Control host;
+        readonly ToggleSwitch enableSwitch;
+        readonly PillBadge statusBadge;
+        readonly PillBadge versionBadge;
+        readonly Button installButton;
+        readonly Button checkButton;
+        readonly Button uninstallButton;
+        readonly ProgressBar progressBar;
+        readonly Label statusLabel;
+        readonly CheckBox autoUpdateBox;
+
+        KeroseneRelease latestRelease;
+        bool busy;
+        bool suppressingToggle;
 
         public event EventHandler Changed;
 
         public TrainerPage(Store store, Panel page)
         {
             this.store = store;
+            this.host = page;
 
-            GamingCard masterCard = new GamingCard
+            // ---- Card 1: Hero & Kerosene Manager ----
+            GamingCard heroCard = new GamingCard
             {
                 Location = new Point(0, 4),
-                Size = new Size(760, 114),
+                Size = new Size(760, 232),
                 AccentStripe = Theme.Cyan,
                 TopStripe = true
             };
 
-            Label masterTitle = Theme.Label("Trainer Master Switch", Theme.CardTitle, Theme.Text);
-            masterTitle.Location = new Point(22, 16);
-            masterCard.Controls.Add(masterTitle);
-
-            masterBadge = new PillBadge
+            PictureBox logoBox = new PictureBox
             {
-                Location = new Point(22, 46),
-                Size = new Size(190, 48)
+                Location = new Point(22, 20),
+                Size = new Size(72, 72),
+                SizeMode = PictureBoxSizeMode.Zoom,
+                BackColor = Theme.Panel,
+                Image = KeroseneManager.LoadLogo() ?? Brand.AppIcon.ToBitmap()
             };
-            masterCard.Controls.Add(masterBadge);
+            heroCard.Controls.Add(logoBox);
 
-            masterSummary = new Label
+            Label title = Theme.Label("Kerosene Mod Menu & Trainer", Scaling.Font("Segoe UI Semibold", 15f), Theme.Text);
+            title.Location = new Point(108, 20);
+            heroCard.Controls.Add(title);
+
+            Label subtitle = Theme.Label(
+                "Story-mode trainer by ACDevkit & contributors  \u2022  MIT License  \u2022  Press F7 in-game",
+                Theme.Body, Theme.Dim);
+            subtitle.Location = new Point(110, 50);
+            heroCard.Controls.Add(subtitle);
+
+            Label toggleLabel = Theme.Label("ENABLE", Theme.Kicker, Theme.Dim);
+            toggleLabel.Location = new Point(640, 34);
+            heroCard.Controls.Add(toggleLabel);
+
+            enableSwitch = new ToggleSwitch
             {
-                Location = new Point(226, 48),
-                Size = new Size(340, 46),
+                Location = new Point(692, 29),
+                OnColor = Theme.Cyan,
+                AccessibleName = "Enable Kerosene Trainer"
+            };
+            enableSwitch.CheckedChanged += delegate { OnToggleChanged(); };
+            heroCard.Controls.Add(enableSwitch);
+
+            statusBadge = new PillBadge { Location = new Point(108, 82), Size = new Size(216, 48) };
+            heroCard.Controls.Add(statusBadge);
+
+            versionBadge = new PillBadge { Location = new Point(336, 82), Size = new Size(220, 48) };
+            heroCard.Controls.Add(versionBadge);
+
+            installButton = Theme.Button("Install Kerosene", true);
+            installButton.Location = new Point(22, 146);
+            installButton.Size = new Size(168, 34);
+            installButton.Click += delegate { InstallOrUpdate(false); };
+            heroCard.Controls.Add(installButton);
+
+            checkButton = Theme.Button("Check updates", false);
+            checkButton.Location = new Point(202, 146);
+            checkButton.Size = new Size(134, 34);
+            checkButton.Click += delegate { CheckForUpdates(false, null, null); };
+            heroCard.Controls.Add(checkButton);
+
+            Button modsFolderButton = Theme.Button("Open mods folder", false);
+            modsFolderButton.Location = new Point(348, 146);
+            modsFolderButton.Size = new Size(148, 34);
+            modsFolderButton.Click += delegate
+            {
+                Directory.CreateDirectory(KeroseneManager.ModsDir);
+                Process.Start("explorer.exe", "\"" + KeroseneManager.ModsDir + "\"");
+            };
+            heroCard.Controls.Add(modsFolderButton);
+
+            uninstallButton = Theme.Button("Uninstall", false);
+            uninstallButton.Location = new Point(508, 146);
+            uninstallButton.Size = new Size(104, 34);
+            uninstallButton.Click += delegate { UninstallKerosene(); };
+            heroCard.Controls.Add(uninstallButton);
+
+            progressBar = new ProgressBar
+            {
+                Location = new Point(22, 188),
+                Size = new Size(716, 6),
+                Visible = false
+            };
+            heroCard.Controls.Add(progressBar);
+
+            statusLabel = new Label
+            {
+                Location = new Point(22, 198),
+                Size = new Size(440, 22),
                 Font = Theme.Small,
                 ForeColor = Theme.Dim,
-                BackColor = Theme.Panel
+                BackColor = Theme.Panel,
+                AutoEllipsis = true,
+                Text = "Installs into %LOCALAPPDATA%\\victory\\mods (Kerosene.asi + ViceHook.dll)."
             };
-            masterCard.Controls.Add(masterSummary);
+            heroCard.Controls.Add(statusLabel);
 
-            Button resetButton = Theme.Button("Reset all", false);
-            resetButton.Location = new Point(580, 38);
-            resetButton.Size = new Size(92, 34);
-            resetButton.Click += delegate { ResetAll(); };
-            masterCard.Controls.Add(resetButton);
-
-            masterSwitch = new ToggleSwitch
+            autoUpdateBox = new CheckBox
             {
-                Location = new Point(688, 43),
-                OnColor = Theme.Cyan,
-                Checked = store.Get("trainer_enabled", "0") == "1",
-                AccessibleName = "Enable Trainer"
+                Text = "Auto-update Kerosene on startup",
+                AutoSize = true,
+                Location = new Point(508, 196),
+                Font = Theme.Small,
+                ForeColor = Theme.Text,
+                BackColor = Theme.Panel,
+                Checked = store.Get("kerosene_auto_update", "1") == "1"
             };
-            masterSwitch.CheckedChanged += delegate
+            autoUpdateBox.CheckedChanged += delegate
             {
-                store.Set("trainer_enabled", masterSwitch.Checked ? "1" : "0");
+                store.Set("kerosene_auto_update", autoUpdateBox.Checked ? "1" : "0");
                 store.Save();
-                SyncState();
-                RaiseChanged();
             };
-            masterCard.Controls.Add(masterSwitch);
-            page.Controls.Add(masterCard);
+            heroCard.Controls.Add(autoUpdateBox);
+            page.Controls.Add(heroCard);
 
-            int y = masterCard.Bottom + 16;
-            for (int c = 0; c < Categories.Length; c++)
+            // ---- Card 2: Included Story-Mode Features ----
+            GamingCard featuresCard = new GamingCard
             {
-                string cat = Categories[c];
-                Color catAccent = c == 0 ? Theme.Accent : c == 1 ? Theme.Cyan : Theme.Gold;
-                List<TrainerOption> items = new List<TrainerOption>();
-                foreach (TrainerOption opt in Options)
-                    if (opt.Category == cat) items.Add(opt);
-                if (items.Count == 0) continue;
+                Location = new Point(0, heroCard.Bottom + 14),
+                Size = new Size(760, 142),
+                AccentStripe = Theme.Accent
+            };
 
-                GamingCard catCard = new GamingCard
-                {
-                    Location = new Point(0, y),
-                    Size = new Size(760, 56 + items.Count * 62),
-                    AccentStripe = catAccent
-                };
+            Label featHead = Theme.Label("IN-GAME FEATURES (F7 IN VICTORY)", Theme.Kicker, Theme.Accent);
+            featHead.Location = new Point(22, 16);
+            featuresCard.Controls.Add(featHead);
 
-                Label catHead = Theme.Label(cat.ToUpperInvariant(), Theme.Kicker, catAccent);
-                catHead.Location = new Point(22, 14);
-                catCard.Controls.Add(catHead);
+            Label featText = new Label
+            {
+                Location = new Point(22, 42),
+                Size = new Size(716, 86),
+                Font = Theme.Body,
+                ForeColor = Theme.Dim,
+                BackColor = Theme.Panel,
+                Text =
+                    "\u2022  Spawning: 300+ vehicles by category, 2,319 peds, player model changer, bodyguards & custom vehicle paint.\r\n" +
+                    "\u2022  Player & Weapons: God mode, invisibility, wanted level control, Noclip, First Person view, infinite ammo & weapon loadouts.\r\n" +
+                    "\u2022  World & Menu: Teleport to map landmarks, weather & time control, accent color themes, and custom hotkeys (Menu Settings)."
+            };
+            featuresCard.Controls.Add(featText);
+            page.Controls.Add(featuresCard);
 
-                Label catCount = Theme.Label(items.Count + " modules", Theme.Small, Theme.Muted);
-                catCount.Location = new Point(676, 12);
-                catCard.Controls.Add(catCount);
+            // ---- Card 3: Credits & Attribution ----
+            GamingCard creditsCard = new GamingCard
+            {
+                Location = new Point(0, featuresCard.Bottom + 14),
+                Size = new Size(760, 152),
+                AccentStripe = Theme.Gold
+            };
 
-                int ry = 42;
-                for (int i = 0; i < items.Count; i++)
-                {
-                    TrainerOption opt = items[i];
-                    if (i > 0)
-                    {
-                        Panel divider = new Panel
-                        {
-                            BackColor = Theme.Border,
-                            Location = new Point(22, ry - 4),
-                            Size = new Size(716, 1)
-                        };
-                        catCard.Controls.Add(divider);
-                    }
+            Label credHead = Theme.Label("CREDITS & OPEN-SOURCE LICENSES", Theme.Kicker, Theme.Gold);
+            credHead.Location = new Point(22, 16);
+            creditsCard.Controls.Add(credHead);
 
-                    Label title = Theme.Label(opt.Title, Scaling.Font("Segoe UI Semibold", 10f), Theme.Text);
-                    title.Location = new Point(22, ry + 4);
-                    catCard.Controls.Add(title);
+            Label credBody = new Label
+            {
+                Location = new Point(22, 42),
+                Size = new Size(510, 96),
+                Font = Theme.Small,
+                ForeColor = Theme.Dim,
+                BackColor = Theme.Panel,
+                Text =
+                    "Kerosene (MIT) \u2014 Copyright (c) 2026 ACDevkit & Kerosene contributors\r\n" +
+                    "ViceHook SDK & larp-support runtime (MIT) \u2014 0x000NULL & ACDevkit\r\n" +
+                    "ScriptHook VI GTA VI NativeDB & GTA VI Landmarks Data (gtadb.org) \u2014 CC BY 4.0\r\n" +
+                    "Offline story mode only. Keep one copy of Kerosene.asi in mods\\ to avoid double actions."
+            };
+            creditsCard.Controls.Add(credBody);
 
-                    if (opt.Tag.Length > 0)
-                    {
-                        Label tag = Theme.Label(opt.Tag, Theme.Kicker, Theme.Muted);
-                        tag.Location = new Point(22 + title.PreferredWidth + 10, ry + 8);
-                        catCard.Controls.Add(tag);
-                    }
+            Button githubBtn = Theme.Button("GitHub Repository", false);
+            githubBtn.Location = new Point(558, 46);
+            githubBtn.Size = new Size(180, 34);
+            githubBtn.Click += delegate { Process.Start(KeroseneManager.RepoUrl); };
+            creditsCard.Controls.Add(githubBtn);
 
-                    Label desc = Theme.Label(opt.Description, Theme.Small, Theme.Dim);
-                    desc.Location = new Point(22, ry + 27);
-                    catCard.Controls.Add(desc);
+            Button siteBtn = Theme.Button("Visit kerosene.gg", false);
+            siteBtn.Location = new Point(558, 88);
+            siteBtn.Size = new Size(180, 34);
+            siteBtn.Click += delegate { Process.Start(KeroseneManager.SiteUrl); };
+            creditsCard.Controls.Add(siteBtn);
 
-                    ToggleSwitch sw = new ToggleSwitch
-                    {
-                        Location = new Point(688, ry + 13),
-                        OnColor = catAccent,
-                        Checked = store.Get("trainer_" + opt.Key, "0") == "1",
-                        AccessibleName = opt.Title,
-                        Tag = opt
-                    };
-                    sw.CheckedChanged += delegate(object sender, EventArgs args)
-                    {
-                        ToggleSwitch changed = (ToggleSwitch)sender;
-                        TrainerOption option = (TrainerOption)changed.Tag;
-                        store.Set("trainer_" + option.Key, changed.Checked ? "1" : "0");
-                        store.Save();
-                        SyncState();
-                        RaiseChanged();
-                    };
-                    toggles.Add(sw);
-                    catCard.Controls.Add(sw);
+            page.Controls.Add(creditsCard);
+            page.AutoScrollMinSize = new Size(0, creditsCard.Bottom + 20);
 
-                    ry += 62;
-                }
-
-                page.Controls.Add(catCard);
-                y = catCard.Bottom + 14;
-            }
-
-            Label note = Theme.Label(
-                "Trainer switches are stored per launcher profile and passed to victory.exe via VICTORY_TRAINER_* switches (without invalidating translated shaders).",
-                Theme.Small, Theme.Muted);
-            note.MaximumSize = new Size(760, 0);
-            note.Location = new Point(4, y + 2);
-            page.Controls.Add(note);
-            page.AutoScrollMinSize = new Size(0, note.Bottom + 24);
-
-            SyncState();
+            SyncUi();
         }
 
-        public bool IsEnabled { get { return masterSwitch.Checked; } }
-
-        public int ActiveCount
+        public bool IsInstalled { get { return KeroseneManager.IsInstalled(); } }
+        public bool IsEnabled { get { return KeroseneManager.IsEnabled(); } }
+        public string InstalledVersion { get { return KeroseneManager.InstalledVersion(store); } }
+        public bool HasUpdate
         {
             get
             {
-                if (!masterSwitch.Checked) return 0;
-                int count = 0;
-                foreach (ToggleSwitch sw in toggles) if (sw.Checked) count++;
-                return count;
+                return latestRelease != null
+                    && KeroseneManager.IsNewerRelease(store.Get("kerosene_version", ""), latestRelease.Tag);
             }
         }
 
-        public static void ApplyEnv(Store store, Dictionary<string, string> env)
+        public void AutoCheckAndUpdate(Func<bool> canModify, Action<string> onBannerStatus)
         {
-            if (store.Get("trainer_enabled", "0") != "1") return;
-            env["VICTORY_TRAINER"] = "1";
-            foreach (TrainerOption opt in Options)
-            {
-                if (store.Get("trainer_" + opt.Key, "0") == "1")
-                    env[opt.EnvName] = "1";
-            }
+            if (store.Get("kerosene_auto_update", "1") != "1") return;
+            CheckForUpdates(true, canModify, onBannerStatus);
         }
 
-        void ResetAll()
+        void OnToggleChanged()
         {
-            masterSwitch.Checked = false;
-            store.Set("trainer_enabled", "0");
-            foreach (ToggleSwitch sw in toggles)
+            if (suppressingToggle || busy) return;
+            bool wantEnabled = enableSwitch.Checked;
+            if (!KeroseneManager.IsInstalled())
             {
-                TrainerOption opt = (TrainerOption)sw.Tag;
-                sw.Checked = false;
-                store.Set("trainer_" + opt.Key, "0");
+                if (wantEnabled) InstallOrUpdate(true);
+                else SyncUi();
+                return;
             }
-            store.Save();
-            SyncState();
+            try
+            {
+                KeroseneManager.SetEnabled(wantEnabled);
+                statusLabel.Text = wantEnabled
+                    ? "Kerosene enabled. Press F7 inside the game to open the menu."
+                    : "Kerosene disabled (renamed to Kerosene.asi.disabled).";
+            }
+            catch (Exception error)
+            {
+                statusLabel.Text = "Could not toggle Kerosene: " + error.Message;
+            }
+            SyncUi();
             RaiseChanged();
         }
 
-        void SyncState()
+        void CheckForUpdates(bool autoInstallIfAvailable, Func<bool> canModify, Action<string> onBannerStatus)
         {
-            bool enabled = masterSwitch.Checked;
-            foreach (ToggleSwitch sw in toggles)
-                sw.Enabled = enabled;
+            if (busy) return;
+            busy = true;
+            SyncUi();
+            if (!autoInstallIfAvailable) statusLabel.Text = "Checking GitHub for the latest Kerosene release...";
 
-            int active = ActiveCount;
-            if (!enabled)
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                masterBadge.Set("Trainer Status", "Stock / Disabled", Theme.Muted);
-                masterSummary.Text = "Turn on the master switch to activate presets below.\r\nYour module toggles remain saved between launches.";
+                KeroseneRelease rel = null;
+                Exception failure = null;
+                try { rel = KeroseneManager.CheckLatest(); }
+                catch (Exception error) { failure = error; }
+
+                Ui(delegate
+                {
+                    busy = false;
+                    if (failure != null)
+                    {
+                        if (!autoInstallIfAvailable)
+                            statusLabel.Text = "Kerosene update check failed: " + failure.Message;
+                        SyncUi();
+                        RaiseChanged();
+                        return;
+                    }
+
+                    latestRelease = rel;
+                    string current = store.Get("kerosene_version", "");
+                    bool installed = KeroseneManager.IsInstalled();
+                    bool updateReady = installed && KeroseneManager.IsNewerRelease(current, rel.Tag);
+
+                    if (updateReady && autoInstallIfAvailable && (canModify == null || canModify()))
+                    {
+                        SyncUi();
+                        InstallRelease(rel, KeroseneManager.IsEnabled(), onBannerStatus);
+                        return;
+                    }
+
+                    if (!installed)
+                        statusLabel.Text = "Latest Kerosene release available: " + rel.Tag + " (not installed yet).";
+                    else if (updateReady)
+                        statusLabel.Text = "Update ready: " + rel.Tag + " (installed: " + (current.Length > 0 ? current : "unknown") + ").";
+                    else
+                        statusLabel.Text = "Kerosene is up to date (" + rel.Tag + ").";
+
+                    SyncUi();
+                    RaiseChanged();
+                });
+            });
+        }
+
+        void InstallOrUpdate(bool enableAfter)
+        {
+            if (busy) return;
+            if (latestRelease != null && (!KeroseneManager.IsInstalled() || HasUpdate))
+            {
+                InstallRelease(latestRelease, enableAfter || !KeroseneManager.IsInstalled() || KeroseneManager.IsEnabled(), null);
+                return;
+            }
+
+            busy = true;
+            SyncUi();
+            statusLabel.Text = "Fetching latest Kerosene release from GitHub...";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                KeroseneRelease rel = null;
+                Exception failure = null;
+                try { rel = KeroseneManager.CheckLatest(); }
+                catch (Exception error) { failure = error; }
+
+                Ui(delegate
+                {
+                    busy = false;
+                    if (failure != null)
+                    {
+                        statusLabel.Text = "Could not reach GitHub: " + failure.Message;
+                        SyncUi();
+                        RaiseChanged();
+                        return;
+                    }
+                    latestRelease = rel;
+                    InstallRelease(rel, enableAfter || !KeroseneManager.IsInstalled() || KeroseneManager.IsEnabled(), null);
+                });
+            });
+        }
+
+        void InstallRelease(KeroseneRelease rel, bool enableAfter, Action<string> onBannerStatus)
+        {
+            if (busy || rel == null) return;
+            busy = true;
+            progressBar.Value = 0;
+            progressBar.Visible = true;
+            SyncUi();
+            statusLabel.Text = "Downloading Kerosene " + rel.Tag + "...";
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Exception failure = null;
+                try
+                {
+                    KeroseneManager.DownloadAndInstall(rel, enableAfter, delegate(int pct)
+                    {
+                        Ui(delegate
+                        {
+                            progressBar.Value = Math.Max(0, Math.Min(100, pct));
+                            statusLabel.Text = "Downloading Kerosene " + rel.Tag + "... " + pct + "%";
+                        });
+                    });
+                }
+                catch (Exception error) { failure = error; }
+
+                Ui(delegate
+                {
+                    busy = false;
+                    progressBar.Visible = false;
+                    if (failure != null)
+                    {
+                        statusLabel.Text = "Install failed: " + failure.Message;
+                    }
+                    else
+                    {
+                        store.Set("kerosene_version", rel.Tag);
+                        store.Save();
+                        string msg = "Kerosene " + rel.Tag + (enableAfter ? " installed and enabled (press F7 in-game)." : " updated (currently disabled).");
+                        statusLabel.Text = msg;
+                        if (onBannerStatus != null) onBannerStatus("Kerosene auto-updated to " + rel.Tag + ".");
+                    }
+                    SyncUi();
+                    RaiseChanged();
+                });
+            });
+        }
+
+        void UninstallKerosene()
+        {
+            if (busy || !KeroseneManager.IsInstalled()) return;
+            try
+            {
+                KeroseneManager.Uninstall(store);
+                statusLabel.Text = "Kerosene removed from mods folder.";
+            }
+            catch (Exception error)
+            {
+                statusLabel.Text = "Could not remove Kerosene: " + error.Message;
+            }
+            SyncUi();
+            RaiseChanged();
+        }
+
+        void SyncUi()
+        {
+            bool installed = KeroseneManager.IsInstalled();
+            bool enabled = KeroseneManager.IsEnabled();
+            string ver = KeroseneManager.InstalledVersion(store);
+
+            suppressingToggle = true;
+            enableSwitch.Checked = installed && enabled;
+            enableSwitch.Enabled = !busy;
+            suppressingToggle = false;
+
+            installButton.Enabled = !busy && (!installed || HasUpdate || latestRelease == null);
+            installButton.Text = !installed ? "Install Kerosene"
+                : HasUpdate ? "Update to " + latestRelease.Tag
+                : "Reinstall / Update";
+            checkButton.Enabled = !busy;
+            uninstallButton.Enabled = !busy && installed;
+
+            if (!installed)
+            {
+                statusBadge.Set("Trainer Status", "Not Installed", Theme.Muted);
+                versionBadge.Set("Installed Version", latestRelease != null ? "Latest: " + latestRelease.Tag : "None", Theme.Dim);
             }
             else
             {
-                masterBadge.Set("Trainer Status", active == 0 ? "Armed (0 active)" : active + " module" + (active == 1 ? "" : "s") + " active", Theme.Cyan);
-                masterSummary.Text = active == 0
-                    ? "Trainer runtime hook is armed with no active overrides."
-                    : active + " runtime cheat module" + (active == 1 ? "" : "s") + " queued for the next launch.";
+                statusBadge.Set("Trainer Status", enabled ? "Enabled (F7)" : "Disabled", enabled ? Theme.Good : Theme.Gold);
+                versionBadge.Set("Kerosene", HasUpdate ? ver + " -> " + latestRelease.Tag : ver, HasUpdate ? Theme.Accent : Theme.Cyan);
             }
+        }
+
+        void Ui(Action action)
+        {
+            if (host.IsDisposed) return;
+            if (host.InvokeRequired) host.BeginInvoke(action);
+            else action();
         }
 
         void RaiseChanged()

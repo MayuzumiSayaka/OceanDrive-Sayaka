@@ -77,6 +77,13 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
+    /// View heaps: the title slots' direct indirection table
+    /// (`victory_shader::emit::SLOT_TABLES`), one `u32` word per title
+    /// slot, plus its mapped pointer and fixed dynamic raw-SRV slot.
+    direct_table: Option<(ID3D12Resource, usize, u32)>,
+    /// Incremented whenever [`HostHeap::make_from`] or
+    /// [`HostHeap::make_null`] changes any host descriptor slot.
+    slot_writes: std::sync::atomic::AtomicU64,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -466,11 +473,14 @@ impl HostHeap {
             shifts,
             buffers: Mutex::default(),
             changed: Mutex::default(),
+            direct_table: None,
+            slot_writes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
         };
+        let mut h = h;
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
@@ -481,6 +491,20 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
+            let bytes = u64::from(count.max(1)) * 4;
+            let made = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes);
+            let buf = made.or_else(|| host.upload_buffer(crate::hostmem::Pool::Bind, bytes));
+            if let Some((buffer, data)) = buf
+                && let Some(slot) = h.dynamic(1)
+            {
+                let null = h.title_null();
+                // SAFETY: `count.max(1)` `u32` elements lie in the newly created mapped buffer.
+                let words = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, count.max(1) as usize) };
+                words.fill(null);
+                h.raw_at(slot, &buffer, 0, bytes);
+                crate::host::name(&buffer, || "direct descriptor table indirection".to_owned());
+                h.direct_table = Some((buffer, data as usize, slot));
+            }
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
@@ -1052,6 +1076,30 @@ impl HostHeap {
         self.count
     }
 
+    /// Shader-visible descriptor handle of the raw view covering this heap's
+    /// persistent `SLOT_TABLES` word array (`direct_table`).
+    pub(crate) fn direct_table_handle(&self) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        self.direct_table.as_ref().map(|d| self.gpu_handle(d.2))
+    }
+
+    /// Updates `direct_table[index]` to `word` for a title slot `< count`.
+    pub(crate) fn set_direct_word(&self, index: u32, word: u32) {
+        if let Some((_, data, _)) = &self.direct_table
+            && index < self.count
+        {
+            // SAFETY: `index < self.count` lies inside `direct_table` (`count` `u32` words).
+            let ptr = unsafe { (*data as *mut u32).add(index as usize) };
+            // SAFETY: aligned `u32` word within the mapped buffer, updated atomically.
+            unsafe { std::sync::atomic::AtomicU32::from_ptr(ptr) }
+                .store(word, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Monotonic count of host slot descriptor mutations (`make_null` / `make_from`).
+    pub(crate) fn slot_writes(&self) -> u64 {
+        self.slot_writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
@@ -1296,6 +1344,8 @@ impl HostHeap {
             self.null_sampler(index);
         } else {
             null_view(self.cpu(index));
+            self.set_direct_word(index, self.title_null());
+            self.slot_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
@@ -1826,6 +1876,13 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             self.keep(index, kept.flatten());
+            if !later && !self.sampler {
+                let word = if matches!(view, View::Constant(..)) { self.title_null() } else { index };
+                self.set_direct_word(index, word);
+            }
+            if !for_draw && !self.sampler {
+                self.slot_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Some(view)
     }

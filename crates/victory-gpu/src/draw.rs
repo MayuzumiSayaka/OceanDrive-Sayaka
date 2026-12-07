@@ -447,6 +447,10 @@ pub(crate) struct State {
     /// Snapshot of the last pure-read graphics `bind` that succeeded,
     /// allowing consecutive identical or root-only draws to skip table work.
     last_bound: Option<BoundKey>,
+    /// Per-list readiness bitsets for direct title-slot table binding (`try_direct_tables`).
+    direct_seen: Seen,
+    /// `HostHeap::slot_writes()` observed when `direct_seen` was populated.
+    direct_writes: u64,
 }
 
 /// All host and title epochs a reusable graphics [`State::bind`] depends on.
@@ -2077,6 +2081,8 @@ impl State {
             bind_gen,
             dirty_roots,
             last_bound,
+            direct_seen,
+            direct_writes,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2139,6 +2145,8 @@ impl State {
         *bind_gen = [0; 2];
         *dirty_roots = [0; 2];
         *last_bound = None;
+        direct_seen.clear();
+        *direct_writes = 0;
     }
 
     fn invalidate_bind(&mut self, compute: bool) {
@@ -3104,12 +3112,18 @@ impl State {
             made.clear();
             let list_view = if plan.lists {
                 let ctx = *table_ctx.get_or_insert_with(|| self.table_ctx(list));
-                match ctx.and_then(|ctx| self.table_lists(list, ctx, t, plan, compute, &mut made)) {
-                    Some(view) => Some(view),
-                    None => {
-                        made.clear();
-                        made.push((0, u32::MAX));
-                        None
+                if !compute
+                    && let Some(view) = ctx.and_then(|ctx| self.try_direct_tables(list, ctx, t, plan))
+                {
+                    Some(view)
+                } else {
+                    match ctx.and_then(|ctx| self.table_lists(list, ctx, t, plan, compute, &mut made)) {
+                        Some(view) => Some(view),
+                        None => {
+                            made.clear();
+                            made.push((0, u32::MAX));
+                            None
+                        }
                     }
                 }
             } else {
@@ -5015,6 +5029,147 @@ impl State {
             }
         };
         Some(TableCtx { heap, host, heap_key, staged_here, now })
+    }
+
+    /// Binds view tables directly against the host heap's persistent
+    /// `SLOT_TABLES` word array (`direct_table`) when the shader needs no
+    /// half-view twins or dynamic root-constant table indexing.
+    fn try_direct_tables(
+        &mut self,
+        list: &HostList,
+        ctx: TableCtx,
+        t: &crate::pipeline::Translated,
+        plan: &crate::pipeline::host::Plan,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        use crate::descriptor::stage::{self, Got};
+        if !t.host.half_views.is_empty() {
+            return None;
+        }
+        let direct_handle = ctx.host.direct_table_handle()?;
+        let writes = ctx.host.slot_writes();
+        if self.direct_writes != writes {
+            self.direct_seen.clear();
+            self.direct_writes = writes;
+        }
+        let live = self.live.begin();
+        self.direct_seen.begin(list, live);
+        self.direct_seen.refreshes_now(list);
+        self.direct_seen.textures_now(list);
+        self.direct_seen.objects_now();
+        for table_plan in &plan.tables {
+            if !table_plan.indexed.is_empty() {
+                return None;
+            }
+            let slot = table_plan.slot;
+            let Some(&Root::Table(table)) = self.graphics.get(usize::from(slot)) else {
+                continue;
+            };
+            let Some(first) = ctx.heap.index(table) else {
+                for u in &table_plan.used {
+                    if !self.past_host(u, false) {
+                        self.table_entry(list, u, false);
+                    }
+                }
+                continue;
+            };
+            let described = self.table_slots[0]
+                .get(usize::from(slot))
+                .filter(|s| s.table == table)
+                .map_or(Described::None, |s| s.described);
+            if described == Described::None {
+                return None;
+            }
+            for u in &table_plan.used {
+                let k = u.table_offset_dwords / 8;
+                let slot_idx = first + k;
+                if slot_idx >= ctx.host.count() {
+                    return None;
+                }
+                let handle = table + u64::from(k) * 32;
+                if u.kind == ResourceType::Cbv {
+                    match crate::descriptor::view(handle) {
+                        Some(View::Constant(address, size)) if address == 0 || size == 0 => {
+                            let index = self.null_constants(ctx.heap_key, ctx.host)?;
+                            ctx.host.set_direct_word(slot_idx, index);
+                            continue;
+                        }
+                        Some(View::Constant(address, size)) => {
+                            let word = match table_constants(list, ctx.host, &mut self.memo, address, size) {
+                                Some(Constants::InHeap(units)) => victory_shader::emit::CONSTANTS_IN_HEAP | units,
+                                Some(Constants::At(buffer, offset)) => {
+                                    let index = self.single(ctx.heap_key, ctx.host)?;
+                                    ctx.host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                                    index
+                                }
+                                None => ctx.host.title_null(),
+                            };
+                            ctx.host.set_direct_word(slot_idx, word);
+                            continue;
+                        }
+                        None => {
+                            ctx.host.set_direct_word(slot_idx, ctx.host.title_null());
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let byte_slot = table_plan.every_slot
+                    || table_plan
+                        .slot_bits
+                        .get(k as usize / 64)
+                        .is_some_and(|w| w & 1 << (k % 64) != 0);
+                if !byte_slot && let Some(word) = bytes_word(list, ctx.host, handle) {
+                    ctx.host.set_direct_word(slot_idx, word);
+                    continue;
+                }
+                if !byte_slot && self.direct_seen.named.test(slot_idx as usize) {
+                    let is_tex = self.direct_seen.texture.test(slot_idx as usize);
+                    if self.direct_seen.ready(list, slot_idx as usize, u.kind, is_tex).is_some() {
+                        continue;
+                    }
+                }
+                if ctx.staged_here
+                    && let Some(r) = crate::descriptor::staged_record(handle)
+                {
+                    match stage::take(&r, &self.live) {
+                        Got::Staged(taken) => {
+                            let index = taken.index();
+                            ctx.host.set_direct_word(slot_idx, index);
+                            if let Some(steady) = readable(list, u.kind, taken.view(), Some(&taken))
+                                && !byte_slot
+                            {
+                                self.direct_seen.named.set(slot_idx as usize);
+                                self.direct_seen.made_ready(list, slot_idx as usize, steady);
+                            }
+                            continue;
+                        }
+                        Got::Refused(view) => {
+                            let index = self.single(ctx.heap_key, ctx.host)?;
+                            ctx.host.make_null_for(index, &view);
+                            ctx.host.set_direct_word(slot_idx, index);
+                            let _ = readable(list, u.kind, &view, None);
+                            continue;
+                        }
+                        Got::Direct(_) | Got::Other(_) | Got::Gone => {}
+                    }
+                }
+                if let Some(view) = ctx.host.mirror(slot_idx, handle, true) {
+                    if matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    ctx.host.set_direct_word(slot_idx, slot_idx);
+                    if let Some(steady) = readable(list, u.kind, &view, None)
+                        && !byte_slot
+                    {
+                        self.direct_seen.named.set(slot_idx as usize);
+                        self.direct_seen.made_ready(list, slot_idx as usize, steady);
+                    }
+                } else {
+                    ctx.host.set_direct_word(slot_idx, ctx.host.title_null());
+                }
+            }
+        }
+        Some(direct_handle)
     }
 
     fn table_lists(
@@ -7429,5 +7584,17 @@ mod tests {
 
         let a = super::Counts { moved: 1, buffers: 2, textures: 3, objects: 4 };
         assert_eq!(a, a);
+    }
+
+    #[test]
+    fn direct_table_word_offset_matches_shader_lowering() {
+        for first in [0u32, 17, 1024] {
+            for k in [0u32, 1, 7, 15] {
+                let table_user_data = first * 32;
+                let byte_addr = table_user_data + k * 32;
+                let shader_byte_offset = (byte_addr >> 5) << 2;
+                assert_eq!(shader_byte_offset, (first + k) * 4);
+            }
+        }
     }
 }

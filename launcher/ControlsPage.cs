@@ -512,7 +512,7 @@ namespace OceanDrive
                 Text = "Keyboard & Mouse",
                 Glyph = "\u2328",
                 Location = new Point(0, 2),
-                Size = new Size(182, 36),
+                Size = new Size(210, 36),
                 AccessibleName = "Keyboard and Mouse submenu"
             };
             tabKbm.Click += delegate { SelectSubmenu(0); };
@@ -523,24 +523,24 @@ namespace OceanDrive
             {
                 Text = "Controller",
                 Glyph = "\u25CE",
-                Location = new Point(190, 2),
-                Size = new Size(146, 36),
+                Location = new Point(218, 2),
+                Size = new Size(150, 36),
                 AccessibleName = "Controller submenu"
             };
             tabController.Click += delegate { SelectSubmenu(1); };
             tabs.Add(tabController);
             page.Controls.Add(tabController);
 
-            Label modeCaption = Theme.Label("INPUT:", Theme.Kicker, Theme.Muted);
-            modeCaption.Location = new Point(390, 12);
+            Label modeCaption = Theme.Label("ACTIVE INPUT:", Theme.Kicker, Theme.Muted);
+            modeCaption.Location = new Point(466, 12);
             page.Controls.Add(modeCaption);
 
             modeKbm = new NavButton
             {
-                Text = "Keyboard & Mouse",
+                Text = "KBM",
                 Glyph = "\u2328",
-                Location = new Point(442, 2),
-                Size = new Size(230, 36),
+                Location = new Point(562, 2),
+                Size = new Size(138, 36),
                 AccessibleName = "Use Keyboard and Mouse in game"
             };
             modeKbm.Click += delegate { SetInputMode("kbm"); };
@@ -550,8 +550,8 @@ namespace OceanDrive
             {
                 Text = "Controller",
                 Glyph = "\u25CE",
-                Location = new Point(680, 2),
-                Size = new Size(200, 36),
+                Location = new Point(708, 2),
+                Size = new Size(172, 36),
                 AccessibleName = "Use Controller in game"
             };
             modeController.Click += delegate { SetInputMode("controller"); };
@@ -819,9 +819,9 @@ namespace OceanDrive
         {
             bool controller = store.Get("input", "kbm") == "controller";
             modeKbm.Selected = !controller;
-            modeKbm.SetBadge(!controller ? "ACTIVE" : "", Theme.Good);
+            modeKbm.SetBadge(!controller ? "ON" : "", Theme.Good);
             modeController.Selected = controller;
-            modeController.SetBadge(controller ? "ACTIVE" : "", Theme.Good);
+            modeController.SetBadge(controller ? "ON" : "", Theme.Good);
         }
 
         void SetInputMode(string mode)

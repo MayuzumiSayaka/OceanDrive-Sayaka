@@ -242,6 +242,41 @@ namespace OceanDrive
             new string[] { "priority", "build", "log" }
         };
 
+        static readonly Opt[] AdvancedSwitches = new Opt[] {
+            new Opt("extra:VICTORY_AMBIENT_AIR", "Outdoor air light", false, "__default__",
+                new string[] { "__default__", "0.8", "1.2", "1.5", "2.0" },
+                new string[] { "Default (1.5)", "Low (0.8 — deeper contrast)", "Medium (1.2)", "Standard (1.5)", "High (2.0 — bright haze)" },
+                "Adjusts indirect sky and air scatter brightness when full ray-traced global illumination is limited.\n\nAllowed values:\n• Default (1.5): Balanced outdoor clarity.\n• 0.8: Darker shadows and richer street contrast.\n• 1.2: Slightly toned down daylight bounce.\n• 2.0: Brighter hazy atmosphere and indoor bounce."),
+            new Opt("extra:VICTORY_AMBIENT_SPECULAR", "Ambient reflections", false, "__default__",
+                new string[] { "__default__", "0", "0.5", "1.0" },
+                new string[] { "Default (Off / 0)", "Off (0 — clean matte)", "Subtle (0.5)", "Full (1.0)" },
+                "Controls fallback specular bounce on glossy surfaces when full RT reflections are off.\n\nAllowed values:\n• Default / Off (0): Cleanest look without grainy fake sheen.\n• 0.5: Subtle indirect reflection sheen.\n• 1.0: Full ambient specular bounce."),
+            new Opt("extra:OCEAN_ASYNC_COMPUTE", "Async compute queue", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (On / 1)", "On (1 — parallel GPU work)", "Off (0 — serial queue)" },
+                "Overlaps compute shaders alongside graphics rendering on the GPU.\n\nAllowed values:\n• Default / On (1): Fast path for RTX 30/40/50 and AMD RDNA GPUs.\n• Off (0): Runs compute sequentially; use only to diagnose driver hangs."),
+            new Opt("extra:VICTORY_TEARING", "Tearing / V-Sync", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (Auto)", "Allow tearing (1 — low lag)", "V-Sync on (0 — tear free)" },
+                "Controls whether presented frames wait for vertical blank in borderless/fullscreen modes.\n\nAllowed values:\n• Default (Auto): Follows Display and Frame Gen mode.\n• 1 (Allow tearing): Lowest input latency for G-Sync / FreeSync / VRR.\n• 0 (V-Sync on): Prevents tearing (automatically used by Lossless Scaling)."),
+            new Opt("extra:VICTORY_EARLY_DEPTH", "Early depth culling", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (On / 1)", "On (1 — faster shading)", "Off (0 — debug fallback)" },
+                "Uses hardware early-Z rejection so hidden geometry behind cars and walls is skipped early.\n\nAllowed values:\n• Default / On (1): Recommended GPU optimization.\n• Off (0): Compatibility fallback if occluded surfaces look wrong."),
+            new Opt("extra:VICTORY_HELPER_PRIORITY", "Worker thread priority", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (Boosted / 1)", "Boosted (1 — low stutter)", "Normal (0 — share CPU)" },
+                "Sets Windows thread scheduling priority for background asset and command-list workers.\n\nAllowed values:\n• Default / 1: Keeps background work responsive during fast driving.\n• 0 (Normal): Leaves CPU headroom for screen recorders or Lossless Scaling."),
+            new Opt("extra:VICTORY_FG_BARS_CLEAR", "FSR letterbox clear", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (On / 1)", "On (1 — crisp edges)", "Off (0 — raw bars)" },
+                "Clears top/bottom cutscene letterbox and binocular bars during AMD FSR 3 Frame Generation.\n\nAllowed values:\n• Default / On (1): Prevents ghosting or smearing along black borders.\n• Off (0): Leaves letterbox margins untouched."),
+            new Opt("extra:VICTORY_PIPELINE_BOOK", "Pipeline pre-compile", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (On / 1)", "On (1 — reduce hitches)", "Off (0 — on demand)" },
+                "Compiles previously seen DX12 pipeline states ahead of gameplay so streaming new neighborhoods stays smooth.\n\nAllowed values:\n• Default / On (1): Recommended smooth playback.\n• Off (0): Skips pipeline book pre-compilation.")
+        };
+
         readonly Store store;
         readonly Card card;
         readonly Opt[] allOptions;
@@ -249,7 +284,6 @@ namespace OceanDrive
         readonly Dictionary<string, SettingRow> rows = new Dictionary<string, SettingRow>();
         readonly List<NavButton> tabs = new List<NavButton>();
         readonly Panel[] categoryContainers = new Panel[4];
-        readonly TextBox extraBox;
 
         // Right-side inspector card controls
         readonly Label inspectCategory;
@@ -271,6 +305,7 @@ namespace OceanDrive
             this.card = card;
             this.allOptions = Settings.Options(card);
             foreach (Opt o in allOptions) byKey[o.Key] = o;
+            foreach (Opt adv in AdvancedSwitches) byKey[adv.Key] = adv;
 
             // ---- Top Category Bar ----
             int tx = 0;
@@ -329,7 +364,7 @@ namespace OceanDrive
 
                     SettingRow row = new SettingRow(opt);
                     row.Location = new Point(4, ry);
-                    row.Size = new Size(500, 54);
+                    row.Size = new Size(488, 54);
                     row.SelectionChanged += delegate(object sender, EventArgs args) { OnPick((SettingRow)sender); };
                     row.Inspected += delegate(object sender, EventArgs args) { Inspect(((SettingRow)sender).Option); };
                     rows[opt.Key] = row;
@@ -339,29 +374,36 @@ namespace OceanDrive
 
                 if (c == 3)
                 {
-                    Label extraLabel = Theme.Label("Advanced runtime switches", Theme.CardTitle, Theme.Text);
-                    extraLabel.Location = new Point(6, ry + 8);
-                    catPanel.Controls.Add(extraLabel);
-
-                    Label extraHint = Theme.Label("Optional. One NAME=value per line; overrides settings above.", Theme.Small, Theme.Dim);
-                    extraHint.Location = new Point(6, ry + 34);
-                    catPanel.Controls.Add(extraHint);
-
-                    extraBox = new TextBox
+                    Panel advRule = new Panel
                     {
-                        Multiline = true,
-                        ScrollBars = ScrollBars.Vertical,
-                        BackColor = Theme.Surface,
-                        ForeColor = Theme.Text,
-                        BorderStyle = BorderStyle.FixedSingle,
-                        Font = Scaling.Font("Consolas", 9f),
-                        Location = new Point(6, ry + 60),
-                        Size = new Size(496, 128)
+                        BackColor = Theme.Border,
+                        Location = new Point(4, ry + 4),
+                        Size = new Size(488, 1)
                     };
-                    extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-                    extraBox.Leave += delegate { SaveExtra(); };
-                    catPanel.Controls.Add(extraBox);
-                    ry += 200;
+                    catPanel.Controls.Add(advRule);
+
+                    Label advLabel = Theme.Label("RUNTIME TUNING (OPTIONAL)", Theme.Kicker, Theme.Cyan);
+                    advLabel.Location = new Point(4, ry + 16);
+                    catPanel.Controls.Add(advLabel);
+
+                    Button resetAdv = Theme.Button("Reset tuning", false);
+                    resetAdv.Location = new Point(378, ry + 10);
+                    resetAdv.Size = new Size(114, 26);
+                    resetAdv.Click += delegate { ResetAdvanced(); };
+                    catPanel.Controls.Add(resetAdv);
+
+                    ry += 44;
+                    foreach (Opt adv in AdvancedSwitches)
+                    {
+                        SettingRow advRow = new SettingRow(adv);
+                        advRow.Location = new Point(4, ry);
+                        advRow.Size = new Size(488, 54);
+                        advRow.SelectionChanged += delegate(object sender, EventArgs args) { OnPick((SettingRow)sender); };
+                        advRow.Inspected += delegate(object sender, EventArgs args) { Inspect(((SettingRow)sender).Option); };
+                        rows[adv.Key] = advRow;
+                        catPanel.Controls.Add(advRow);
+                        ry += 62;
+                    }
                 }
 
                 catPanel.AutoScrollMinSize = new Size(0, ry + 8);
@@ -438,9 +480,49 @@ namespace OceanDrive
 
         public void SaveExtra()
         {
-            if (extraBox == null) return;
-            store.Set("extra", extraBox.Text.Replace("\r", ""));
+            Dictionary<string, Opt> managed = new Dictionary<string, Opt>(StringComparer.OrdinalIgnoreCase);
+            foreach (Opt adv in AdvancedSwitches) managed[adv.Key.Substring(6)] = adv;
+
+            List<string> lines = new List<string>();
+            foreach (string raw in store.Get("extra", "").Split('\n'))
+            {
+                string trimmed = raw.Trim();
+                if (trimmed.Length == 0) continue;
+                int eq = trimmed.IndexOf('=');
+                if (eq > 0 && !trimmed.StartsWith("#"))
+                {
+                    string name = trimmed.Substring(0, eq).Trim();
+                    if (!name.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase) && managed.ContainsKey("VICTORY_" + name))
+                        name = "VICTORY_" + name;
+                    if (managed.ContainsKey(name)) continue;
+                }
+                lines.Add(trimmed);
+            }
+
+            foreach (Opt adv in AdvancedSwitches)
+            {
+                SettingRow row;
+                if (!rows.TryGetValue(adv.Key, out row)) continue;
+                string val = adv.Values[row.SelectedIndex];
+                if (val == "__default__") continue;
+                lines.Add(adv.Key.Substring(6) + "=" + val);
+            }
+
+            store.Set("extra", string.Join("\n", lines.ToArray()));
             store.Save();
+        }
+
+        void ResetAdvanced()
+        {
+            filling = true;
+            foreach (Opt adv in AdvancedSwitches)
+            {
+                SettingRow row;
+                if (rows.TryGetValue(adv.Key, out row)) row.SelectedIndex = 0;
+            }
+            filling = false;
+            SaveExtra();
+            if (byKey.ContainsKey(inspectedKey)) Inspect(byKey[inspectedKey]);
         }
 
         public void Fill()
@@ -453,6 +535,28 @@ namespace OceanDrive
                 int at = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise));
                 row.SelectedIndex = at < 0 ? Array.IndexOf(o.Values, o.Otherwise) : at;
             }
+
+            Dictionary<string, string> extraMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in store.Get("extra", "").Split('\n'))
+            {
+                string line = raw.Trim();
+                int eq = line.IndexOf('=');
+                if (eq <= 0 || line.StartsWith("#")) continue;
+                string name = line.Substring(0, eq).Trim();
+                extraMap[name] = line.Substring(eq + 1).Trim();
+            }
+            foreach (Opt adv in AdvancedSwitches)
+            {
+                SettingRow row;
+                if (!rows.TryGetValue(adv.Key, out row)) continue;
+                string envName = adv.Key.Substring(6);
+                string val;
+                if (!extraMap.TryGetValue(envName, out val) && envName.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase))
+                    extraMap.TryGetValue(envName.Substring(8), out val);
+                int at = val != null ? Array.IndexOf(adv.Values, val) : -1;
+                row.SelectedIndex = at < 0 ? 0 : at;
+            }
+
             bool dlss = Settings.DlssUsable(store, card);
             if (rows.ContainsKey("dlss")) rows["dlss"].Enabled = dlss;
             if (rows.ContainsKey("framegen")) rows["framegen"].Enabled = true;
@@ -509,6 +613,13 @@ namespace OceanDrive
         {
             if (filling) return;
             Opt o = row.Option;
+            if (o.Key.StartsWith("extra:", StringComparison.Ordinal))
+            {
+                SaveExtra();
+                Inspect(o);
+                if (Changed != null) Changed(o);
+                return;
+            }
             store.Set(o.Key, o.Values[row.SelectedIndex]);
             string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
             if (o.Key == "framegen" && (fgNow == "1" || fgNow == "3" || fgNow == "4") && dlssNow == "off" && Settings.DlssUsable(store, card))

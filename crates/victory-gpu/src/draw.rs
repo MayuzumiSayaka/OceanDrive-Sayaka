@@ -3112,9 +3112,7 @@ impl State {
             made.clear();
             let list_view = if plan.lists {
                 let ctx = *table_ctx.get_or_insert_with(|| self.table_ctx(list));
-                if !compute
-                    && let Some(view) = ctx.and_then(|ctx| self.try_direct_tables(list, ctx, t, plan))
-                {
+                if let Some(view) = ctx.and_then(|ctx| self.try_direct_tables(list, ctx, t, plan, compute)) {
                     Some(view)
                 } else {
                     match ctx.and_then(|ctx| self.table_lists(list, ctx, t, plan, compute, &mut made)) {
@@ -5040,6 +5038,7 @@ impl State {
         ctx: TableCtx,
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
+        compute: bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         use crate::descriptor::stage::{self, Got};
         if !t.host.half_views.is_empty() {
@@ -5056,23 +5055,24 @@ impl State {
         self.direct_seen.refreshes_now(list);
         self.direct_seen.textures_now(list);
         self.direct_seen.objects_now();
+        let ci = usize::from(compute);
         for table_plan in &plan.tables {
             if !table_plan.indexed.is_empty() {
                 return None;
             }
             let slot = table_plan.slot;
-            let Some(&Root::Table(table)) = self.graphics.get(usize::from(slot)) else {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
             let Some(first) = ctx.heap.index(table) else {
                 for u in &table_plan.used {
-                    if !self.past_host(u, false) {
-                        self.table_entry(list, u, false);
+                    if !self.past_host(u, compute) {
+                        self.table_entry(list, u, compute);
                     }
                 }
                 continue;
             };
-            let described = self.table_slots[0]
+            let described = self.table_slots[ci]
                 .get(usize::from(slot))
                 .filter(|s| s.table == table)
                 .map_or(Described::None, |s| s.described);
@@ -5087,6 +5087,11 @@ impl State {
                 }
                 let handle = table + u64::from(k) * 32;
                 if u.kind == ResourceType::Cbv {
+                    if self.direct_seen.named.test(slot_idx as usize)
+                        && self.direct_seen.ready(list, slot_idx as usize, ResourceType::Cbv, false).is_some()
+                    {
+                        continue;
+                    }
                     match crate::descriptor::view(handle) {
                         Some(View::Constant(address, size)) if address == 0 || size == 0 => {
                             let index = self.null_constants(ctx.heap_key, ctx.host)?;
@@ -5094,16 +5099,21 @@ impl State {
                             continue;
                         }
                         Some(View::Constant(address, size)) => {
-                            let word = match table_constants(list, ctx.host, &mut self.memo, address, size) {
-                                Some(Constants::InHeap(units)) => victory_shader::emit::CONSTANTS_IN_HEAP | units,
+                            match table_constants(list, ctx.host, &mut self.memo, address, size) {
+                                Some(Constants::InHeap(units)) => {
+                                    ctx.host.set_direct_word(slot_idx, victory_shader::emit::CONSTANTS_IN_HEAP | units);
+                                    self.direct_seen.named.set(slot_idx as usize);
+                                    self.direct_seen.made_ready(list, slot_idx as usize, Steady::Read);
+                                }
                                 Some(Constants::At(buffer, offset)) => {
                                     let index = self.single(ctx.heap_key, ctx.host)?;
                                     ctx.host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
-                                    index
+                                    ctx.host.set_direct_word(slot_idx, index);
                                 }
-                                None => ctx.host.title_null(),
-                            };
-                            ctx.host.set_direct_word(slot_idx, word);
+                                None => {
+                                    ctx.host.set_direct_word(slot_idx, ctx.host.title_null());
+                                }
+                            }
                             continue;
                         }
                         None => {

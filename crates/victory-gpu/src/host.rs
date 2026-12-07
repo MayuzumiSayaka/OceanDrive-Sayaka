@@ -1470,8 +1470,13 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            let max = std::env::var("VICTORY_HOST_MAX_WAVE")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&w| (w == 32 || w == 64) && w >= o1.WaveLaneCountMin && w <= o1.WaveLaneCountMax)
+                .unwrap_or(o1.WaveLaneCountMax);
+            tracing::info!(min = o1.WaveLaneCountMin, max, hw_max = o1.WaveLaneCountMax, "host device: wave lanes");
+            victory_shader::emit::set_host_max_wave(max);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -1497,6 +1502,53 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // AMD (VendorId 0x1002): enable AMD-only translation workarounds; NVIDIA unaffected.
+        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
+        let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
+        victory_shader::emit::set_host_amd(is_amd);
+        let generation = ids.filter(|_| is_amd).and_then(|(_, device)| crate::amdgen::generation(device));
+        let byte_offset_views = {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_ok()
+                && options[1] != 0
+        };
+        let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
+        victory_shader::emit::set_host_rdna2(rdna2);
+        if is_amd {
+            let driver = adapter
+                .as_ref()
+                .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+                .map(crate::amdgen::driver_version)
+                .unwrap_or_else(|| "unknown".to_owned());
+            tracing::info!(
+                card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
+                generation = generation.map_or("not in the table: by the driver", crate::amdgen::AmdGen::name),
+                driver = %driver,
+                byte_offset_views,
+                rdna2,
+                heap_first_lane = victory_shader::emit::heap_first_lane(),
+                heap_nonuniform = ?victory_shader::emit::heap_nonuniform_programs()
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>(),
+                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
+            );
+            if crate::amdgen::driver_too_old(generation, byte_offset_views) {
+                tracing::warn!(
+                    driver = %driver,
+                    generation = generation.map_or("", crate::amdgen::AmdGen::name),
+                    "host device: AMD driver is older than recommended (no byte offset views on this card); update AMD Software: Adrenalin Edition"
+                );
+            }
+        }
+        if let Some(programs) = victory_shader::emit::no_live_quads_key() {
+            tracing::info!(
+                programs,
+                "shader translation: killed pixels leave at the kill, not with their quad (VICTORY_NO_LIVE_QUADS; 0 turns it off)"
+            );
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -5681,6 +5733,14 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
+    /// The host adapter's PCI vendor and device id, if the adapter can say.
+    pub(crate) fn adapter_ids(&self) -> Option<(u32, u32)> {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| (d.VendorId, d.DeviceId))
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
@@ -6147,33 +6207,48 @@ impl Host {
             return;
         }
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        for run in copy_runs(&places) {
+        let runs = copy_runs(&places);
+        let mut recorded = Vec::with_capacity(runs.len());
+        let mut submit = Vec::with_capacity(runs.len());
+        for run in &runs {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
             // SAFETY: the list's last submission finished; live buffers (the
             // caller keeps them until this one has).
-            let sent = unsafe {
-                crate::submitzones::host(|| -> windows::core::Result<()> {
+            let cast: windows::core::Result<ID3D12CommandList> = unsafe {
+                (|| -> windows::core::Result<ID3D12CommandList> {
                     for copy in run.iter().map(|&i| &copies[i]) {
                         list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
                     }
                     list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })
+                    list.cast()
+                })()
             };
-            if let Err(e) = sent {
-                fail(format_args!("copies could not be sent on the copy queue ({e})"));
+            let cmd = match cast {
+                Ok(cmd) => cmd,
+                Err(e) => fail(format_args!("copies could not be sent on the copy queue ({e})")),
+            };
+            recorded.push((lease, list, run));
+            submit.push(Some(cmd));
+        }
+        if !submit.is_empty() {
+            // SAFETY: closed lists from `copy_list()` on our live `copy_queue`.
+            unsafe {
+                crate::submitzones::host(|| {
+                    self.copy_queue.ExecuteCommandLists(&submit);
+                });
             }
+        }
+        for (lease, list, run) in recorded {
             keep_copy(number, (lease, list));
             for copy in run.iter().map(|&i| &copies[i]) {
                 COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
                 COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the

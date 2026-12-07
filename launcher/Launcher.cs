@@ -2816,6 +2816,14 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.17",
+                    "Direct GPU Descriptor Tables, CPU Bind Fast Paths & RDNA2 / Shader Fixes",
+                    "- Replaced legacy SLOT_TABLES descriptor staging with persistent direct GPU descriptor tables (direct_table / try_direct_tables) across graphics draws and compute dispatches.\n" +
+                    "- Added zero-check State::bind reuse fast paths, dirty-slot partial root binding, SlotTable::alt dual-layout caching, batched Host::copy_send uploads, and LATE_MOST=512.\n" +
+                    "- Enabled async graphics PSO compilation for depth-tested geometry while keeping non-depth passes synchronous to preserve lighting and color grading.\n" +
+                    "- Added AMD RDNA2 generation/driver workarounds, FSR/shader compiler improvements, updated RT shadow-ray replacement shaders, xmem/gameinput fixes, and a gamified NeonProgressBar loading dialog."
+                },
+                new string[] {
                     "v0.9.16",
                     "Launcher Redesign, Kerosene Trainer Hub & Live Controller Tester",
                     "- Redesigned the Ocean Drive launcher (1240x820) with a modular gaming shell, neon-noir cards, Bahnschrift headlines, hinted Segoe UI Semibold body text, gamified sidebar tiles, clickable Stop Killing Games banner, and an 80s synthwave startup sting + sunset splash animation.\n" +

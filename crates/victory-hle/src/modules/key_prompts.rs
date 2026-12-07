@@ -42,20 +42,54 @@ struct Glyph {
     advance_ems: f64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptStyle {
+    Xbox,
+    Keyboard,
+    PlayStation,
+}
+
+fn style() -> PromptStyle {
+    static STYLE: OnceLock<PromptStyle> = OnceLock::new();
+    *STYLE.get_or_init(|| {
+        if let Some(val) = std::env::var_os("VICTORY_PROMPT_STYLE") {
+            let s = val.to_string_lossy();
+            if s.eq_ignore_ascii_case("ps") || s.eq_ignore_ascii_case("playstation") {
+                return PromptStyle::PlayStation;
+            }
+            if s.eq_ignore_ascii_case("keyboard") || s.eq_ignore_ascii_case("kbm") {
+                return PromptStyle::Keyboard;
+            }
+            if s.eq_ignore_ascii_case("xbox") {
+                return PromptStyle::Xbox;
+            }
+        }
+        if std::env::var_os("VICTORY_KEY_PROMPTS").is_some_and(|value| value == "1") {
+            PromptStyle::Keyboard
+        } else {
+            PromptStyle::Xbox
+        }
+    })
+}
+
 pub(super) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var_os("VICTORY_KEY_PROMPTS").is_some_and(|value| value == "1"))
+    style() != PromptStyle::Xbox
 }
 
 pub(super) fn replace(out: &mut [u8]) {
-    let Some((movie, count)) = key_caps(out) else {
-        tracing::warn!("keyboard prompts: no compatible keycaps fit this movie");
+    let prompt_style = style();
+    let Some((movie, count)) = key_caps(out, prompt_style) else {
+        tracing::warn!("button prompts: no compatible replacements fit this movie");
         return;
     };
     out[..movie.len()].copy_from_slice(&movie);
     out[movie.len()..].fill(0);
-    tracing::info!(count, "keyboard prompts: Ocean Drive keycaps served");
+    let kind = match prompt_style {
+        PromptStyle::PlayStation => "PlayStation",
+        PromptStyle::Keyboard => "keyboard",
+        PromptStyle::Xbox => "Xbox",
+    };
+    tracing::info!(count, style = kind, "button prompts: Ocean Drive icons served");
 }
 
 fn default_pc_key(action: &str) -> Option<u8> {
@@ -135,18 +169,7 @@ fn prompt_key(action: &str) -> Option<u8> {
         .or_else(|| default_pc_key(action))
 }
 
-fn cap() -> Contour {
-    // A chamfered keycap drawn from scratch in the movie's 64px cell.
-    let vertices = [
-        (190, 70),
-        (1090, 70),
-        (1210, 190),
-        (1210, 1090),
-        (1090, 1210),
-        (190, 1210),
-        (70, 1090),
-        (70, 190),
-    ];
+fn poly_contour(vertices: &[(i32, i32)]) -> Contour {
     let point = |(x, y)| Point { x, y };
     Contour {
         start: point(vertices[0]),
@@ -156,6 +179,88 @@ fn cap() -> Contour {
             .chain([vertices[0]])
             .map(|p| Edge::Line(point(p)))
             .collect(),
+    }
+}
+
+fn cap() -> Contour {
+    // A chamfered keycap drawn from scratch in the movie's 64px cell.
+    poly_contour(&[
+        (190, 70),
+        (1090, 70),
+        (1210, 190),
+        (1210, 1090),
+        (1090, 1210),
+        (190, 1210),
+        (70, 1090),
+        (70, 190),
+    ])
+}
+
+fn ps_label(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "lb" => "L1",
+        "rb" => "R1",
+        "lt" => "L2",
+        "rt" => "R2",
+        "ls" => "L3",
+        "rs" => "R3",
+        "menu" => "OPT",
+        "view" => "PAD",
+        _ => return None,
+    })
+}
+
+fn ps_face_symbol(action: &str) -> Option<(Vec<Contour>, [u8; 4])> {
+    match action {
+        "a" => Some((
+            vec![poly_contour(&[
+                (395, 465),
+                (465, 395),
+                (640, 570),
+                (815, 395),
+                (885, 465),
+                (710, 640),
+                (885, 815),
+                (815, 885),
+                (640, 710),
+                (465, 885),
+                (395, 815),
+                (570, 640),
+            ])],
+            [124, 178, 255, 255],
+        )),
+        "b" => {
+            let circle = |radius: f64, reverse: bool| -> Contour {
+                let n = 16usize;
+                let pts: Vec<(i32, i32)> = (0..n)
+                    .map(|i| {
+                        let idx = if reverse { n - i } else { i };
+                        let a = (idx as f64) * std::f64::consts::TAU / (n as f64);
+                        (
+                            (640.0 + radius * a.cos()).round() as i32,
+                            (640.0 + radius * a.sin()).round() as i32,
+                        )
+                    })
+                    .collect();
+                poly_contour(&pts)
+            };
+            Some((vec![circle(355.0, false), circle(255.0, true)], [255, 102, 102, 255]))
+        }
+        "x" => Some((
+            vec![
+                poly_contour(&[(325, 325), (955, 325), (955, 955), (325, 955)]),
+                poly_contour(&[(425, 425), (425, 855), (855, 855), (855, 425)]),
+            ],
+            [232, 135, 216, 255],
+        )),
+        "y" => Some((
+            vec![
+                poly_contour(&[(640, 270), (1010, 910), (270, 910)]),
+                poly_contour(&[(640, 460), (430, 815), (850, 815)]),
+            ],
+            [82, 224, 184, 255],
+        )),
+        _ => None,
     }
 }
 
@@ -244,7 +349,7 @@ fn still_shapes(sprite: &Sprite) -> Option<Vec<u16>> {
     Some(placed.into_iter().map(|(_, id)| id).collect())
 }
 
-fn key_caps(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+fn key_caps(bytes: &[u8], prompt_style: PromptStyle) -> Option<(Vec<u8>, usize)> {
     let movie = Movie::parse(bytes)?;
     let classes: HashMap<u32, u16> = movie
         .classes()?
@@ -303,14 +408,31 @@ fn key_caps(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         {
             continue;
         }
-        let Some(outline) = prompt_key(action)
-            .and_then(key_label)
-            .and_then(|text| label(&text, &fonts, &mut glyphs))
-        else {
-            continue;
+        let (back_color, front_color, outline) = match prompt_style {
+            PromptStyle::PlayStation => {
+                if let Some((contours, color)) = ps_face_symbol(action) {
+                    ([32, 34, 42, 255], color, contours)
+                } else if let Some(contours) =
+                    ps_label(action).and_then(|text| label(text, &fonts, &mut glyphs))
+                {
+                    ([32, 34, 42, 255], [242, 245, 252, 255], contours)
+                } else {
+                    continue;
+                }
+            }
+            PromptStyle::Keyboard => {
+                let Some(outline) = prompt_key(action)
+                    .and_then(key_label)
+                    .and_then(|text| label(&text, &fonts, &mut glyphs))
+                else {
+                    continue;
+                };
+                ([255, 217, 232, 255], [38, 20, 32, 255], outline)
+            }
+            PromptStyle::Xbox => return None,
         };
-        bodies.push(gfx::shape(*back, [255, 217, 232, 255], &[cap()])?);
-        bodies.push(gfx::shape(*front, [38, 20, 32, 255], &outline)?);
+        bodies.push(gfx::shape(*back, back_color, &[cap()])?);
+        bodies.push(gfx::shape(*front, front_color, &outline)?);
         for &id in rest {
             bodies.push(gfx::shape(id, [0; 4], &[])?);
         }
@@ -324,4 +446,25 @@ fn key_caps(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playstation_face_symbols_and_labels_cover_buttons() {
+        for action in ["a", "b", "x", "y"] {
+            let (contours, _) = ps_face_symbol(action).expect("face button geometry");
+            assert!(!contours.is_empty());
+        }
+        assert_eq!(ps_label("lb"), Some("L1"));
+        assert_eq!(ps_label("rb"), Some("R1"));
+        assert_eq!(ps_label("lt"), Some("L2"));
+        assert_eq!(ps_label("rt"), Some("R2"));
+        assert_eq!(ps_label("ls"), Some("L3"));
+        assert_eq!(ps_label("rs"), Some("R3"));
+        assert_eq!(ps_label("menu"), Some("OPT"));
+        assert_eq!(ps_label("view"), Some("PAD"));
+    }
 }

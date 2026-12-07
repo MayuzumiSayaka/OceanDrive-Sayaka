@@ -495,6 +495,10 @@ namespace OceanDrive
                     new string[] { "kbm", "controller" },
                     new string[] { "Keyboard & Mouse (native, no aim assist)", "Controller (Xbox / PlayStation)" },
                     "Keyboard & Mouse: native RAGE keyboard bindings, raw mouse look without controller aim assist, and keyboard button prompts. Controller: native Xbox (XInput) and PlayStation (DualShock 4, DualSense, DualSense Edge) support with controller prompts."),
+                new Opt("prompts", "Button prompts", false, "auto",
+                    new string[] { "auto", "keyboard", "xbox", "ps" },
+                    new string[] { "Auto (matches Input mode)", "Keyboard & Mouse", "Xbox", "PlayStation" },
+                    "Choose the in-game button icons shown in prompts and HUD hints: Keyboard & Mouse keycaps, native Xbox icons, or PlayStation symbols (Cross, Circle, Square, Triangle, L1/R1/L2/R2)."),
                 new Opt("vram", "VRAM limit", false, "auto",
                     new string[] { "auto", "6", "8", "10", "12", "16", "20", "24" },
                     new string[] { "Auto (what Windows gives; card: " + cardText + ")", "6 GB", "8 GB", "10 GB", "12 GB", "16 GB", "20 GB", "24 GB" },
@@ -582,7 +586,7 @@ namespace OceanDrive
         public static readonly string[] NotOfShaders = {
             "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_VRAM_BUDGET_MB",
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
-            "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE", "VICTORY_PC_CONTROLS", "VICTORY_ACTION_KEYS_FILE", "VICTORY_TITLE_BINDINGS",
+            "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE", "VICTORY_PC_CONTROLS", "VICTORY_ACTION_KEYS_FILE", "VICTORY_TITLE_BINDINGS", "VICTORY_KEY_PROMPTS", "VICTORY_PROMPT_STYLE",
             "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG",
             "VICTORY_CARD_AWAKE", "VICTORY_GPU_RO_SKIP",
             "VICTORY_TABLE_CONSTANT_REUSE",
@@ -758,6 +762,11 @@ namespace OceanDrive
                 env["VICTORY_HELPER_PRIORITY"] = "0";
                 if (!env.ContainsKey("VICTORY_VRAM_BUDGET_MB") && card.Gb > 4) env["VICTORY_VRAM_BUDGET_MB"] = ((int)((card.Gb - 2.5) * 1024)).ToString();
             }
+            string promptMode = s.Get("prompts", "auto");
+            if (promptMode != "keyboard" && promptMode != "xbox" && promptMode != "ps")
+                promptMode = s.Get("input", "kbm") == "controller" ? "xbox" : "keyboard";
+            env["VICTORY_PROMPT_STYLE"] = promptMode;
+            env["VICTORY_KEY_PROMPTS"] = (promptMode == "keyboard" || promptMode == "ps") ? "1" : "0";
             if (s.Get("input", "kbm") != "controller")
             {
                 env["VICTORY_LAUNCHER_KEYS"] = "1";
@@ -767,7 +776,6 @@ namespace OceanDrive
                 ActionBindings.EnsureFile();
                 env["VICTORY_ACTION_KEYS_FILE"] = ActionBindings.FilePath;
                 env["VICTORY_TITLE_BINDINGS"] = "1";
-                env["VICTORY_KEY_PROMPTS"] = "1";
             }
             if (CacheDir(s).Length > 0) env["VICTORY_CACHE_DIR"] = CacheDir(s);
             // Always run uncapped regardless of saved fps setting.

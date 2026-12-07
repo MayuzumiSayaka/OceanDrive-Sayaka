@@ -3110,7 +3110,8 @@ namespace OceanDrive
                 PickGame();
                 hasGame = File.Exists(store.Get("game_exe", ""));
             }
-            if (hasGame && store.Get("ocean_drive_shortcut_made", "0") != "1")
+            bool underRecompLauncher = Environment.GetEnvironmentVariable("RECOMPLAUNCHER") == "1";
+            if (hasGame && !underRecompLauncher && store.Get("ocean_drive_shortcut_made", "0") != "1")
             {
                 if (MakeShortcut()) status.Text = "A shortcut to this launcher was put on the desktop.";
                 store.Set("ocean_drive_shortcut_made", "1");
@@ -3119,7 +3120,7 @@ namespace OceanDrive
             if (playAtOnce && hasGame) Play();
             else
             {
-                if (store.Get("auto_updates", "1") == "1") CheckForUpdates(true);
+                if (!underRecompLauncher && store.Get("auto_updates", "1") == "1") CheckForUpdates(true);
                 if (!playAtOnce)
                 {
                     trainerHub.AutoCheckAndUpdate(

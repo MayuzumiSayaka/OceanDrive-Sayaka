@@ -157,7 +157,7 @@ try {
     }
     New-Item -ItemType Directory -Path $package -Force | Out-Null
     Copy-Item -LiteralPath $executables -Destination $package
-    Copy-Item -LiteralPath (Join-Path $buildRepo 'launcher\README.txt'), (Join-Path $buildRepo 'LICENSE'), (Join-Path $buildRepo 'CREDITS.txt') -Destination $package
+    Copy-Item -LiteralPath (Join-Path $buildRepo 'launcher\README.txt'), (Join-Path $buildRepo 'LICENSE'), (Join-Path $buildRepo 'CREDITS.txt'), (Join-Path $buildRepo 'recomplauncher.json') -Destination $package
     if (-not $LocalCandidate) { & $copySource }
     [IO.File]::WriteAllText((Join-Path $package 'source\BUILD-VERSION.txt'), $ReleaseVersion, $utf8)
     [IO.File]::WriteAllLines((Join-Path $package 'source\SOURCE-MANIFEST.txt'), [string[]]@($files + 'BUILD-VERSION.txt' | Sort-Object -Unique), $utf8)

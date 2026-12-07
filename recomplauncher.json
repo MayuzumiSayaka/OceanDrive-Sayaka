@@ -1,0 +1,24 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Ocean Drive",
+  "repo": "SpaYco/OceanDrive",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your game folder (containing the title's .exe)",
+      "role": "game",
+      "formats": [{ "type": "folder" }]
+    }
+  ],
+  "start": {
+    "program": ["OceanDrive.exe"],
+    "args": ["--game", "{input:game}", "--play"]
+  },
+  "saves": [
+    "{local}/victory/data"
+  ],
+  "folders": {
+    "logs": ["{local}/OceanDrive/logs"]
+  }
+}

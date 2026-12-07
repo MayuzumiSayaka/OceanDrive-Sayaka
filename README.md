@@ -8,6 +8,10 @@ Browse the source at https://oceanport.site/ and download the complete Windows
 package at https://oceanport.site/download . The main site includes a download
 banner and release notes. Existing VPS-hostname links redirect to this domain.
 
+Ocean Drive is also listed on [RecompLauncher](https://recomplauncher.com/) and
+includes `recomplauncher.json` in release packages for launcher setup and save
+detection.
+
 ## Run
 
 Extract the entire release ZIP, keep its folders together, and start `OceanDrive.exe`. Choose your game folder on first launch, then press Play. The bundled `streamline/bin/x64` runtime is detected automatically on supported NVIDIA hardware.

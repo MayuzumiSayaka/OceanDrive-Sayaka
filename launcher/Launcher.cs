@@ -1766,9 +1766,11 @@ namespace OceanDrive
         readonly Button[] catalogKeys = new Button[2];
         ListBox catalogActions;
         readonly Label hint;
-        readonly CheckBox mouse, invert;
+        readonly ToggleSwitch mouse, invert;
         readonly TrackBar sensitivity;
         readonly Label sensitivityValue;
+        readonly List<NavButton> formTabs = new List<NavButton>();
+        readonly List<Panel> formTabPages = new List<Panel>();
         Button listening;
         bool justBound;
         bool filling;   // (setting the boxes saves nothing)
@@ -1782,28 +1784,56 @@ namespace OceanDrive
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Theme.Back; ForeColor = Theme.Text; Font = Theme.Body;
             AutoScaleMode = AutoScaleMode.None;
-            Label head = Theme.Label("Controls: keyboard and mouse", Theme.Head, Theme.Text);
+            Label head = Theme.Label("Keybindings & mouse look", Theme.Head, Theme.Text);
             head.Location = new Point(24, 16);
-            hint = Theme.Label("Click a key, then press a key or a mouse button for it. Delete clears it. A gamepad works beside these.", Theme.Small, Theme.Dim);
+            hint = Theme.Label("Click any binding, then press a key or mouse button. Press Delete to clear.", Theme.Small, Theme.Dim);
             hint.Location = new Point(26, 54);
-            Label vehicleHint = Theme.Label("The game activates walking, driving and flying controls as you play.", Theme.Small, Theme.Accent);
+            Label vehicleHint = Theme.Label("Walking, driving, and flying controls switch automatically in-game.", Theme.Small, Theme.Cyan);
             vehicleHint.Location = new Point(26, 75);
             Controls.AddRange(new Control[] { head, hint, vehicleHint });
-            TabControl tabs = new TabControl();
-            tabs.Location = new Point(24, 102);
-            tabs.Size = new Size(880, 390);
-            Controls.Add(tabs);
+
+            // Gamified category tab bar
+            int tabCount = ActionBindings.Groups.Length + 1;
+            int tabW = (880 - (tabCount - 1) * 8) / tabCount;
+            GamingCard card = new GamingCard
+            {
+                Location = new Point(24, 146),
+                Size = new Size(880, 366),
+                AccentStripe = Theme.Cyan,
+                TopStripe = true
+            };
+            Controls.Add(card);
+
             for (int group = 0; group < ActionBindings.Groups.Length; group++)
             {
-                TabPage page = new TabPage(ActionBindings.Groups[group]);
-                page.BackColor = Theme.Back;
-                tabs.TabPages.Add(page);
+                int tabIdx = group;
+                NavButton tb = new NavButton
+                {
+                    Text = ActionBindings.Groups[group],
+                    Location = new Point(24 + group * (tabW + 8), 102),
+                    Size = new Size(tabW, 36),
+                    AccessibleName = ActionBindings.Groups[group]
+                };
+                tb.Click += delegate { SelectFormTab(tabIdx); };
+                formTabs.Add(tb);
+                Controls.Add(tb);
+
+                Panel page = new Panel
+                {
+                    Location = new Point(12, 14),
+                    Size = new Size(856, 340),
+                    BackColor = Theme.Panel,
+                    Visible = false
+                };
+                formTabPages.Add(page);
+                card.Controls.Add(page);
+
                 int position = 0;
                 for (int i = 0; i < ActionBindings.Rows.Length; i++)
                 {
                     ActionBindings.Binding action = ActionBindings.Rows[i];
                     if (action.Group != group) continue;
-                    int x = 12 + (position / 9) * 432, y = 13 + (position % 9) * 37;
+                    int x = 10 + (position / 9) * 428, y = 4 + (position % 9) * 37;
                     position++;
                     Label label = Theme.Label(action.Label, Theme.Body, Theme.Text);
                     label.Location = new Point(x, y + 6);
@@ -1811,8 +1841,8 @@ namespace OceanDrive
                     for (int k = 0; k < 2; k++)
                     {
                         Button b = Theme.Button("", false);
-                        b.Height = 28; b.Width = 118;
-                        b.Location = new Point(x + 170 + k * 126, y);
+                        b.Height = 28; b.Width = 114;
+                        b.Location = new Point(x + 172 + k * 122, y);
                         b.Tag = 2 * i + k;
                         b.AccessibleName = action.Label + (k == 0 ? ", primary key" : ", secondary key");
                         b.Click += delegate(object sender, EventArgs e) { Clicked((Button)sender); };
@@ -1822,23 +1852,39 @@ namespace OceanDrive
                     }
                 }
             }
-            AddActionCatalog(tabs);
-            tabs.Selecting += delegate { StopListening(); };
-            int my = tabs.Bottom + 14;
-            mouse = new CheckBox(); mouse.Text = "The mouse turns the camera (the cursor is hidden over the game)";
-            mouse.AutoSize = true; mouse.ForeColor = Theme.Text; mouse.Location = new Point(26, my);
+            AddActionCatalog(card, tabCount - 1, 24 + (tabCount - 1) * (tabW + 8), tabW);
+            SelectFormTab(0);
+
+            int my = card.Bottom + 14;
+            GamingCard mouseCard = new GamingCard
+            {
+                Location = new Point(24, my),
+                Size = new Size(880, 96),
+                AccentStripe = Theme.Accent
+            };
+            Controls.Add(mouseCard);
+
+            mouse = new ToggleSwitch { Location = new Point(20, 14), OnColor = Theme.Cyan, AccessibleName = "Raw mouse look" };
             mouse.CheckedChanged += delegate { if (filling) return; set.Mouse = mouse.Checked; set.Save(); };
-            Label sl = Theme.Label("Mouse sensitivity", Theme.Body, Theme.Text);
-            sl.Location = new Point(26, my + 34);
+            Label mouseLbl = Theme.Label("Raw mouse look (cursor hidden over game)", Theme.Body, Theme.Text);
+            mouseLbl.Location = new Point(76, 17);
+
+            invert = new ToggleSwitch { Location = new Point(468, 14), OnColor = Theme.Gold, AccessibleName = "Invert vertical" };
+            invert.CheckedChanged += delegate { if (filling) return; set.InvertY = invert.Checked; set.Save(); };
+            Label invLbl = Theme.Label("Invert vertical", Theme.Body, Theme.Text);
+            invLbl.Location = new Point(524, 17);
+
+            Label sl = Theme.Label("Sensitivity", Theme.Body, Theme.Text);
+            sl.Location = new Point(20, 56);
             sensitivity = new TrackBar();
             sensitivity.Minimum = 0; sensitivity.Maximum = 100;
             sensitivity.SmallChange = 1; sensitivity.LargeChange = 10; sensitivity.TickStyle = TickStyle.None;
-            sensitivity.AutoSize = false; sensitivity.Size = new Size(295, 28);
-            sensitivity.Location = new Point(143, my + 28);
-            sensitivity.BackColor = Theme.Back;
+            sensitivity.AutoSize = false; sensitivity.Size = new Size(275, 28);
+            sensitivity.Location = new Point(110, 51);
+            sensitivity.BackColor = Theme.Panel;
             sensitivity.AccessibleName = "Mouse sensitivity";
-            sensitivityValue = Theme.Label("", Theme.Body, Theme.Accent);
-            sensitivityValue.Location = new Point(446, my + 34);
+            sensitivityValue = Theme.Label("", Theme.Body, Theme.Cyan);
+            sensitivityValue.Location = new Point(394, 56);
             sensitivityValue.Click += delegate { sensitivity.Focus(); };
             sensitivity.ValueChanged += delegate
             {
@@ -1847,11 +1893,9 @@ namespace OceanDrive
                 ShowSensitivity();
                 set.Save();
             };
-            invert = new CheckBox(); invert.Text = "Invert vertical"; invert.AutoSize = true; invert.ForeColor = Theme.Text;
-            invert.Location = new Point(505, my + 33);
-            invert.CheckedChanged += delegate { if (filling) return; set.InvertY = invert.Checked; set.Save(); };
+
             Button defaults = Theme.Button("Reset bindings", false);
-            defaults.Width = 120; defaults.Location = new Point(24 + 880 - 254, my + 26);
+            defaults.Size = new Size(134, 34); defaults.Location = new Point(588, 48);
             defaults.Click += delegate
             {
                 StopListening();
@@ -1860,30 +1904,60 @@ namespace OceanDrive
                 Fill();
             };
             Button done = Theme.Button("Done", true);
-            done.Width = 120; done.Location = new Point(24 + 880 - 120, my + 26);
+            done.Size = new Size(124, 34); done.Location = new Point(734, 48);
             done.Click += delegate { Close(); };
-            Controls.AddRange(new Control[] { mouse, sl, sensitivity, sensitivityValue, invert, defaults, done });
-            ClientSize = new Size(24 + 880 + 24, my + 26 + 34 + 20);
+            mouseCard.Controls.AddRange(new Control[] { mouse, mouseLbl, invert, invLbl, sl, sensitivity, sensitivityValue, defaults, done });
+            ClientSize = new Size(24 + 880 + 24, mouseCard.Bottom + 20);
             Fill();
         }
 
-        void AddActionCatalog(TabControl tabs)
+        void SelectFormTab(int index)
         {
-            TabPage page = new TabPage("All actions");
-            page.BackColor = Theme.Back;
-            tabs.TabPages.Add(page);
+            StopListening();
+            for (int i = 0; i < formTabs.Count; i++)
+            {
+                bool active = i == index;
+                formTabs[i].Selected = active;
+                formTabPages[i].Visible = active;
+            }
+        }
+
+        void AddActionCatalog(GamingCard card, int tabIndex, int tabX, int tabW)
+        {
+            NavButton tb = new NavButton
+            {
+                Text = "All actions",
+                Location = new Point(tabX, 102),
+                Size = new Size(tabW, 36),
+                AccessibleName = "All actions"
+            };
+            tb.Click += delegate { SelectFormTab(tabIndex); };
+            formTabs.Add(tb);
+            Controls.Add(tb);
+
+            Panel page = new Panel
+            {
+                Location = new Point(12, 14),
+                Size = new Size(856, 340),
+                BackColor = Theme.Panel,
+                Visible = false
+            };
+            formTabPages.Add(page);
+            card.Controls.Add(page);
+
             Label searchLabel = Theme.Label("Search actions", Theme.Body, Theme.Text);
             searchLabel.Location = new Point(14, 15);
-            TextBox search = new TextBox { Location = new Point(115, 12), Width = 438, BackColor = Theme.Panel,
+            TextBox search = new TextBox { Location = new Point(122, 12), Width = 432, BackColor = Theme.Surface,
                 ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Search actions" };
-            catalogActions = new ListBox { Location = new Point(14, 48), Size = new Size(539, 285),
-                BackColor = Theme.Panel, ForeColor = Theme.Text, AccessibleName = "Game actions", IntegralHeight = false };
+            catalogActions = new ListBox { Location = new Point(14, 48), Size = new Size(540, 280),
+                BackColor = Theme.Surface, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle,
+                AccessibleName = "Game actions", IntegralHeight = false };
             page.Controls.AddRange(new Control[] { searchLabel, search, catalogActions });
             for (int i = 0; i < catalogKeys.Length; i++)
             {
                 Button b = Theme.Button("", false);
                 b.Location = new Point(574, 54 + i * 44);
-                b.Width = 240;
+                b.Width = 256;
                 b.AccessibleName = i == 0 ? "Primary binding" : "Secondary binding";
                 b.Click += delegate(object sender, EventArgs e) { Clicked((Button)sender); };
                 b.MouseDown += delegate(object sender, MouseEventArgs e) { Pressed((Button)sender, e); };
@@ -2484,7 +2558,8 @@ namespace OceanDrive
             };
 
             // Page 2: Controls Hub
-            controlsPage = new ControlsPage(this, pages[2].Content);
+            controlsPage = new ControlsPage(this, store, pages[2].Content);
+            controlsPage.InputModeChanged += delegate { settingsPage.Fill(); ShowPaths(); };
 
             // Page 3: Trainer Hub
             trainerHub = new TrainerPage(store, pages[3].Content);
@@ -2927,6 +3002,7 @@ namespace OceanDrive
             cacheBox.Text = cache.Length > 0 ? cache : "(default: " + Settings.DefaultCacheDir + ")";
             string saves = Settings.SavesDir(store);
             savesBox.Text = saves.Length > 0 ? saves : "(default: " + Settings.DefaultSavesDir(store) + ")";
+            if (controlsPage != null) controlsPage.SyncInputMode();
             RefreshDashboard();
         }
 

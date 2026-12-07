@@ -3760,6 +3760,7 @@ namespace OceanDrive
                     MessageBox.Show(Brand.Name + " is running already (press F1 in the game for its settings).", Brand.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
+                IntroSplash.ShowIfInteractive(args);
                 Application.Run(new MainForm(args));
             }
         }

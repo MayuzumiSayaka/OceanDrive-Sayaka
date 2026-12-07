@@ -1103,9 +1103,16 @@ impl HostHeap {
         }
     }
 
-    /// Monotonic count of host slot descriptor mutations (`make_null` / `make_from`).
+    /// Monotonic count of host slot descriptor mutations (`make_null` / `make_from` / `event_record`).
     pub(crate) fn slot_writes(&self) -> u64 {
-        self.slot_writes.load(std::sync::atomic::Ordering::Relaxed)
+        self.slot_writes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks a title-side view write that invalidates cached per-list slot readiness.
+    pub(crate) fn note_slot_write(&self) {
+        if !self.sampler {
+            self.slot_writes.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -1353,7 +1360,7 @@ impl HostHeap {
         } else {
             null_view(self.cpu(index));
             self.set_direct_word(index, self.title_null());
-            self.slot_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.slot_writes.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
@@ -1891,7 +1898,7 @@ impl HostHeap {
                 self.set_direct_word(index, word);
             }
             if !for_draw && !self.sampler {
-                self.slot_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.slot_writes.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
         }
         Some(view)

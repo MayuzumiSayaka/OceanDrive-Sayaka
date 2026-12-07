@@ -551,6 +551,11 @@ impl Hosted {
         &self.desc
     }
 
+    /// The title's resource format word (`ResourceDesc.format`).
+    pub(crate) fn title_format(&self) -> u32 {
+        self.title[8]
+    }
+
     /// A drain moved it to the shader-read state, ahead of a submission
     /// that is not yet the one readers may rely on ([`Hosted::set_sent`]
     /// is told that one): a mip handle's texture between its first upload
@@ -1614,6 +1619,9 @@ fn find(r: &Registry, view: &View) -> Found {
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
         return Found { texture: Err(Miss::Other), miss: None, clamped };
     };
+    if words[0] == 0 {
+        words[0] = e.hosted.title_format();
+    }
     if e.shape.held > 0 && !from_level(&mut words, e.shape.base, e.shape.held, e.shape.levels) {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
     }

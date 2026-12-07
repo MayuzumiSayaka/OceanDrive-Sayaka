@@ -1469,6 +1469,11 @@ fn event_record(handle: u64, view: View) {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
     });
+    if let Some((heap, _)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.note_slot_write();
+    }
     crate::texevents::slot_written(handle);
 }
 

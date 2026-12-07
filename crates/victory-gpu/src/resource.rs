@@ -2989,6 +2989,32 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
     Some(t.planes.first()?.layout.clone())
 }
 
+/// Typeless family for formats whose placed textures may be viewed as either
+/// linear or sRGB (`R8G8B8A8`, `B8G8R8A8`, `B8G8R8X8`, `BC1`, `BC2`, `BC3`, `BC7`).
+fn srgb_typeless(format: u32) -> u32 {
+    match format {
+        28 | 29 => 27,
+        71 | 72 => 70,
+        74 | 75 => 73,
+        77 | 78 => 76,
+        87 | 91 => 90,
+        88 | 93 => 92,
+        98 | 99 => 97,
+        other => other,
+    }
+}
+
+/// Host resource description for a placed texture, kept typeless across
+/// sRGB-capable families when SRV-only so views preserve linear vs `_SRGB`.
+fn placed_resource_desc(desc: &[u32; 14]) -> ResourceDesc {
+    // SAFETY: 56 bytes in the description's layout.
+    let mut d = host_desc(&unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() });
+    if d.flags == 0 {
+        d.format = srgb_typeless(d.format);
+    }
+    d
+}
+
 /// The description [`placed_host_texture`] makes the host texture of
 /// `desc` (words) with; `None` for a buffer's. The host texture's
 /// subresources and their footprints follow from it alone.
@@ -2998,7 +3024,7 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
     if d.dimension == BUFFER {
         return None;
     }
-    let d = host_desc(&d);
+    let d = placed_resource_desc(desc);
     // SAFETY: the description has the host layout (checked size, same
     // fields).
     Some(unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() })
@@ -3008,8 +3034,7 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 /// resource description `desc` (words), made in the copy destination state.
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     const COPY_DEST: u32 = 0x400;
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let d = placed_resource_desc(desc);
     host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
 }
 
@@ -3388,3 +3413,62 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{BUFFER, ResourceDesc, placed_host_desc, srgb_typeless};
+
+    #[test]
+    fn srgb_typeless_maps_srgb_families_and_keeps_others() {
+        for (typed, typeless) in [
+            (28, 27),
+            (29, 27),
+            (71, 70),
+            (72, 70),
+            (74, 73),
+            (75, 73),
+            (77, 76),
+            (78, 76),
+            (87, 90),
+            (91, 90),
+            (88, 92),
+            (93, 92),
+            (98, 97),
+            (99, 97),
+        ] {
+            assert_eq!(srgb_typeless(typed), typeless);
+        }
+        assert_eq!(srgb_typeless(61), 61);
+        assert_eq!(srgb_typeless(80), 80);
+    }
+
+    #[test]
+    fn placed_host_desc_preserves_typeless_only_for_srv_only_textures() {
+        let mut desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 98,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        // SAFETY: plain POD struct matching `[u32; 14]`.
+        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read() };
+        assert_eq!(placed_host_desc(&words).unwrap().Format.0 as u32, 97);
+
+        desc.flags = 1; // render target keeps its typed format
+        // SAFETY: plain POD struct matching `[u32; 14]`.
+        let rt_words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read() };
+        assert_eq!(placed_host_desc(&rt_words).unwrap().Format.0 as u32, 98);
+
+        desc.dimension = BUFFER;
+        // SAFETY: plain POD struct matching `[u32; 14]`.
+        let buf_words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read() };
+        assert!(placed_host_desc(&buf_words).is_none());
+    }
+}

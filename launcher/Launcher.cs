@@ -2441,6 +2441,12 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.15",
+                    "Bundled AMD FidelityFX FSR 3 Runtime & Auto-Discovery",
+                    "- Bundled AMD FidelityFX DX12 DLLs (amd_fidelityfx_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll, amd_fidelityfx_upscaler_dx12.dll, MIT license) under streamline/unlocker/.\n" +
+                    "- Auto-discovered the FidelityFX runtime across VICTORY_FSR_PATH, fidelityfx\\, streamline\\unlocker\\, and the executable folder so AMD FSR 3 Frame Generation works out of the box on RTX 20/30, AMD, and Intel GPUs without setting VICTORY_FSR_PATH."
+                },
+                new string[] {
                     "v0.9.14",
                     "Button Prompt Selector (Xbox, PlayStation, Keyboard)",
                     "- Added a Button prompts dropdown in the launcher (Auto, Keyboard & Mouse, Xbox, PlayStation) to switch in-game button icons independently of input mode.\n" +
@@ -2452,12 +2458,6 @@ namespace OceanDrive
                     "- Bundled open-source dlssg-to-fsr3 and OptiScaler under streamline/unlocker/ with a new FG Unlocker (RTX 20/30) launcher option (Off by default so RTX 40/50 cards use native NVIDIA Streamline untouched).\n" +
                     "- Allowed custom/unsigned Streamline and unlocker DLLs when the unlocker is enabled, and preserved user OptiScaler.ini and root override DLLs across in-app updates.\n" +
                     "- Updated README.md benchmarks with 0.9.10 native 1080p RT results (55.8 FPS median without DLSS/FG)."
-                },
-                new string[] {
-                    "v0.9.10",
-                    "Async Depth-Only & Quad-Mask PSO Compilation",
-                    "- Expanded async background PSO compilation to depth-only/shadow-map passes and quad-masked world-geometry variants (Pending::quad_of), cutting runtime gameplay stutters while keeping lighting/sky/LUT and compute passes synchronous.\n" +
-                    "- Added pipeline category (kind and rts) logging to >50 ms compile stalls for diagnostics."
                 }
             };
             int y = 4;

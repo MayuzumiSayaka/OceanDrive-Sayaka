@@ -23,7 +23,7 @@ namespace OceanDrive
         readonly Button uninstallButton;
         readonly ProgressBar progressBar;
         readonly Label statusLabel;
-        readonly CheckBox autoUpdateBox;
+        readonly ToggleSwitch autoUpdateSwitch;
 
         KeroseneRelease latestRelease;
         bool busy;
@@ -55,7 +55,7 @@ namespace OceanDrive
             };
             heroCard.Controls.Add(logoBox);
 
-            Label title = Theme.Label("Kerosene Mod Menu & Trainer", Scaling.Font("Segoe UI Semibold", 15f), Theme.Text);
+            Label title = Theme.Label("Kerosene Mod Menu & Trainer", Scaling.Font("Bahnschrift", 16f, FontStyle.Bold), Theme.Text);
             title.Location = new Point(108, 20);
             heroCard.Controls.Add(title);
 
@@ -132,22 +132,23 @@ namespace OceanDrive
             };
             heroCard.Controls.Add(statusLabel);
 
-            autoUpdateBox = new CheckBox
+            autoUpdateSwitch = new ToggleSwitch
             {
-                Text = "Auto-update Kerosene on startup",
-                AutoSize = true,
-                Location = new Point(610, 206),
-                Font = Theme.Small,
-                ForeColor = Theme.Text,
-                BackColor = Theme.Panel,
-                Checked = store.Get("kerosene_auto_update", "1") == "1"
+                Location = new Point(606, 207),
+                OnColor = Theme.Cyan,
+                Checked = store.Get("kerosene_auto_update", "1") == "1",
+                AccessibleName = "Auto-update Kerosene on startup"
             };
-            autoUpdateBox.CheckedChanged += delegate
+            autoUpdateSwitch.CheckedChanged += delegate
             {
-                store.Set("kerosene_auto_update", autoUpdateBox.Checked ? "1" : "0");
+                store.Set("kerosene_auto_update", autoUpdateSwitch.Checked ? "1" : "0");
                 store.Save();
             };
-            heroCard.Controls.Add(autoUpdateBox);
+            heroCard.Controls.Add(autoUpdateSwitch);
+
+            Label autoUpdateLabel = Theme.Label("Auto-update on startup", Theme.Small, Theme.Text);
+            autoUpdateLabel.Location = new Point(662, 210);
+            heroCard.Controls.Add(autoUpdateLabel);
             page.Controls.Add(heroCard);
 
             // ---- Card 2: Included Story-Mode Features ----
@@ -167,7 +168,7 @@ namespace OceanDrive
                 Location = new Point(22, 42),
                 Size = new Size(836, 108),
                 Font = Theme.Body,
-                ForeColor = Theme.Dim,
+                ForeColor = Theme.Text,
                 BackColor = Theme.Panel,
                 Text =
                     "\u2022  Spawning: 300+ vehicles by category, 2,319 peds, player model changer, bodyguards & custom vehicle paint.\r\n" +

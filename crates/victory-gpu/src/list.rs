@@ -965,6 +965,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        list.note_bind_change();
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
@@ -1130,13 +1131,15 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = victory_tracy::zone_fine!("list: copy buffer region");
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
-        && let Some(from) = buffer_range(src, src_offset, len)
-        && !crate::rt::size_copied(list, to as usize, from as usize, len)
-        && !copy_owned(list, to as u64, from as u64, len)
-    {
-        list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+    if let Some(list) = host_list(this) {
+        list.note_bind_change();
+        if let Some(to) = buffer_range(dst, dst_offset, len)
+            && let Some(from) = buffer_range(src, src_offset, len)
+            && !crate::rt::size_copied(list, to as usize, from as usize, len)
+            && !copy_owned(list, to as u64, from as u64, len)
+        {
+            list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        }
     }
 }
 
@@ -1159,6 +1162,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let Some(list) = host_list(this) else {
         return;
     };
+    list.note_bind_change();
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -1224,6 +1228,7 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    list.note_bind_change();
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -1637,6 +1642,7 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
+    list.note_bind_change();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -1688,6 +1694,7 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
+    list.note_bind_change();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -1728,20 +1735,22 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = victory_tracy::zone_fine!("list: copy memory");
-    if let Some(list) = host_list(this)
-        && dst != 0
-        && src != 0
-        && !copy_owned(list, dst, src, len)
-    {
-        let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+    if let Some(list) = host_list(this) {
+        list.note_bind_change();
+        if dst != 0
+            && src != 0
+            && !copy_owned(list, dst, src, len)
+        {
+            let len = len as usize;
+            list.defer(move || {
+                if crate::texture::committed(src as *const u8, len)
+                    && crate::texture::committed(dst as *const u8, len)
+                {
+                    // SAFETY: both ranges are committed title memory.
+                    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                }
+            });
+        }
     }
 }
 
@@ -1840,6 +1849,9 @@ extern "system" fn resolve_queries(
     offset: u64,
 ) {
     let _zone = victory_tracy::zone_fine!("list: resolve queries");
+    if let Some(list) = host_list(this) {
+        list.note_bind_change();
+    }
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
@@ -2477,6 +2489,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        list.note_bind_change();
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {

@@ -211,9 +211,8 @@ impl Pending {
             .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
     }
 
-    fn is_async_geometry(&self) -> bool {
-        !self.lasting()
-            && self.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry)
+    fn should_wait_sync(&self, frame: u64, wait_all: bool) -> bool {
+        should_wait_sync(self.computes(), self.lasting(), frame, wait_all)
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -335,7 +334,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if waits_for_all() {
-            if !p.is_async_geometry() || wait_all_graphics() {
+            if p.should_wait_sync(frame, wait_all_graphics()) {
                 wait_for(p, frame);
             }
         } else {
@@ -346,6 +345,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether synchronous pipeline waits should block on a draw/dispatch
+/// before background workers finish building it.
+fn should_wait_sync(computes: bool, lasting: bool, frame: u64, wait_all: bool) -> bool {
+    computes || lasting || frame == 0 || wait_all
 }
 
 fn wait_all_graphics() -> bool {
@@ -1296,5 +1301,24 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_wait_sync;
+
+    #[test]
+    fn non_lasting_graphics_compile_async_after_frame_zero() {
+        assert!(!should_wait_sync(false, false, 1, false));
+        assert!(!should_wait_sync(false, false, 120, false));
+    }
+
+    #[test]
+    fn frame_zero_compute_lasting_and_override_wait_sync() {
+        assert!(should_wait_sync(false, false, 0, false));
+        assert!(should_wait_sync(true, false, 10, false));
+        assert!(should_wait_sync(false, true, 10, false));
+        assert!(should_wait_sync(false, false, 10, true));
     }
 }

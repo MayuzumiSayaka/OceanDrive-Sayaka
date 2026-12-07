@@ -564,6 +564,22 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// Whether consecutive graphics draws using this pipeline with unchanged
+    /// host list, bindings, descriptors, and buffers can safely reuse the
+    /// prior `State::bind` setup without re-recording root arguments or
+    /// scanning descriptor tables.
+    pub(crate) fn can_reuse_bind(&self) -> bool {
+        !self.compute
+            && self.stages.iter().all(|stage| {
+                !stage.translated().stores
+                    && !stage.plan.memory
+                    && !stage.plan.structures
+                    && !stage.walks_listed
+                    && !stage.heap_structures
+                    && stage.root_uavs.is_empty()
+            })
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).

@@ -438,6 +438,24 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Generation bumped on root/heap/target/upload changes for graphics
+    /// (`[0]`) and compute (`[1]`).
+    bind_gen: [u64; 2],
+    /// Snapshot of the last pure-read graphics `bind` that succeeded,
+    /// allowing consecutive identical draws to skip redundant host binding.
+    last_bound: Option<BoundKey>,
+}
+
+/// All host and title epochs a reusable graphics [`State::bind`] depends on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoundKey {
+    pso: usize,
+    bind_gen: u64,
+    refresh: (u64, u64),
+    textures: u64,
+    stage_seq: u64,
+    opened: u64,
+    list_bind: u64,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -765,6 +783,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.invalidate_all_binds();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -2028,6 +2047,8 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            bind_gen,
+            last_bound,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2087,11 +2108,39 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
+        *bind_gen = [0; 2];
+        *last_bound = None;
+    }
+
+    fn invalidate_bind(&mut self, compute: bool) {
+        self.bind_gen[usize::from(compute)] += 1;
+        if !compute {
+            self.last_bound = None;
+        }
+    }
+
+    fn invalidate_all_binds(&mut self) {
+        self.bind_gen[0] += 1;
+        self.bind_gen[1] += 1;
+        self.last_bound = None;
+    }
+
+    fn bound_key(&self, list: &HostList, pso: usize) -> BoundKey {
+        BoundKey {
+            pso,
+            bind_gen: self.bind_gen[0],
+            refresh: list.refresh_key(),
+            textures: list.texture_writes(),
+            stage_seq: crate::descriptor::stage::seq(),
+            opened: crate::bufobj::opened(),
+            list_bind: list.bind_epoch(),
+        }
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
     /// `allocate_upload`).
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
+        self.invalidate_all_binds();
         if len > 0 {
             self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
         }
@@ -2270,6 +2319,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.invalidate_all_binds();
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
@@ -2297,6 +2347,7 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.invalidate_bind(compute);
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
@@ -2314,10 +2365,12 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        self.invalidate_bind(compute);
         set(self.roots(compute), slot, Root::View(address, size));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        self.invalidate_bind(compute);
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -2355,6 +2408,7 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        self.invalidate_bind(false);
         if crate::host::host().is_none() {
             return;
         }
@@ -2487,6 +2541,7 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.last_bound = None;
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -2523,6 +2578,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.last_bound = None;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2897,6 +2953,11 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        let reusable = cfg!(not(feature = "diagnostics")) && !compute && p.can_reuse_bind();
+        if reusable && self.last_bound == Some(self.bound_key(list, p.pso.as_raw() as usize)) {
+            return true;
+        }
+        self.last_bound = None;
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -3192,6 +3253,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
+        }
+        if reusable {
+            self.last_bound = Some(self.bound_key(list, p.pso.as_raw() as usize));
         }
         true
     }
@@ -7105,5 +7169,52 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BoundKey, State};
+
+    #[test]
+    fn bind_invalidation_tracks_graphics_mutations_and_resets() {
+        let mut state = State::default();
+        let dummy = BoundKey {
+            pso: 0x1000,
+            bind_gen: 0,
+            refresh: (1, 0),
+            textures: 0,
+            stage_seq: 0,
+            opened: 0,
+            list_bind: 0,
+        };
+
+        state.last_bound = Some(dummy);
+        state.set_constants(true, 0, &[1], 0);
+        assert_eq!(state.last_bound, Some(dummy));
+        assert_eq!(state.bind_gen, [0, 1]);
+
+        state.set_constants(false, 0, &[2], 0);
+        assert!(state.last_bound.is_none());
+        assert_eq!(state.bind_gen, [1, 1]);
+
+        state.last_bound = Some(dummy);
+        state.set_view(false, 1, 0x2000, 64);
+        assert!(state.last_bound.is_none());
+        assert_eq!(state.bind_gen[0], 2);
+
+        state.last_bound = Some(dummy);
+        state.upload_block(0x3000, 256);
+        assert!(state.last_bound.is_none());
+        assert_eq!(state.bind_gen, [3, 2]);
+
+        state.last_bound = Some(dummy);
+        state.host_compute_lost();
+        assert!(state.last_bound.is_none());
+
+        state.last_bound = Some(dummy);
+        state.clear();
+        assert!(state.last_bound.is_none());
+        assert_eq!(state.bind_gen, [0, 0]);
     }
 }

@@ -1673,6 +1673,9 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// Moved whenever a non-draw command (barriers, copies, clears,
+    /// query resolves) may affect bound views or buffers on this list.
+    bind_epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -5896,6 +5899,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                bind_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -10564,6 +10568,17 @@ impl HostList {
     /// the list asked for is in `refreshed`.
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
         (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
+    }
+
+    /// Records a list command that may invalidate prior bound draw state.
+    pub(crate) fn note_bind_change(&self) {
+        self.bind_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Epoch incremented whenever a list barrier, copy, clear, or query
+    /// resolve occurs on this host list.
+    pub(crate) fn bind_epoch(&self) -> u64 {
+        self.bind_epoch.load(Ordering::Relaxed)
     }
 
     /// Diagnostics (the repeat check): whether the list asked a refresh of

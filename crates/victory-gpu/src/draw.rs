@@ -5029,6 +5029,15 @@ impl State {
         Some(TableCtx { heap, host, heap_key, staged_here, now })
     }
 
+    fn direct_tables_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            !std::env::var("VICTORY_DIRECT_TABLES").ok().is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+            })
+        })
+    }
+
     /// Binds view tables directly against the host heap's persistent
     /// `SLOT_TABLES` word array (`direct_table`) when the shader needs no
     /// half-view twins or dynamic root-constant table indexing.
@@ -5041,8 +5050,28 @@ impl State {
         compute: bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         use crate::descriptor::stage::{self, Got};
-        if !t.host.half_views.is_empty() {
+        if !Self::direct_tables_enabled() || !t.host.half_views.is_empty() {
             return None;
+        }
+        let ci = usize::from(compute);
+        for table_plan in &plan.tables {
+            if !table_plan.indexed.is_empty() {
+                return None;
+            }
+            let slot = table_plan.slot;
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            if ctx.heap.index(table).is_none() {
+                continue;
+            }
+            let described = self.table_slots[ci]
+                .get(usize::from(slot))
+                .filter(|s| s.table == table)
+                .map_or(Described::None, |s| s.described);
+            if !matches!(described, Described::Persistent(_)) {
+                return None;
+            }
         }
         let direct_handle = ctx.host.direct_table_handle()?;
         let writes = ctx.host.slot_writes();
@@ -5055,11 +5084,7 @@ impl State {
         self.direct_seen.refreshes_now(list);
         self.direct_seen.textures_now(list);
         self.direct_seen.objects_now();
-        let ci = usize::from(compute);
         for table_plan in &plan.tables {
-            if !table_plan.indexed.is_empty() {
-                return None;
-            }
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
@@ -5072,13 +5097,6 @@ impl State {
                 }
                 continue;
             };
-            let described = self.table_slots[ci]
-                .get(usize::from(slot))
-                .filter(|s| s.table == table)
-                .map_or(Described::None, |s| s.described);
-            if described == Described::None {
-                return None;
-            }
             for u in &table_plan.used {
                 let k = u.table_offset_dwords / 8;
                 let slot_idx = first + k;
@@ -5105,10 +5123,8 @@ impl State {
                                     self.direct_seen.named.set(slot_idx as usize);
                                     self.direct_seen.made_ready(list, slot_idx as usize, Steady::Read);
                                 }
-                                Some(Constants::At(buffer, offset)) => {
-                                    let index = self.single(ctx.heap_key, ctx.host)?;
-                                    ctx.host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
-                                    ctx.host.set_direct_word(slot_idx, index);
+                                Some(Constants::At(..)) => {
+                                    return None;
                                 }
                                 None => {
                                     ctx.host.set_direct_word(slot_idx, ctx.host.title_null());

@@ -2742,6 +2742,14 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.16",
+                    "Launcher Redesign, Kerosene Trainer Hub & Live Controller Tester",
+                    "- Redesigned the Ocean Drive launcher (1240x820) with a modular gaming shell, neon-noir cards, Bahnschrift headlines, hinted Segoe UI Semibold body text, gamified sidebar tiles, clickable Stop Killing Games banner, and an 80s synthwave startup sting + sunset splash animation.\n" +
+                    "- Integrated ACDevkit/Kerosene (MIT) in the Trainer hub with embedded logo, one-click install/uninstall/toggle into %LOCALAPPDATA%\\victory\\mods, startup auto-updates from GitHub Releases, and open-source credits.\n" +
+                    "- Replaced graphics dropdowns and raw runtime switch text with categorized AAA-style steppers, live Option Details inspector, and no-code Runtime Tuning switches.\n" +
+                    "- Moved Controls under Customize with a unified Keyboard & Mouse / Controller mode switcher, inline mouse/sensitivity controls, gamified keybinding editor, live XInput controller diagram + vibration test, and configurable Saves folder under Files."
+                },
+                new string[] {
                     "v0.9.15",
                     "Bundled AMD FidelityFX FSR 3 Runtime & Auto-Discovery",
                     "- Bundled AMD FidelityFX DX12 DLLs (amd_fidelityfx_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll, amd_fidelityfx_upscaler_dx12.dll, MIT license) under streamline/unlocker/.\n" +

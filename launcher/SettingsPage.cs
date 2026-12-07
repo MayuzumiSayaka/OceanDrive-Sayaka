@@ -175,14 +175,14 @@ namespace OceanDrive
             }
 
             Rectangle step = StepperRect;
-            Rectangle titleRect = new Rectangle(14, 0, Math.Max(40, step.Left - 22), Height);
-            TextRenderer.DrawText(g, option.Label, Scaling.Font("Segoe UI Semibold", 9.8f), titleRect,
+            Rectangle titleRect = new Rectangle(14, 0, Math.Max(40, step.Left - 20), Height);
+            TextRenderer.DrawText(g, option.Label, Scaling.Font("Bahnschrift", 10.5f, FontStyle.Bold), titleRect,
                 Enabled ? Theme.Text : Theme.Dim,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-            // Interactive stepper capsule
+            // Interactive stepper capsule (calm when idle, bright cyan highlight when active/hovered)
             Color pillBg = Enabled ? Theme.Panel : Theme.Surface;
-            Color pillBorder = !Enabled ? Theme.Border : (hovered || inspected) ? Theme.Cyan : Theme.BorderBright;
+            Color pillBorder = !Enabled ? Theme.Border : (hovered || inspected) ? Theme.Cyan : Theme.Border;
             using (SolidBrush pbg = new SolidBrush(pillBg))
                 Draw.FillRoundRect(g, pbg, step, 6);
             using (Pen pbp = new Pen(pillBorder, 1f))
@@ -201,15 +201,18 @@ namespace OceanDrive
                     Draw.FillRoundRect(g, hb, Rectangle.Inflate(nextRect, -2, -2), 4);
             }
 
+            Font arrowFont = Scaling.Font("Bahnschrift", 11.5f, FontStyle.Bold);
             Color arrowColor = Enabled ? (hovered || inspected ? Theme.Cyan : Theme.Dim) : Theme.Muted;
-            TextRenderer.DrawText(g, "\u25C2", Theme.Body, prevRect, arrowColor,
+            TextRenderer.DrawText(g, "\u25C2", arrowFont, prevRect, arrowColor,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "\u25B8", Theme.Body, nextRect, arrowColor,
+            TextRenderer.DrawText(g, "\u25B8", arrowFont, nextRect, arrowColor,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-            string valueText = option.Names.Length > selectedIndex ? option.Names[selectedIndex] : "";
+            string rawName = option.Names.Length > selectedIndex ? option.Names[selectedIndex] : "";
+            string valueText = ShortValue(rawName);
             Rectangle valRect = new Rectangle(prevRect.Right + 2, step.Top, Math.Max(20, nextRect.Left - prevRect.Right - 4), step.Height);
-            TextRenderer.DrawText(g, valueText, Theme.Small, valRect, Enabled ? Theme.Text : Theme.Muted,
+            TextRenderer.DrawText(g, valueText, Scaling.Font("Bahnschrift", 9.8f, FontStyle.Bold), valRect,
+                Enabled ? Theme.Text : Theme.Muted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
             // Segmented pip bar under the stepper
@@ -223,12 +226,21 @@ namespace OceanDrive
                 int sy = step.Bottom + 4;
                 for (int i = 0; i < count; i++)
                 {
-                    Color segColor = !Enabled ? Theme.Border : i == selectedIndex ? Theme.Cyan : Theme.Border;
+                    Color segColor = !Enabled ? Theme.Border : i == selectedIndex ? (inspected || hovered ? Theme.Cyan : Theme.Accent) : Theme.Border;
                     using (SolidBrush sb = new SolidBrush(segColor))
                         g.FillRectangle(sb, sx, sy, segW, 3);
                     sx += segW + gap;
                 }
             }
+        }
+
+        static string ShortValue(string full)
+        {
+            if (string.IsNullOrEmpty(full)) return "";
+            int paren = full.IndexOf(" (", StringComparison.Ordinal);
+            string trimmed = paren > 0 ? full.Substring(0, paren).Trim() : full.Trim();
+            trimmed = trimmed.Replace(": ", " \u2022 ");
+            return trimmed;
         }
     }
 
@@ -424,7 +436,7 @@ namespace OceanDrive
             inspectCategory.Location = new Point(20, 18);
             inspectCard.Controls.Add(inspectCategory);
 
-            inspectTitle = Theme.Label("", Scaling.Font("Segoe UI Semibold", 14f), Theme.Text);
+            inspectTitle = Theme.Label("", Scaling.Font("Bahnschrift", 14.5f, FontStyle.Bold), Theme.Text);
             inspectTitle.Location = new Point(20, 42);
             inspectTitle.MaximumSize = new Size(286, 0);
             inspectCard.Controls.Add(inspectTitle);
@@ -449,7 +461,7 @@ namespace OceanDrive
                 ScrollBars = ScrollBars.Vertical,
                 BorderStyle = BorderStyle.None,
                 BackColor = Theme.Panel,
-                ForeColor = Theme.Dim,
+                ForeColor = Theme.Text,
                 Font = Theme.Body,
                 TabStop = false
             };

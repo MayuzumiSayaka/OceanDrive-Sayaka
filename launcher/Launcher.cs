@@ -1106,20 +1106,20 @@ namespace OceanDrive
         public static readonly Color SurfaceAlt = Color.FromArgb(35, 33, 52);
         public static readonly Color Border = Color.FromArgb(54, 49, 76);
         public static readonly Color BorderBright = Color.FromArgb(92, 74, 118);
-        public static readonly Color Text = Color.FromArgb(244, 241, 249);
-        public static readonly Color Dim = Color.FromArgb(166, 160, 184);
-        public static readonly Color Muted = Color.FromArgb(116, 111, 136);
+        public static readonly Color Text = Color.FromArgb(245, 243, 250);
+        public static readonly Color Dim = Color.FromArgb(196, 192, 212);
+        public static readonly Color Muted = Color.FromArgb(148, 144, 168);
         public static readonly Color Accent = Color.FromArgb(255, 72, 138);
         public static readonly Color AccentSoft = Color.FromArgb(62, 24, 46);
         public static readonly Color Cyan = Color.FromArgb(0, 218, 214);
         public static readonly Color CyanSoft = Color.FromArgb(16, 52, 62);
         public static readonly Color Good = Color.FromArgb(62, 214, 142);
         public static readonly Color Gold = Color.FromArgb(255, 194, 76);
-        public static readonly Font Body = Scaling.Font("Segoe UI", 9.5f);
-        public static readonly Font Small = Scaling.Font("Segoe UI", 8.5f);
-        public static readonly Font Head = Scaling.Font("Segoe UI Semibold", 17f);
-        public static readonly Font CardTitle = Scaling.Font("Segoe UI Semibold", 11.5f);
-        public static readonly Font Kicker = Scaling.Font("Segoe UI Semibold", 7.8f);
+        public static readonly Font Body = Scaling.Font("Bahnschrift", 10f);
+        public static readonly Font Small = Scaling.Font("Bahnschrift", 9f);
+        public static readonly Font Head = Scaling.Font("Bahnschrift", 18.5f, FontStyle.Bold);
+        public static readonly Font CardTitle = Scaling.Font("Bahnschrift", 12f, FontStyle.Bold);
+        public static readonly Font Kicker = Scaling.Font("Bahnschrift", 8.5f, FontStyle.Bold);
 
         public static void StyleWindow(Form form)
         {
@@ -1144,7 +1144,7 @@ namespace OceanDrive
             b.ForeColor = accent ? Back : Text;
             b.FlatAppearance.MouseOverBackColor = accent ? Color.FromArgb(255, 110, 162) : SurfaceAlt;
             b.FlatAppearance.MouseDownBackColor = accent ? Color.FromArgb(228, 52, 118) : Border;
-            b.Font = accent ? Scaling.Font("Segoe UI Semibold", 10.5f) : Body;
+            b.Font = accent ? Scaling.Font("Bahnschrift", 10.5f, FontStyle.Bold) : Body;
             b.Cursor = Cursors.Hand;
             b.Height = 34;
             b.EnabledChanged += delegate

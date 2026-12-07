@@ -315,7 +315,8 @@ pub fn provider(context: &mut Context) -> Option<String> {
     Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
 }
 
-/// Loads the runtime from `VICTORY_FSR_PATH` once the host device is made.
+/// Loads the FidelityFX runtime once the host device is made (`VICTORY_FSR_PATH`,
+/// `fidelityfx\`, `streamline\unlocker\`, or beside the executable).
 /// Ok: the line to print, with the versions offered on this device; Err:
 /// why FSR is not there. Calling again returns the first answer.
 pub fn prepare() -> Result<String, String> {
@@ -326,26 +327,51 @@ pub fn prepare() -> Result<String, String> {
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = std::env::var("VICTORY_FSR_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("VICTORY_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
-    let w = wide(&path);
-    // SAFETY: a terminated path. The altered search finds the effect
-    // libraries the loader loads from its own folder.
-    let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-    if module.is_null() {
-        return Err(format!("no FidelityFX loader at {path}"));
+    let mut folders = Vec::new();
+    if let Some(folder) = std::env::var("VICTORY_FSR_PATH").ok().filter(|p| !p.trim().is_empty()) {
+        folders.push(std::path::PathBuf::from(folder.trim()));
     }
-    let module = module as usize;
-    let (create, destroy, configure, query, dispatch) = (
-        export(module, c"ffxCreateContext")?,
-        export(module, c"ffxDestroyContext")?,
-        export(module, c"ffxConfigure")?,
-        export(module, c"ffxQuery")?,
-        export(module, c"ffxDispatch")?,
-    );
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        folders.push(exe_dir.join("fidelityfx"));
+        folders.push(exe_dir.join("streamline").join("unlocker"));
+        folders.push(exe_dir.to_path_buf());
+    }
+    let mut loaded: Option<(String, usize, usize, usize, usize, usize)> = None;
+    for folder in &folders {
+        for dll in ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_dx12.dll"] {
+            let candidate = folder.join(dll);
+            if !candidate.is_file() {
+                continue;
+            }
+            let path = candidate.to_string_lossy().into_owned();
+            let w = wide(&path);
+            // SAFETY: a terminated path. The altered search finds the effect
+            // libraries the loader loads from its own folder.
+            let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+            if module.is_null() {
+                continue;
+            }
+            let module = module as usize;
+            if let (Ok(create), Ok(destroy), Ok(configure), Ok(query), Ok(dispatch)) = (
+                export(module, c"ffxCreateContext"),
+                export(module, c"ffxDestroyContext"),
+                export(module, c"ffxConfigure"),
+                export(module, c"ffxQuery"),
+                export(module, c"ffxDispatch"),
+            ) {
+                loaded = Some((path, create, destroy, configure, query, dispatch));
+                break;
+            }
+        }
+        if loaded.is_some() {
+            break;
+        }
+    }
+    let (path, create, destroy, configure, query, dispatch) = loaded.ok_or(
+        "AMD's FidelityFX runtime was not found (checked VICTORY_FSR_PATH, fidelityfx\\, streamline\\unlocker\\, and executable folder)",
+    )?;
     // SAFETY: the loader's exports, of these signatures (`ffx_api.h`).
     let api = unsafe {
         Api {

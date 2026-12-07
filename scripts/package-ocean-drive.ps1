@@ -166,7 +166,8 @@ try {
     foreach ($name in $licenses) { Copy-Item -LiteralPath (Join-Path $streamline $name) -Destination (Join-Path $package (Join-Path 'streamline' $name)) }
     $unlocker = Join-Path $repo 'target\optiscaler'
     $unlockerDll = Join-Path $unlocker 'streamline\unlocker\dlssg_to_fsr3_amd_is_better.dll'
-    if (-not (Test-Path -LiteralPath $unlockerDll)) {
+    $ffxFgDll = Join-Path $unlocker 'streamline\unlocker\amd_fidelityfx_framegeneration_dx12.dll'
+    if (-not (Test-Path -LiteralPath $unlockerDll) -or -not (Test-Path -LiteralPath $ffxFgDll)) {
         & (Join-Path $PSScriptRoot 'get-optiscaler.ps1') -Dir $unlocker
     }
     $unlockerDst = Join-Path $package 'streamline\unlocker'

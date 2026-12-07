@@ -22,7 +22,7 @@ try {
     New-Item -ItemType Directory -Force $stage | Out-Null
     & tar.exe -xf $archive -C $stage
     if ($LASTEXITCODE -ne 0) { throw "tar.exe failed extracting $archive (exit $LASTEXITCODE)" }
-    foreach ($name in 'dlssg_to_fsr3_amd_is_better.dll', 'OptiScaler.dll', 'OptiScaler.ini') {
+    foreach ($name in 'dlssg_to_fsr3_amd_is_better.dll', 'OptiScaler.dll', 'OptiScaler.ini', 'amd_fidelityfx_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll') {
         $f = Get-ChildItem -LiteralPath $stage -Recurse -File -Filter $name | Select-Object -First 1
         if (-not $f -and $name -ne 'OptiScaler.ini') { throw "the archive has no $name" }
         if ($f) {

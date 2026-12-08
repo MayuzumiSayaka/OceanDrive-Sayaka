@@ -2678,6 +2678,17 @@ impl Module {
                 });
             }
         };
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                if uses[id as usize] == 0 {
+                    dead_q.push(id);
+                }
+            }
+        }
+        drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
 
         let mut changed = false;
         let block_count = self.blocks.len();
@@ -2687,6 +2698,9 @@ impl Module {
             }
             for idx in (0..self.blocks[b].body.len()).rev() {
                 let s_id = self.blocks[b].body[idx];
+                if uses[s_id as usize] == 0 {
+                    continue;
+                }
                 let Op::Select(cond, t, f) = self.insts[s_id as usize].op else {
                     continue;
                 };
@@ -7170,5 +7184,44 @@ mod tests {
             !m.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"),
             "divergent-guarded interval scan must not be rewritten to waveActiveBallot"
         );
+    }
+
+    #[test]
+    fn narrow_guarded_selects_skips_dead_selects() {
+        let Kit {
+            mut m,
+            b: entry,
+            pure,
+            reads: _,
+            writes,
+        } = kit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let load_input = m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
+        let k7 = m.i32(7);
+        let k1000 = m.i32(1000);
+
+        let flag = m.call(entry, load_input, vec![k0, k0]);
+        let new_val = m.call(entry, load_input, vec![k0, k1]);
+        let old_val = m.call(entry, load_input, vec![k0, k2]);
+        let cond = m.cmp(entry, pred::NE, flag, k0);
+
+        let s_inner = m.select(entry, cond, new_val, old_val);
+        let u = m.bin(entry, Bin::Add, s_inner, k1);
+        let call_res = m.call(entry, pure, vec![u, k1000]);
+        let s_mid = m.select(entry, cond, call_res, u);
+        let wrap_mid = m.bin(entry, Bin::Xor, s_mid, k7);
+        let s_outer = m.select(entry, cond, wrap_mid, old_val);
+        m.call(entry, writes, vec![s_outer, k0]);
+        m.terminate(entry, Term::Ret);
+
+        let cases = [[1u32, 50, 200], [0u32, 50, 200]];
+        let expected: Vec<_> = cases.iter().map(|inputs| run(&m, inputs)[0].1[0]).collect();
+
+        m.optimise(ALL);
+        for (inputs, want) in cases.iter().zip(expected) {
+            assert_eq!(run(&m, inputs)[0].1[0], want);
+        }
     }
 }

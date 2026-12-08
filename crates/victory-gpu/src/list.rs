@@ -414,6 +414,9 @@ fn cut(this: This, wait: ValueWait) {
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(parts = list.earlier.len() + 2, "command lists: a list is cut at a wait for a memory value");
     }
+    if crate::cardzones::times() {
+        CUT_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
@@ -436,6 +439,20 @@ fn cut(this: This, wait: ValueWait) {
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
 static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static CUT_PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static END_PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLOSED_TITLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Reports title command list closes, wait cuts, and bottom-of-pipe write cuts per frame (`VICTORY_CARD_TIMES`).
+pub(crate) fn report_parts(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let closed = CLOSED_TITLE.swap(0, Relaxed) as f64 / frames;
+    let cuts = CUT_PARTS.swap(0, Relaxed) as f64 / frames;
+    let ends = END_PARTS.swap(0, Relaxed) as f64 / frames;
+    tracing::info!(
+        "command lists per frame (VICTORY_CARD_TIMES): title closes {closed:.1}, wait cuts {cuts:.1}, write-end cuts {ends:.1}"
+    );
+}
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -516,6 +533,9 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
             address = format_args!("{address:#x}"),
             "command lists: a host list ends at a bottom-of-pipe write a queue may wait for"
         );
+    }
+    if crate::cardzones::times() {
+        END_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::take(&mut list.gate);
@@ -843,6 +863,9 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = victory_tracy::zone!("list: close");
+    if crate::cardzones::times() {
+        CLOSED_TITLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(host) = host_list(this) {
         host.close();
     }

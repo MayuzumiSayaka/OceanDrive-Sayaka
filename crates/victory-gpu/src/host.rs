@@ -228,69 +228,72 @@ pub(crate) struct CopyUp {
     pub(crate) len: u64,
 }
 
-/// Disjoint ranges `[from, to)` of one buffer by their start, those that
-/// touch joined.
-#[derive(Default)]
-struct Spans(std::collections::BTreeMap<u64, u64>);
-
-impl Spans {
-    /// Whether one range holds all of `[from, to)`.
-    fn covers(&self, from: u64, to: u64) -> bool {
-        self.0.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
-    }
-
-    /// Whether a range shares a byte with `[from, to)`.
-    fn meets(&self, from: u64, to: u64) -> bool {
-        self.0.range(..to).next_back().is_some_and(|(_, &end)| end > from)
-    }
-
-    fn add(&mut self, mut from: u64, mut to: u64) {
-        if let Some((&a, &b)) = self.0.range(..=from).next_back()
-            && b >= from
-        {
-            from = a;
-            to = to.max(b);
-        }
-        let inside: Vec<u64> = self.0.range(from..=to).map(|(&a, _)| a).collect();
-        for a in inside {
-            if let Some(b) = self.0.remove(&a) {
-                to = to.max(b);
-            }
-        }
-        self.0.insert(from, to);
-    }
+/// A disjoint slice of a [`CopyUp`] ready for `copy_queue` (`coalesce_ranges`).
+#[derive(Debug, PartialEq, Eq)]
+struct CoalescedCopy {
+    idx: usize,
+    at: u64,
+    offset: u64,
+    len: u64,
 }
 
-/// The copies `copies` (the buffer each writes, as its interface pointer;
-/// the offset there; bytes), in the order they were taken, as the copy
-/// queue's runs: indices into `copies`, in order. The same bytes are the
-/// same offsets of the same buffer (the destinations are buffers of their
-/// own: no two alias). A copy all of whose bytes later copies write is left
-/// out (those hold later bytes); a copy that writes a byte an earlier copy
-/// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
-    let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
-    let mut kept = vec![false; copies.len()];
-    for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
-        let later = later.entry(to).or_default();
-        if !later.covers(at, at + len) {
-            kept[i] = true;
-            later.add(at, at + len);
+/// Resolves overlapping [`CopyUp`] writes per destination buffer (`to`) in software
+/// so later copies win for every byte, returning sorted disjoint slices with
+/// adjacent contiguous source/dest slices coalesced. Because all slices target
+/// non-overlapping destination bytes, the whole batch can execute in a single
+/// copy command list without copy-queue splits.
+fn coalesce_ranges(copies: &[(usize, usize, u64, u64, u64)]) -> Vec<CoalescedCopy> {
+    use std::collections::BTreeMap;
+    let mut by_to: BTreeMap<usize, BTreeMap<u64, (u64, usize, u64)>> = BTreeMap::new();
+    for (idx, &(to, _, offset, at, len)) in copies.iter().enumerate().rev() {
+        if len == 0 {
+            continue;
+        }
+        let end = at + len;
+        let map = by_to.entry(to).or_default();
+        let mut cur = at;
+        if let Some((_, &(prev_end, _, _))) = map.range(..at).next_back()
+            && prev_end > cur
+        {
+            cur = prev_end;
+        }
+        let mut add: Vec<(u64, u64, u64)> = Vec::new();
+        for (&s, &(e, _, _)) in map.range(at..end) {
+            if s > cur {
+                add.push((cur, s, offset + (cur - at)));
+            }
+            if e > cur {
+                cur = e;
+            }
+            if cur >= end {
+                break;
+            }
+        }
+        if cur < end {
+            add.push((cur, end, offset + (cur - at)));
+        }
+        for (gs, ge, goff) in add {
+            map.insert(gs, (ge, idx, goff));
         }
     }
-    let mut runs: Vec<Vec<usize>> = Vec::new();
-    let mut run: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
-    for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
-        if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
-            runs.push(Vec::new());
-            run.clear();
-        }
-        run.entry(to).or_default().add(at, at + len);
-        if let Some(last) = runs.last_mut() {
-            last.push(i);
+    let mut out: Vec<CoalescedCopy> = Vec::with_capacity(copies.len());
+    for (to, map) in by_to {
+        for (at, (end, idx, offset)) in map {
+            let len = end - at;
+            let from = copies[idx].1;
+            if let Some(prev) = out.last_mut()
+                && copies[prev.idx].0 == to
+                && copies[prev.idx].1 == from
+                && prev.at + prev.len == at
+                && prev.offset + prev.len == offset
+            {
+                prev.len += len;
+                continue;
+            }
+            out.push(CoalescedCopy { idx, at, offset, len });
         }
     }
-    runs
+    out
 }
 
 /// The report's line of the copy queue, per frame: copies and
@@ -311,6 +314,34 @@ pub(crate) fn copy_line(frames: f64) {
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+        h.0,
+        h.1,
+        o.0,
+        o.1,
+        t.0,
+        t.1,
+        w.0,
+        w.1,
+        n(c[COPY_LIST_COUNT]),
+        n(c[COPY_SIGNAL_COUNT]),
+        n(waits[0]),
+        n(waits[1]),
+    );
+}
+
+/// Logs copy-queue summary at `INFO` when `VICTORY_CARD_TIMES` is active.
+pub(crate) fn report_copies(frames: f64) {
+    let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
+    let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+        return;
+    }
+    let n = |v: u64| v as f64 / frames;
+    let mb = |v: u64| v as f64 / 1e6 / frames;
+    let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
+    let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    tracing::info!(
+        "copy queue per frame (VICTORY_CARD_TIMES): heap {:.1} ({:.2} MB), obj {:.1} ({:.2} MB), taken {:.1} ({:.2} MB), pieces {:.1} ({:.2} MB); {:.1} lists, {:.1} signals, {:.1} waits ({:.1} waited)",
         h.0,
         h.1,
         o.0,
@@ -6189,12 +6220,9 @@ impl Host {
     }
 
     /// Ahead of submission `number`'s lists, under the submission lock:
-    /// `copies` go to the copy queue in the order given, which is the order
-    /// their bytes were taken ([`copy_runs`]: a copy all of whose bytes
-    /// later ones write is left out; each run is a list of its own and an
-    /// `ExecuteCommandLists` call of its own, in order, its copies writing no
-    /// byte another copy of the run writes; a byte two runs write is written
-    /// by the later run last, the calls finishing in order on the queue).
+    /// `copies` go to the copy queue with overlaps resolved in software
+    /// ([`coalesce_ranges`]) so every target range is written at most once and
+    /// all copies run together in a single copy command list.
     /// The copy queue's fence is signalled behind them where the next host
     /// submission's queue goes behind them ([`Host::behind_copies`]), so
     /// that one submission's sends of every class take one signal. The lists
@@ -6206,48 +6234,46 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        let runs = copy_runs(&places);
-        let mut recorded = Vec::with_capacity(runs.len());
-        let mut submit = Vec::with_capacity(runs.len());
-        for run in &runs {
-            let Some((lease, list)) = self.copy_list() else {
-                fail(format_args!("no list for the copy queue"));
-            };
-            // SAFETY: the list's last submission finished; live buffers (the
-            // caller keeps them until this one has).
-            let cast: windows::core::Result<ID3D12CommandList> = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
-                    for copy in run.iter().map(|&i| &copies[i]) {
-                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
-                    }
-                    list.Close()?;
-                    list.cast()
-                })()
-            };
-            let cmd = match cast {
-                Ok(cmd) => cmd,
-                Err(e) => fail(format_args!("copies could not be sent on the copy queue ({e})")),
-            };
-            recorded.push((lease, list, run));
-            submit.push(Some(cmd));
+        let raw: Vec<(usize, usize, u64, u64, u64)> = copies
+            .iter()
+            .map(|c| (c.to.as_raw() as usize, c.from.as_raw() as usize, c.offset, c.at, c.len))
+            .collect();
+        let slices = coalesce_ranges(&raw);
+        if slices.is_empty() {
+            return;
         }
-        if !submit.is_empty() {
-            // SAFETY: closed lists from `copy_list()` on our live `copy_queue`.
-            unsafe {
-                crate::submitzones::host(|| {
-                    self.copy_queue.ExecuteCommandLists(&submit);
-                });
-            }
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list for the copy queue"));
+        };
+        // SAFETY: the list's last submission finished; live buffers (the
+        // caller keeps them until this one has).
+        let cast: windows::core::Result<ID3D12CommandList> = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
+                for slice in &slices {
+                    let copy = &copies[slice.idx];
+                    list.CopyBufferRegion(&copy.to, slice.at, &copy.from, slice.offset, slice.len);
+                }
+                list.Close()?;
+                list.cast()
+            })()
+        };
+        let cmd = match cast {
+            Ok(cmd) => cmd,
+            Err(e) => fail(format_args!("copies could not be sent on the copy queue ({e})")),
+        };
+        // SAFETY: closed list from `copy_list()` on our live `copy_queue`.
+        unsafe {
+            crate::submitzones::host(|| {
+                self.copy_queue.ExecuteCommandLists(&[Some(cmd)]);
+            });
         }
-        for (lease, list, run) in recorded {
-            keep_copy(number, (lease, list));
-            for copy in run.iter().map(|&i| &copies[i]) {
-                COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
-                COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
-            }
-            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        keep_copy(number, (lease, list));
+        for slice in &slices {
+            let class = copies[slice.idx].class as usize;
+            COPY_COUNTS[2 * class].fetch_add(1, Ordering::Relaxed);
+            COPY_COUNTS[2 * class + 1].fetch_add(slice.len, Ordering::Relaxed);
         }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
@@ -13429,5 +13455,37 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CoalescedCopy, coalesce_ranges};
+
+    #[test]
+    fn coalesce_ranges_resolves_overlaps_and_merges_contiguous() {
+        let copies = vec![
+            (1, 10, 0, 100, 100),
+            (1, 10, 100, 200, 50),
+            (1, 20, 0, 150, 80),
+            (2, 30, 0, 0, 0),
+        ];
+        assert_eq!(
+            coalesce_ranges(&copies),
+            vec![
+                CoalescedCopy { idx: 0, at: 100, offset: 0, len: 50 },
+                CoalescedCopy { idx: 2, at: 150, offset: 0, len: 80 },
+                CoalescedCopy { idx: 1, at: 230, offset: 130, len: 20 },
+            ]
+        );
+
+        let adjacent = vec![
+            (1, 10, 0, 100, 40),
+            (1, 10, 40, 140, 60),
+        ];
+        assert_eq!(
+            coalesce_ranges(&adjacent),
+            vec![CoalescedCopy { idx: 0, at: 100, offset: 0, len: 100 }]
+        );
     }
 }

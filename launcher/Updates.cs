@@ -174,14 +174,6 @@ namespace OceanDrive
                     part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
                     Regex.IsMatch(part, "\\A(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\.|$)", RegexOptions.IgnoreCase))
                     throw new InvalidDataException("The release contains an unsafe file path.");
-            bool rootFile = name.IndexOf('/') < 0 && Array.IndexOf(new string[] {
-                "OceanDrive.exe", "victory.exe", "victory-diag.exe", "README.txt", "LICENSE", "CREDITS.txt",
-                "THIRD_PARTY_NOTICES.txt", "BUILD.txt", "SHA256SUMS.txt"
-            }, name) >= 0;
-            if (!rootFile && !name.StartsWith("source/", StringComparison.Ordinal) &&
-                !name.StartsWith("streamline/", StringComparison.Ordinal) && !name.StartsWith("D3D12/", StringComparison.Ordinal) &&
-                !name.StartsWith("shader-replace/", StringComparison.Ordinal))
-                throw new InvalidDataException("The release contains a file outside the Ocean Drive package: " + name);
             return name.Replace('/', Path.DirectorySeparatorChar);
         }
 

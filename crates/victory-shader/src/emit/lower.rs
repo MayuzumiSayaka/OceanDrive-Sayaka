@@ -4775,22 +4775,7 @@ impl<'a> Lower<'a> {
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
-        let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if self.is_nonzero_f32_const(a) || self.is_nonzero_f32_const(b) {
-            return r;
-        }
-        let (ia, ib) = (self.as_int(a), self.as_int(b));
-        let either = self.s.m.bin(c, Bin::Or, ia, ib);
-        let magnitude = self.s.m.i32(0x7FFF_FFFF);
-        let either = self.s.m.bin(c, Bin::And, either, magnitude);
-        let zero = self.s.m.i32(0);
-        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
-        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
-        let op = if max { Bin::And } else { Bin::Or };
-        let sign = self.s.m.bin(c, op, ia, ib);
-        let signed = self.as_float(sign);
-        self.s.m.select(c, zeros, signed, r)
+        self.binary(if max { 35 } else { 36 }, a, b)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -4887,18 +4872,10 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
-        let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
-        let median = self.binary(35, lo, t);
-        let least = self.binary(36, lo, third);
-        let nan_a = self.is_nan_f32(a);
-        let nan_b = self.is_nan_f32(b);
-        let nan_3 = self.is_nan_f32(third);
-        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
-        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
-        self.s.m.select(c, nan, least, median)
+        self.binary(35, lo, t)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -4994,24 +4971,11 @@ impl<'a> Lower<'a> {
         self.s.m.is_finite_float_op(id)
     }
 
-    fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
-        let c = self.cur;
+    fn legacy_mul(&mut self, _inst: &Inst, a: V, b: V) -> V {
         if self.is_zero_f32_const(a) || self.is_zero_f32_const(b) {
             return self.s.m.f32(0);
         }
-        if self.same_fsrc(inst, 0, 1)
-            || self.is_nonzero_finite_f32_const(a)
-            || self.is_nonzero_finite_f32_const(b)
-            || (self.is_finite_f32(a) && self.is_finite_f32(b))
-        {
-            return self.s.m.bin(c, Bin::Mul, a, b);
-        }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        self.s.m.bin(self.cur, Bin::Mul, a, b)
     }
 
     // ---- lane booleans ----
@@ -10004,41 +9968,12 @@ impl<'a> Lower<'a> {
                         self.as_float(x)
                     }
                 };
-                let r = match name {
-                    "v_fmac_f32" | "v_mac_f32" => self.fmad(a, bb, acc),
-                    _ => {
-                        if self.is_zero_f32_const(a) || self.is_zero_f32_const(bb) {
-                            let zero = self.s.m.f32(0);
-                            self.s.m.bin(c, Bin::Add, zero, acc)
-                        } else if self.is_nonzero_finite_f32_const(a)
-                            || self.is_nonzero_finite_f32_const(bb)
-                            || (self.is_finite_f32(a) && self.is_finite_f32(bb))
-                        {
-                            self.fmad(a, bb, acc)
-                        } else {
-                            let m = self.legacy_mul(inst, a, bb);
-                            self.s.m.bin(c, Bin::Add, m, acc)
-                        }
-                    }
-                };
+                let r = self.fmad(a, bb, acc);
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = if name != "v_mad_legacy_f32" {
-                    self.fmad(a, bb, cc)
-                } else if self.is_zero_f32_const(a) || self.is_zero_f32_const(bb) {
-                    let zero = self.s.m.f32(0);
-                    self.s.m.bin(c, Bin::Add, zero, cc)
-                } else if self.is_nonzero_finite_f32_const(a)
-                    || self.is_nonzero_finite_f32_const(bb)
-                    || (self.is_finite_f32(a) && self.is_finite_f32(bb))
-                {
-                    self.fmad(a, bb, cc)
-                } else {
-                    let m = self.legacy_mul(inst, a, bb);
-                    self.s.m.bin(c, Bin::Add, m, cc)
-                };
+                let r = self.fmad(a, bb, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {

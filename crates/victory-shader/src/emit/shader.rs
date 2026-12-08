@@ -196,6 +196,7 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const LOW_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -792,7 +793,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
-                (flags::NATIVE_16BIT, used.native_16bit),
+                (flags::NATIVE_16BIT | flags::LOW_PRECISION, used.native_16bit),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -802,7 +803,7 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
             if used.native_16bit {
-                self.flags |= flags::NATIVE_16BIT;
+                self.flags |= flags::NATIVE_16BIT | flags::LOW_PRECISION;
             }
         }
         let mut resources = None;

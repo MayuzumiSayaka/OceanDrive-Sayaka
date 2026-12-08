@@ -17,6 +17,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -96,8 +97,12 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
+
+/// LLVM 3.7 float fast-math option bits written on `FUNC_CODE_INST_BINOP`.
+pub(crate) const ALLOW_RECIPROCAL: u8 = 1 << 4;
 
 /// Compare predicates: floats 0-15, integers 32-41.
 pub(crate) mod pred {
@@ -160,6 +165,7 @@ enum Op {
 struct Inst {
     ty: Ty,
     op: Op,
+    flags: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +241,9 @@ impl Module {
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
     }
@@ -303,6 +312,30 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// The raw IEEE-754 bits of an `f32` constant; `None` for anything else.
+    pub fn float_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether instruction `id` produces a finite `f32` value (integers converted
+    /// to float, or `saturate` which clamps Inf to `[0, 1]`).
+    pub fn is_finite_float_op(&self, id: u32) -> bool {
+        match &self.insts[id as usize].op {
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => true,
+            Op::Call(f, args) => {
+                self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.first().is_some_and(|&op| self.int_value(op) == Some(7))
+            }
+            _ => false,
+        }
     }
 
     /// The value of an integer constant; `None` for anything else.
@@ -389,8 +422,12 @@ impl Module {
     }
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+        self.push_flagged(block, ty, op, 0)
+    }
+
+    fn push_flagged(&mut self, block: usize, ty: Ty, op: Op, flags: u8) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, flags });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -399,6 +436,10 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    pub fn bin_fast(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let ty = self.type_of(a);
+        self.push_flagged(block, ty, Op::Bin(op, a, b), flags)
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -434,6 +475,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            flags: 0,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -746,6 +788,7 @@ impl Module {
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
@@ -1004,7 +1047,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if inst.flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(inst.flags)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),

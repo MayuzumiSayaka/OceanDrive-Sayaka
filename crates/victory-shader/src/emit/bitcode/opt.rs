@@ -92,13 +92,15 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// Native 16-bit types (`half` or `i16`).
+    pub native_16bit: bool,
 }
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     BufferRead(usize, u32, Vec<V>),
-    Bin(u8, V, V),
+    Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -266,6 +268,9 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                if passes & DEAD != 0 {
+                    self.drop_dead_insts();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.narrow_guarded_selects();
                     changed |= self.prune();
@@ -1697,6 +1702,8 @@ impl Module {
             inst: u32,
             handle: V,
             base: Option<V>,
+            shift: Option<V>,
+            clamped: bool,
             off: u32,
             width: u32,
             addr: V,
@@ -1707,7 +1714,8 @@ impl Module {
         for b in 0..num_blocks {
             let body_len = self.blocks[b].body.len();
             let mut region_id = 0usize;
-            let mut by_key: HashMap<(usize, V, Option<V>, u32), Vec<Candidate>> = HashMap::new();
+            let mut by_key: HashMap<(usize, V, Option<V>, Option<V>, u32), Vec<Candidate>> =
+                HashMap::new();
             for pos in 0..body_len {
                 let id = self.blocks[b].body[pos];
                 if self.class(&effects, id) == Effect::Writes {
@@ -1741,20 +1749,22 @@ impl Module {
                     7 => 3,
                     _ => continue,
                 };
-                let Some((base, off)) = self.raw_addr_base_offset(*index) else {
+                let Some((base, shift, off, clamped)) = self.raw_addr_base_offset(*index) else {
                     continue;
                 };
                 if base.is_some() && off >= 0x1000_0000 {
                     continue;
                 }
                 by_key
-                    .entry((region_id, *handle, base, f))
+                    .entry((region_id, *handle, base, shift, f))
                     .or_default()
                     .push(Candidate {
                         pos,
                         inst: id,
                         handle: *handle,
                         base,
+                        shift,
+                        clamped,
                         off,
                         width,
                         addr: *index,
@@ -1809,7 +1819,10 @@ impl Module {
                     let wide_mask = self.i8(((1u32 << total_dwords) - 1) as u8);
                     let wide_addr = if is_before(min_cand.addr, b, first_pos) {
                         min_cand.addr
-                    } else if let Some(base) = min_cand.base {
+                    } else if min_cand.shift.is_none()
+                        && !min_cand.clamped
+                        && let Some(base) = min_cand.base
+                    {
                         if min_cand.off == 0 {
                             base
                         } else {
@@ -1818,6 +1831,7 @@ impl Module {
                             self.insts.push(Inst {
                                 ty: i32_ty,
                                 op: Op::Bin(Bin::Add, base, off_c),
+                                flags: 0,
                             });
                             insertions.push((first_pos, add_id));
                             V::Inst(add_id)
@@ -1885,7 +1899,36 @@ impl Module {
         any_changed
     }
 
-    fn raw_addr_base_offset(&self, v: V) -> Option<(Option<V>, u32)> {
+    fn raw_addr_base_offset(&self, mut v: V) -> Option<(Option<V>, Option<V>, u32, bool)> {
+        let mut clamped = false;
+        if let V::Inst(id) = v
+            && let Op::Call(f, args) = &self.insts[id as usize].op
+            && self.funcs[*f as usize].name == "dx.op.binary.i32"
+            && let [op, inner, bound] = args.as_slice()
+            && self.int_k(*op) == Some((32, 40))
+            && let Some((32, k)) = self.int_k(*bound)
+            && k >= 0x7fff_ffc0
+        {
+            v = *inner;
+            clamped = true;
+        }
+        let mut shift = None;
+        if let V::Inst(id) = v
+            && let Op::Select(V::Inst(cond_id), off_v, biased_v) = self.insts[id as usize].op
+            && let Op::Cmp(pred::IULT, cmp_lhs, cmp_rhs) = self.insts[cond_id as usize].op
+            && cmp_lhs == biased_v
+            && let V::Inst(b_id) = biased_v
+            && let Op::Bin(Bin::Add, add_a, add_b) = self.insts[b_id as usize].op
+            && ((add_a == off_v && add_b == cmp_rhs) || (add_b == off_v && add_a == cmp_rhs))
+        {
+            v = off_v;
+            shift = Some(cmp_rhs);
+        }
+        let (base, off) = self.raw_addr_base_offset_unshifted(v)?;
+        Some((base, shift, off, clamped))
+    }
+
+    fn raw_addr_base_offset_unshifted(&self, v: V) -> Option<(Option<V>, u32)> {
         if let Some((32, k)) = self.int_k(v) {
             return Some((None, k as u32));
         }
@@ -1984,7 +2027,7 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                Key::Bin(*op as u8, inst.flags, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
@@ -2410,6 +2453,12 @@ impl Module {
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
     fn drop_dead(&mut self) {
+        self.drop_dead_insts();
+        self.drop_unused_functions();
+        self.drop_unused_tables();
+    }
+
+    fn drop_dead_insts(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -2449,8 +2498,6 @@ impl Module {
                 blk.phis.clear();
             }
         }
-        self.drop_unused_functions();
-        self.drop_unused_tables();
     }
 
     fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
@@ -2635,7 +2682,7 @@ impl Module {
                 uses[u as usize] += 1;
             }
         }
-        let is_safe_passthrough = |id: u32, insts: &[Inst], effects: &[Effect], funcs: &[Func]| -> bool {
+        let is_safe_passthrough = |id: u32, insts: &[Inst], funcs: &[Func]| -> bool {
             let eff = match &insts[id as usize].op {
                 Op::Call(f, _) => effect(&funcs[*f as usize]),
                 _ => Effect::Pure,
@@ -2643,15 +2690,28 @@ impl Module {
             if eff != Effect::Pure {
                 return false;
             }
-            let _ = effects;
-            matches!(
-                insts[id as usize].op,
-                Op::Bin(b, ..) if !matches!(b, Bin::SDiv | Bin::UDiv | Bin::URem)
-            ) || matches!(
-                insts[id as usize].op,
-                Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Select(..)
-            )
+            match &insts[id as usize].op {
+                Op::Bin(b, ..) => !matches!(b, Bin::SDiv | Bin::UDiv | Bin::URem),
+                Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Select(..) => true,
+                Op::Call(f, _) => {
+                    let name = funcs[*f as usize].name.as_str();
+                    let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                    !short.starts_with("deriv")
+                }
+                _ => false,
+            }
         };
+        let mut is_host_table = vec![false; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if self.is_host_table_read(id) {
+                    is_host_table[id as usize] = true;
+                }
+            }
+        }
         let mut dead_q = Vec::new();
         let drop_dead_uses = |dead_q: &mut Vec<u32>,
                               uses: &mut [u32],
@@ -2659,7 +2719,9 @@ impl Module {
                               funcs: &[Func]| {
             while let Some(d) = dead_q.pop() {
                 let is_pure = match &insts[d as usize].op {
-                    Op::Call(f, _) => effect(&funcs[*f as usize]) == Effect::Pure,
+                    Op::Call(f, _) => {
+                        effect(&funcs[*f as usize]) == Effect::Pure || is_host_table[d as usize]
+                    }
                     Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
                     _ => true,
                 };
@@ -2690,6 +2752,42 @@ impl Module {
         }
         drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
 
+        #[derive(Clone, Copy)]
+        enum GuardUse {
+            Unseen,
+            Same { block: usize, cond: V, want: bool, hits: u32 },
+            Blocked,
+        }
+        let mut state = vec![GuardUse::Unseen; self.insts.len()];
+        let note_guard = |state: &mut [GuardUse], block: usize, v: V, cond: V, want: bool| {
+            let V::Inst(u) = v else { return };
+            match &mut state[u as usize] {
+                s @ GuardUse::Unseen => {
+                    *s = GuardUse::Same { block, cond, want, hits: 1 };
+                }
+                GuardUse::Same { block: sb, cond: sc, want: sw, hits }
+                    if *sb == block && *sc == cond && *sw == want =>
+                {
+                    *hits += 1;
+                }
+                s => *s = GuardUse::Blocked,
+            }
+        };
+        let unwrap_select = |insts: &[Inst], mut v: V, cond: V, want: bool| -> V {
+            while let V::Inst(s2) = v
+                && let Op::Select(c2, t2, f2) = insts[s2 as usize].op
+                && c2 == cond
+            {
+                let next = if want { t2 } else { f2 };
+                if next == v {
+                    break;
+                }
+                v = next;
+            }
+            v
+        };
+        let _ = effects;
+
         let mut changed = false;
         let block_count = self.blocks.len();
         for b in (0..block_count).rev() {
@@ -2697,60 +2795,93 @@ impl Module {
                 continue;
             }
             for idx in (0..self.blocks[b].body.len()).rev() {
-                let s_id = self.blocks[b].body[idx];
-                if uses[s_id as usize] == 0 {
+                let id = self.blocks[b].body[idx];
+                if uses[id as usize] == 0 {
                     continue;
                 }
-                let Op::Select(cond, t, f) = self.insts[s_id as usize].op else {
-                    continue;
-                };
-                let mut stack = vec![(t, true), (f, false)];
-                let mut seen = std::collections::HashSet::new();
-                while let Some((val, want)) = stack.pop() {
-                    let V::Inst(u) = val else {
-                        continue;
-                    };
-                    if uses[u as usize] != 1
-                        || !seen.insert(u)
-                        || !is_safe_passthrough(u, &self.insts, &effects, &self.funcs)
+                let outer_guard = match state[id as usize] {
+                    GuardUse::Same { block: sb, cond, want, hits }
+                        if sb == b && hits == uses[id as usize] =>
                     {
-                        continue;
+                        Some((cond, want))
                     }
-                    let mut op = self.insts[u as usize].op.clone();
-                    let mut local_changed = false;
-                    let mut next = Vec::new();
-                    map_operands(&mut op, |v| {
-                        if let V::Inst(s2) = v
-                            && let Op::Select(c2, t2, f2) = self.insts[s2 as usize].op
-                            && c2 == cond
-                        {
-                            let chosen = if want { t2 } else { f2 };
-                            if chosen != v {
-                                if uses[s2 as usize] > 0 {
-                                    uses[s2 as usize] -= 1;
-                                    if uses[s2 as usize] == 0 {
-                                        dead_q.push(s2);
+                    _ => None,
+                };
+
+                if let Op::Select(cond, t, f) = self.insts[id as usize].op {
+                    let mut new_t = unwrap_select(&self.insts, t, cond, true);
+                    let mut new_f = unwrap_select(&self.insts, f, cond, false);
+                    let mut new_cond = cond;
+                    if let Some((outer_c, outer_w)) = outer_guard
+                        && outer_c != cond
+                    {
+                        new_cond = unwrap_select(&self.insts, new_cond, outer_c, outer_w);
+                        new_t = unwrap_select(&self.insts, new_t, outer_c, outer_w);
+                        new_f = unwrap_select(&self.insts, new_f, outer_c, outer_w);
+                    }
+                    if new_cond != cond || new_t != t || new_f != f {
+                        for (old_v, next_v) in [(cond, new_cond), (t, new_t), (f, new_f)] {
+                            if old_v != next_v {
+                                if let V::Inst(oi) = old_v
+                                    && uses[oi as usize] > 0
+                                {
+                                    uses[oi as usize] -= 1;
+                                    if uses[oi as usize] == 0 {
+                                        dead_q.push(oi);
                                     }
                                 }
-                                if let V::Inst(cn) = chosen {
-                                    uses[cn as usize] += 1;
+                                if let V::Inst(ni) = next_v {
+                                    uses[ni as usize] += 1;
                                 }
-                                drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
-                                local_changed = true;
-                                next.push(chosen);
-                                return chosen;
                             }
                         }
-                        next.push(v);
-                        v
-                    });
-                    if local_changed {
-                        self.insts[u as usize].op = op;
+                        drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
+                        self.insts[id as usize].op = Op::Select(new_cond, new_t, new_f);
                         changed = true;
                     }
-                    for nv in next {
-                        stack.push((nv, want));
+                    if new_t != new_f {
+                        note_guard(&mut state, b, new_t, new_cond, true);
+                        note_guard(&mut state, b, new_f, new_cond, false);
                     }
+                    if let V::Inst(ci) = new_cond {
+                        state[ci as usize] = GuardUse::Blocked;
+                    }
+                    continue;
+                }
+
+                if let Some((cond, want)) = outer_guard
+                    && is_safe_passthrough(id, &self.insts, &self.funcs)
+                {
+                    let mut op = self.insts[id as usize].op.clone();
+                    let mut local_changed = false;
+                    map_operands(&mut op, |v| {
+                        let chosen = unwrap_select(&self.insts, v, cond, want);
+                        if chosen != v {
+                            if let V::Inst(oi) = v
+                                && uses[oi as usize] > 0
+                            {
+                                uses[oi as usize] -= 1;
+                                if uses[oi as usize] == 0 {
+                                    dead_q.push(oi);
+                                }
+                            }
+                            if let V::Inst(cn) = chosen {
+                                uses[cn as usize] += 1;
+                            }
+                            drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
+                            local_changed = true;
+                            chosen
+                        } else {
+                            v
+                        }
+                    });
+                    if local_changed {
+                        self.insts[id as usize].op = op;
+                        changed = true;
+                    }
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        note_guard(&mut state, b, v, cond, want);
+                    });
                 }
             }
         }
@@ -4218,12 +4349,13 @@ impl Module {
                 return false;
             }
             match &self.insts[id as usize].op {
-                Op::Bin(..) | Op::Cmp(..) | Op::Select(..) | Op::Cast(..) => true,
+                Op::Bin(..) | Op::Cmp(..) | Op::Select(..) | Op::Cast(..) | Op::Extract(..) => true,
                 Op::Call(f, args) => {
                     let f = &self.funcs[*f as usize];
-                    f.attr == Some(Attr::ReadNone)
-                        && (f.name != "dx.op.createHandleFromHeap"
-                            || args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0))))
+                    self.is_host_table_read(id)
+                        || (f.attr == Some(Attr::ReadNone)
+                            && (f.name != "dx.op.createHandleFromHeap"
+                                || args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))))
                 }
                 _ => false,
             }
@@ -4270,7 +4402,7 @@ impl Module {
         }
 
         let mut any_changed = false;
-        for _ in 0..8 {
+        for _ in 0..24 {
             let tree = self.dominator_tree();
             if tree.order.len() < 3 {
                 break;
@@ -4390,6 +4522,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let low16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -4418,7 +4551,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= low16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let vty = self.type_of(v);
+                    u.int64 |= wide(vty);
+                    u.native_16bit |= low16(vty);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -7223,5 +7361,198 @@ mod tests {
         for (inputs, want) in cases.iter().zip(expected) {
             assert_eq!(run(&m, inputs)[0].1[0], want);
         }
+    }
+
+    #[test]
+    fn narrow_guarded_selects_handles_pure_calls_and_multi_use_dags() {
+        let Kit {
+            mut m,
+            b: entry,
+            pure,
+            reads: _,
+            writes,
+        } = kit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let load_input = m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+        let k5 = m.i32(5);
+
+        let flag = m.call(entry, load_input, vec![k0, k0]);
+        let new_val = m.call(entry, load_input, vec![k0, k1]);
+        let old_val = m.call(entry, load_input, vec![k0, k2]);
+        let cond = m.cmp(entry, pred::NE, flag, k0);
+
+        let s_in = m.select(entry, cond, new_val, old_val);
+        let shared = m.call(entry, pure, vec![s_in, k5]);
+        let sq = m.bin(entry, Bin::Mul, shared, shared);
+        let side_a = m.bin(entry, Bin::Add, sq, k1);
+        let side_b = m.bin(entry, Bin::Xor, shared, k3);
+        let s_a = m.select(entry, cond, side_a, old_val);
+        let s_b = m.select(entry, cond, side_b, old_val);
+        m.call(entry, writes, vec![s_a, k0]);
+        m.call(entry, writes, vec![s_b, k1]);
+        m.terminate(entry, Term::Ret);
+
+        let cases = [[1u32, 7, 100], [0u32, 7, 100]];
+        let expected: Vec<_> = cases.iter().map(|inputs| run(&m, inputs)).collect();
+
+        m.optimise(ALL);
+        for (inputs, want) in cases.iter().zip(expected) {
+            assert_eq!(run(&m, inputs), want);
+        }
+        let select_count = m.blocks[entry]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(select_count, 2, "inner select s_in should be eliminated");
+    }
+
+    #[test]
+    fn raw_srv_loads_with_shifted_and_umin_clamp_coalesce() {
+        let Diamond {
+            k: Kit {
+                mut m, b, writes, ..
+            },
+            x,
+            y: shift,
+            ..
+        } = diamond();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ret_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            create_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let umin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let bin_i32 = m.function("dx.op.binary.i32", umin_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(ret_ty, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        let load = m.function("dx.op.rawBufferLoad.f32", load_ty, Some(Attr::ReadOnly), false);
+
+        let zero = m.i32(0);
+        let srv_kind = m.i8(0);
+        let bind = m.aggregate(bind_ty, &[zero, zero, zero, srv_kind]);
+        let eleven = m.i32(11);
+        let props = m.aggregate(props_ty, &[eleven, zero]);
+        let op_create = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_umin = m.i32(40);
+        let op_load = m.i32(139);
+        let cap = m.i32(0x7fff_ffc0);
+        let undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+        let non_unif = m.bool(false);
+        let raw_h = m.call(b, create, vec![op_create, bind, zero, non_unif]);
+        let h = m.call(b, annotate, vec![op_ann, raw_h, props]);
+
+        let mut vals = Vec::new();
+        for k in 0..4u32 {
+            let ko = m.i32(4 * k);
+            let a = m.bin(b, Bin::Add, x, ko);
+            let biased = m.bin(b, Bin::Add, a, shift);
+            let wrapped = m.cmp(b, pred::IULT, biased, shift);
+            let shifted = m.select(b, wrapped, a, biased);
+            let clamped = m.call(b, bin_i32, vec![op_umin, shifted, cap]);
+            let r = m.call(b, load, vec![op_load, h, clamped, undef, mask1, align4]);
+            let ex = m.extract(b, r, 0);
+            vals.push((m.cast(b, Cast::Bitcast, ex, i32t), ko));
+        }
+        for (bi, ko) in vals {
+            m.call(b, writes, vec![bi, ko]);
+        }
+        m.optimise(ALL);
+        let loads = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| m.raw_srv_load(id).is_some())
+            .count();
+        assert_eq!(loads, 1, "4 shifted+clamped loads should coalesce to 1");
+    }
+
+    #[test]
+    fn shared_sibling_table_raw_loads_and_handles_hoist_to_lca() {
+        let Diamond {
+            k: Kit {
+                mut m,
+                b: entry,
+                pure: _,
+                reads: _,
+                writes,
+            },
+            x: _,
+            y: _,
+            c: _,
+            then: left,
+            other: right,
+            join: _,
+        } = diamond();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ret_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            create_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(ret_ty, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        let load = m.function("dx.op.rawBufferLoad.f32", load_ty, Some(Attr::ReadOnly), false);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+
+        let k0 = m.i32(0);
+        let k11 = m.i32(11);
+        let space = m.i32(super::super::super::ROOT_CBV_SPACE);
+        let tbl_slot = m.i32(u32::from(SLOT_TABLES));
+        let srv_kind = m.i8(0);
+        let tbl_bind = m.aggregate(bind_ty, &[tbl_slot, tbl_slot, space, srv_kind]);
+        let props = m.aggregate(props_ty, &[k11, k0]);
+        let (k217, k216, k139, k218) = (m.i32(217), m.i32(216), m.i32(139), m.i32(218));
+        let undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+        let f_false = m.bool(false);
+        let tbl_raw = m.call(entry, create, vec![k217, tbl_bind, k0, f_false]);
+        let tbl_h = m.call(entry, ann, vec![k216, tbl_raw, props]);
+
+        for b in [left, right] {
+            let r = m.call(b, load, vec![k139, tbl_h, k0, undef, mask1, align4]);
+            let f = m.extract(b, r, 0);
+            let idx = m.cast(b, Cast::Bitcast, f, i32t);
+            let h = m.call(b, heap, vec![k218, idx, f_false, f_false]);
+            let bk = m.i32(b as u32);
+            m.call(b, writes, vec![h, bk]);
+        }
+        m.optimise(ALL);
+        let heap_calls = |blk: usize| {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.createHandleFromHeap")
+                })
+                .count()
+        };
+        assert_eq!(heap_calls(entry), 1, "shared SLOT_TABLES handle should hoist to entry");
+        assert_eq!(heap_calls(left) + heap_calls(right), 0);
     }
 }

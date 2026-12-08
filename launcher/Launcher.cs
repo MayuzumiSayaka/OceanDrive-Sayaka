@@ -2816,6 +2816,35 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.22",
+                    "Changelog Backfill for Recent Releases",
+                    "- Backfilled launcher changelog entries for v0.9.18 through v0.9.21.\n" +
+                    "- Documented the release changelog requirement in the local build and release guide."
+                },
+                new string[] {
+                    "v0.9.21",
+                    "Particle Billboard Shader Compiler Fix",
+                    "- Fixed Module::narrow_guarded_selects in victory-shader skipping dead Select instructions so stale single-use counts no longer corrupt live particle billboard pixel shaders (eliminating bright orange/peach rectangular flashes around fire, explosions, and muzzle flashes).\n" +
+                    "- Added regression test coverage in victory-shader (narrow_guarded_selects_skips_dead_selects)."
+                },
+                new string[] {
+                    "v0.9.20",
+                    "Signed Release Updater Package Fix",
+                    "- Allowed any safe relative file inside signed release packages during self-updates."
+                },
+                new string[] {
+                    "v0.9.19",
+                    "RecompLauncher Manifest Logs Fix",
+                    "- Fixed folders.logs entry format in recomplauncher.json."
+                },
+                new string[] {
+                    "v0.9.18",
+                    "RecompLauncher Support, sRGB Placed Textures & Direct Table Guardrails",
+                    "- Added RecompLauncher manifest (recomplauncher.json), Easy Setup support, and release packaging.\n" +
+                    "- Kept sRGB SRV formats on placed textures and tracked event slot writes.\n" +
+                    "- Restricted direct_table to persistent tables and added the VICTORY_DIRECT_TABLES toggle."
+                },
+                new string[] {
                     "v0.9.17",
                     "Direct GPU Descriptor Tables, CPU Bind Fast Paths & RDNA2 / Shader Fixes",
                     "- Replaced legacy SLOT_TABLES descriptor staging with persistent direct GPU descriptor tables (direct_table / try_direct_tables) across graphics draws and compute dispatches.\n" +

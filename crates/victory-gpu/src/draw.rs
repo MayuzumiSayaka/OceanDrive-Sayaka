@@ -5640,13 +5640,13 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let entry = match record.and_then(|raw| bytes_word_from(list, host, raw)) {
                     Some(word) => {
                         built.bytes.push(k);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        self.list_entry(list, title(k), host, heap_key, staged_here, record, entry_kind(e), reads.has(k), kept)?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -5692,8 +5692,9 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
+                let raw = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, raw, entry_kind(*e), reads.has(k), kept);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -5803,7 +5804,8 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            let raw = title.map(|_| unsafe { (handle as *const [u64; 4]).read_unaligned() });
+            self.list_entry(list, title, host, heap_key, staged_here, raw, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -5992,7 +5994,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         staged_here: bool,
-        handle: u64,
+        raw: Option<[u64; 4]>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -6024,7 +6026,7 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
+        let record = raw.and_then(crate::descriptor::staged_record_from);
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -6126,7 +6128,7 @@ impl State {
                 Got::Gone => None,
             },
             _ => {
-                let view = crate::descriptor::view(handle);
+                let view = raw.and_then(crate::descriptor::view_from);
                 if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
                     count(elsewhere_kind);
                 }
@@ -7050,7 +7052,16 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// is a view like any other.
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+    bytes_word_record(list, host, &r)
+}
+
+fn bytes_word_from(list: &HostList, host: &crate::descriptor::host::HostHeap, raw: [u64; 4]) -> Option<u32> {
+    let r = crate::descriptor::staged_record_from(raw)?;
+    bytes_word_record(list, host, &r)
+}
+
+fn bytes_word_record(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));

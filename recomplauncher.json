@@ -19,6 +19,6 @@
     "{local}/victory/data"
   ],
   "folders": {
-    "logs": ["{local}/OceanDrive/logs"]
+    "logs": [{ "path": "{local}/OceanDrive/logs" }]
   }
 }

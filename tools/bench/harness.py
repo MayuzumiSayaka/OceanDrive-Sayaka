@@ -340,38 +340,65 @@ def verify_live_ab(
     explicit_mask: Path | None = None,
     retries: int = 1,
 ) -> tuple[bool, dict[str, Any], dict[str, Any], list[tuple[Path, bytes | None]]]:
-    """Captures instantaneous before0/before1 -> reload -> after A/B frames and verifies visually."""
+    """Captures symmetric before0/before1 -> reload -> after0/after1 A/B frames and verifies visually."""
     out_dir.mkdir(parents=True, exist_ok=True)
     before0 = out_dir / "ab_before0.png"
     before1 = out_dir / "ab_before1.png"
-    after_png = out_dir / "ab_after.png"
+    after0 = out_dir / "ab_after0.png"
+    after1 = out_dir / "ab_after1.png"
     diff_png = out_dir / "ab_diff.png"
     ab_mask = out_dir / "ab_mask.png"
 
     for attempt in range(retries + 1):
         api_call(port, "POST", "/capture", {"path": str(before0)})
-        time.sleep(0.3)
+        time.sleep(0.5)
         api_call(port, "POST", "/capture", {"path": str(before1)})
-        if explicit_mask is not None:
-            mask_to_use = explicit_mask
-        else:
-            build_static_mask([before0, before1], ab_mask, diff_thresh=14.0)
-            # Dilate an extra 2px (MinFilter(5) on valid=255) to cover slight rapid edge motion
-            img = Image.open(ab_mask).convert("L").filter(ImageFilter.MinFilter(5))
-            img.save(ab_mask)
-            mask_to_use = ab_mask
 
         backups, reload_res = deploy_compiled(work_dir, port, items)
         time.sleep(0.25)
-        api_call(port, "POST", "/capture", {"path": str(after_png)})
+        api_call(port, "POST", "/capture", {"path": str(after0)})
+        time.sleep(0.5)
+        api_call(port, "POST", "/capture", {"path": str(after1)})
+
+        b0 = verify_frame.load_rgb(before0)
+        b1 = verify_frame.load_rgb(before1)
+        a0 = verify_frame.load_rgb(after0)
+        a1 = verify_frame.load_rgb(after1)
+
+        if explicit_mask is not None:
+            mask_to_use = explicit_mask
+        else:
+            moving = (np.abs(b1 - b0).max(axis=2) > 12.0) | (np.abs(a1 - a0).max(axis=2) > 12.0)
+            moving_u8 = np.where(moving, 255, 0).astype(np.uint8)
+            dilated = (
+                Image.fromarray(moving_u8, mode="L")
+                .filter(ImageFilter.MinFilter(3))
+                .filter(ImageFilter.MaxFilter(33))
+            )
+            mask_arr = 255 - np.asarray(dilated, dtype=np.uint8)
+            Image.fromarray(mask_arr, mode="L").save(ab_mask)
+            mask_to_use = ab_mask
 
         v = verify_frame.verify_frames(
             golden_path=before1,
-            candidate_path=after_png,
+            candidate_path=after0,
             diff_out=diff_png,
             mask_path=mask_to_use,
             ignore_hud=ignore_hud,
         )
+
+        # Whole-frame unmasked sanity guard against NaN blackouts or color shifts on animated subjects
+        b1_lum = 0.2126 * b1[:, :, 0] + 0.7152 * b1[:, :, 1] + 0.0722 * b1[:, :, 2]
+        a0_lum = 0.2126 * a0[:, :, 0] + 0.7152 * a0[:, :, 1] + 0.0722 * a0[:, :, 2]
+        black_jump_pct = float(((a0_lum <= 5.0).mean() - (b1_lum <= 5.0).mean()) * 100.0)
+        mean_rgb_delta = float(np.abs(a0 - b1).mean())
+        if black_jump_pct > 1.5:
+            v["reasons"].append(f"whole-frame near-black jump {black_jump_pct:.2f}% > 1.50%")
+            v["verdict"] = "FAIL"
+        if mean_rgb_delta > 4.0:
+            v["reasons"].append(f"whole-frame mean RGB delta {mean_rgb_delta:.2f} > 4.00")
+            v["verdict"] = "FAIL"
+
         ok = v["verdict"] == "PASS"
         if ok:
             if not keep_on_pass:

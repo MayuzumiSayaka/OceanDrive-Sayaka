@@ -2517,7 +2517,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         if !share_range && from_range.is_some() && range.is_some() {
             copy_barriers.push(pool_uav_barrier(&ready.copies._pool));
         }
-        l.mark_gpu_work();
+        l.note_gpu_work();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             if had_work {
@@ -2535,7 +2535,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             // the list holds them.
             unsafe {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
-                l.mark_gpu_work();
+                l.note_gpu_work();
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
                 l.list.Dispatch(groups, 1, 1);
@@ -3217,7 +3217,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // SAFETY: an open list.
             unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
         }
-        l.set_gpu_work();
+        l.note_gpu_work();
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
@@ -3317,7 +3317,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let (first, synchronize) = instances_prepared.push(array.at, passes || !had_work);
         if first {
             ready.copies.instances.bind(l);
-            l.set_gpu_work();
+            l.note_gpu_work();
             l.keep(&ready.counts);
         }
         l.hold(Box::new(array.clone()));
@@ -3669,7 +3669,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
-    l.set_gpu_work();
+    l.note_gpu_work();
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
@@ -3926,7 +3926,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
-    l.set_gpu_work();
+    l.note_gpu_work();
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);

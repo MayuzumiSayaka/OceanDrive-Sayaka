@@ -237,7 +237,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    host.mark_gpu_work();
+    host.note_gpu_work();
     host.note_bind_change();
     host.bump_indirect_epoch();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -452,6 +452,9 @@ fn cut(this: This, wait: ValueWait) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
+        if !open.is_empty() {
+            host.note_gpu_work();
+        }
         crate::query::take_over(host, open);
     }
 }
@@ -572,6 +575,9 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
+        if !open.is_empty() {
+            host.note_gpu_work();
+        }
         crate::query::take_over(host, open);
     }
     write(WRITE_ENDED);
@@ -843,7 +849,10 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(list) => {
+                crate::cardzones::own(&list, crate::cardzones::START);
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
                 None
@@ -891,7 +900,7 @@ extern "system" fn close(this: This) -> HRESULT {
         CLOSED_TITLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(host) = host_list(this) {
-        host.close();
+        host.close_title();
     }
     S_OK
 }
@@ -919,6 +928,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     with_state(this, |host, state| {
         host.reset();
+        crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
     S_OK
@@ -1040,7 +1050,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     host.len(),
                 )
             };
-            list.mark_gpu_work();
+            list.note_gpu_work();
             list.bump_indirect_epoch();
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
@@ -1141,7 +1151,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
-    list.mark_gpu_work();
+    list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
@@ -1229,7 +1239,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
-        list.mark_gpu_work();
+        list.note_gpu_work();
         list.bump_indirect_epoch();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
@@ -1392,7 +1402,7 @@ extern "system" fn copy_texture_region(
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
-    list.mark_gpu_work();
+    list.note_gpu_work();
     list.bump_indirect_epoch();
     unsafe {
         list.list.CopyTextureRegion(
@@ -1429,7 +1439,7 @@ fn owned_footprint_source(
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
-    list.mark_gpu_work();
+    list.note_gpu_work();
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -1517,12 +1527,11 @@ fn read_back(
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
-    list.mark_gpu_work();
+    list.note_gpu_work();
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
         // title's.
-        list.mark_gpu_work();
         unsafe {
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
@@ -1552,7 +1561,7 @@ fn read_back(
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
-    list.mark_gpu_work();
+    list.note_gpu_work();
     list.bump_indirect_epoch();
     unsafe {
         list.list
@@ -1584,7 +1593,7 @@ pub(crate) fn copy_into_block(
         crate::texture::used(resource);
     }
     uses(list, resource, COPY_SOURCE);
-    list.mark_gpu_work();
+    list.note_gpu_work();
     list.bump_indirect_epoch();
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
@@ -1650,7 +1659,7 @@ extern "system" fn resolve(
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
-        list.mark_gpu_work();
+        list.note_gpu_work();
         list.bump_indirect_epoch();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
@@ -1736,7 +1745,7 @@ extern "system" fn clear_rtv(
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             uses(list, record.resource, RENDER_TARGET);
-            list.mark_gpu_work();
+            list.note_gpu_work();
             list.bump_indirect_epoch();
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
@@ -1791,7 +1800,7 @@ extern "system" fn clear_dsv(
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        list.mark_gpu_work();
+        list.note_gpu_work();
         list.bump_indirect_epoch();
         list.list
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)

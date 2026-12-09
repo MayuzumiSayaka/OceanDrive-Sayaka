@@ -328,11 +328,22 @@ pub(crate) struct State {
     targets_noted: Option<((u64, u64), u32)>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
+    /// Whether the title set a topology since the last reset.
+    topology_set: bool,
+    /// The topology last sent to the host, if the title set one.
+    host_topology: Option<u32>,
+    /// Graphics fixed-function state (topology, targets, viewports, scissors,
+    /// blend factor, stencil ref, depth bounds) is deferred until the next
+    /// graphics draw (`State::flush_replay`), avoiding COM calls and RTV/DSV
+    /// creation on empty, trailing `end_at_write`, or compute-only lists.
+    pending_replay: bool,
+    /// A foreign pass (`after_foreign`, `twin_out` plane pass) may have left
+    /// non-null targets bound on the host list; cleared by `flush_replay`.
+    dirty_targets: bool,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
-    /// whether a topology was set, the render target and depth handles, the
-    /// viewports, the scissors, the blend factor and the stencil reference.
-    topology_set: bool,
+    /// the render target and depth handles, viewports, scissors, blend
+    /// factor and stencil reference.
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
@@ -2061,6 +2072,9 @@ impl State {
             targets_noted,
             topology,
             topology_set,
+            host_topology,
+            pending_replay,
+            dirty_targets,
             target_handles,
             depth_handle,
             targets_set,
@@ -2125,6 +2139,9 @@ impl State {
         *targets_noted = None;
         *topology = 0;
         *topology_set = false;
+        *host_topology = None;
+        *pending_replay = true;
+        *dirty_targets = false;
         target_handles.reuse();
         *depth_handle = 0;
         *targets_set = false;
@@ -2248,14 +2265,26 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.topology_set = true;
-        let host = match topology {
+        if self.pending_replay {
+            self.host_topology = None;
+            return;
+        }
+        self.apply_topology(list);
+    }
+
+    fn apply_topology(&mut self, list: &HostList) {
+        let host = match self.topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-                once!(topology, "topology: a console topology is drawn as a triangle list");
+                once!(self.topology, "topology: a console topology is drawn as a triangle list");
                 4
             }
             t => t,
         };
+        if self.host_topology == Some(host) {
+            return;
+        }
+        self.host_topology = Some(host);
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -2528,7 +2557,9 @@ impl State {
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
-        self.targets_viewed(list);
+        if !self.pending_replay {
+            self.targets_viewed(list);
+        }
     }
 
     /// The targets the title set last, set on `list`: host views of the
@@ -2606,32 +2637,60 @@ impl State {
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
-    /// on the host list at once, and kept for [`State::replay`].
+    /// on the host list lazily when `pending_replay` is set, or skipped when
+    /// bit-identical to the currently bound values.
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if !self.pending_replay && viewports_eq(&self.viewports, viewports) {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        crate::draw::viewports(list, viewports);
+        if !self.pending_replay {
+            crate::draw::viewports(list, viewports);
+        }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if !self.pending_replay && rects_eq(&self.scissors, rects) {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
-        crate::draw::scissors(list, rects);
+        if !self.pending_replay {
+            crate::draw::scissors(list, rects);
+        }
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.blend = factor.copied();
-        crate::draw::blend_factor(list, factor);
+        let next = factor.copied().unwrap_or([1.0; 4]);
+        if !self.pending_replay && self.blend.is_some_and(|cur| f32_array_eq(&cur, &next)) {
+            return;
+        }
+        self.blend = Some(next);
+        if !self.pending_replay {
+            crate::draw::blend_factor(list, Some(&next));
+        }
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if !self.pending_replay && self.stencil == Some(reference) {
+            return;
+        }
         self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
+        if !self.pending_replay {
+            crate::draw::stencil_ref(list, reference);
+        }
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        self.depth_bounds = Some([min, max]);
-        crate::draw::depth_bounds(list, min, max);
+        let next = [min, max];
+        if !self.pending_replay && self.depth_bounds.is_some_and(|cur| f32_array_eq(&cur, &next)) {
+            return;
+        }
+        self.depth_bounds = Some(next);
+        if !self.pending_replay {
+            crate::draw::depth_bounds(list, min, max);
+        }
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2644,32 +2703,31 @@ impl State {
 
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
-    /// list has nothing set, so what the title set so far is set again.
-    /// The pipeline, the root signatures and the heaps are set by the next
-    /// draw or dispatch (`bind`, which is told here that the host list has
-    /// none); root arguments, vertex and index buffers are set by every
-    /// draw anyway. The dynamic descriptor slots and the lists that name
-    /// them stay: the parts before the cut have not run yet, and they are
-    /// given back when the title's list has run or is reset.
+    /// list has nothing set, so what the title set so far is marked to be
+    /// replayed lazily before the next graphics draw ([`Self::flush_replay`]).
+    /// Empty trailing lists and compute-only segments pay zero graphics state
+    /// setup cost.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
-        self.set_again(list);
+        self.mark_replay_needed(false);
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
     /// its own (NGX, `crate::dlss`): as for a new list ([`Self::replay`]),
     /// the next draw or dispatch sets the heaps, root signatures and
-    /// pipeline, and the fixed-function state the title set is set again.
-    pub(crate) fn after_foreign(&mut self, list: &HostList) {
-        self.set_again(list);
+    /// pipeline, and graphics fixed-function state is replayed before the next
+    /// graphics draw.
+    pub(crate) fn after_foreign(&mut self, _list: &HostList) {
+        self.mark_replay_needed(true);
     }
 
-    /// The host list has none of the state the title set: the pipeline, root
-    /// signatures and heaps are set by the next bind, the rest here.
-    fn set_again(&mut self, list: &HostList) {
+    /// Marks host pipeline/roots/heaps/inputs invalid and defers graphics
+    /// fixed-function replay until [`Self::flush_replay`] before a graphics draw.
+    fn mark_replay_needed(&mut self, dirty_targets: bool) {
         self.rect_indirect_cache = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -2677,17 +2735,29 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.last_bound = None;
+        self.host_topology = None;
+        self.pending_replay = true;
+        self.dirty_targets |= dirty_targets;
+    }
+
+    /// Replays deferred graphics fixed-function state onto `list` just before
+    /// a graphics draw or mesh dispatch.
+    fn flush_replay(&mut self, list: &HostList) {
+        if !self.pending_replay {
+            return;
+        }
+        self.pending_replay = false;
         if self.topology_set {
-            self.set_topology(list, self.topology);
+            self.apply_topology(list);
         }
         if self.targets_set {
             self.targets_viewed(list);
-        } else {
-            // The title set none: none of ours stays set (the depth target
-            // of the pass that draws a twin into its depth plane).
+        } else if self.dirty_targets {
+            // The title set none: clear any foreign/plane-pass depth target.
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
+        self.dirty_targets = false;
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
         }
@@ -3043,14 +3113,16 @@ impl State {
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
-            self.set_again(list);
+            self.mark_replay_needed(true);
+        }
+        if !compute {
+            self.flush_replay(list);
         }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
-        list.set_gpu_work();
         let reusable = cfg!(not(feature = "diagnostics")) && !compute && p.can_reuse_bind();
         if reusable && self.last_bound == Some(self.bound_key(list, p.pso.as_raw() as usize)) {
             let dirty = self.dirty_roots[0];
@@ -4091,6 +4163,12 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        list.note_gpu_commands(|| {
+            p.stages.first().is_some_and(|stage| {
+                let shader = stage.translated();
+                !(shader.replaced || shader.stores || shader.stores_images)
+            })
+        });
         list.bump_indirect_epoch();
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
@@ -4924,6 +5002,7 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    list.note_gpu_work();
                     list.bump_indirect_epoch();
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
@@ -6520,6 +6599,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            list.note_gpu_work();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6693,6 +6773,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            list.note_gpu_work();
             // SAFETY: an open list with everything set.
             unsafe {
                 if expand_rects {
@@ -6947,6 +7028,7 @@ impl State {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
+        list.note_gpu_work();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -7648,6 +7730,29 @@ impl CastUse {
 }
 
 /// Fixed-function state, straight onto the host list.
+fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
+                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
+                && x.Width.to_bits() == y.Width.to_bits()
+                && x.Height.to_bits() == y.Height.to_bits()
+                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
+                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
+        })
+}
+
+fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom)
+}
+
+fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
@@ -7790,5 +7895,71 @@ mod tests {
                 assert_eq!(shader_byte_offset, (first + k) * 4);
             }
         }
+    }
+
+    #[test]
+    fn fixed_function_state_equality_checks_exact_bits() {
+        let vp1 = windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let mut vp_neg_zero = vp1;
+        vp_neg_zero.TopLeftX = -0.0;
+        assert!(super::viewports_eq(&[vp1], &[vp1]));
+        assert!(!super::viewports_eq(&[vp1], &[vp_neg_zero]));
+        assert!(!super::viewports_eq(&[vp1], &[vp1, vp1]));
+
+        let r1 = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let r2 = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+        assert!(super::rects_eq(&[r1], &[r1]));
+        assert!(!super::rects_eq(&[r1], &[r2]));
+
+        assert!(super::f32_array_eq(&[0.0, 1.0], &[0.0, 1.0]));
+        assert!(!super::f32_array_eq(&[0.0, 1.0], &[-0.0, 1.0]));
+        assert!(super::f32_array_eq(&[f32::NAN, 1.0], &[f32::NAN, 1.0]));
+    }
+
+    #[test]
+    fn state_clear_and_replay_flags_behave_consistently() {
+        let mut s = super::State::default();
+        s.topology = 4;
+        s.topology_set = true;
+        s.host_topology = Some(4);
+        s.host_pipeline = 0x1234;
+        s.host_roots = [0x11, 0x22];
+        s.host_heaps = [0x33, 0x44];
+        s.last_bound = Some(super::BoundKey {
+            pso: 1,
+            bind_gen: 0,
+            refresh: (0, 0),
+            textures: 0,
+            stage_seq: 0,
+            ended: 0,
+            opened: 0,
+            list_bind: 0,
+            frame: 0,
+            quad_bits: 0,
+        });
+
+        s.mark_replay_needed(true);
+        assert!(s.pending_replay);
+        assert!(s.dirty_targets);
+        assert_eq!(s.host_pipeline, 0);
+        assert_eq!(s.host_roots, [0; 2]);
+        assert_eq!(s.host_heaps, [0; 2]);
+        assert_eq!(s.host_topology, None);
+        assert!(s.last_bound.is_none());
+        assert!(s.topology_set);
+
+        s.clear();
+        assert!(s.pending_replay);
+        assert!(!s.dirty_targets);
+        assert!(!s.topology_set);
+        assert_eq!(s.topology, 0);
+        assert!(s.last_bound.is_none());
     }
 }

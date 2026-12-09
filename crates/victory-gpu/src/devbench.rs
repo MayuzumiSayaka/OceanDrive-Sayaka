@@ -8,6 +8,7 @@
 //! - `POST /measure`        — clean uninstrumented FPS window + optional `cardzones` window
 //! - `POST /capture`        — deterministic full-resolution backbuffer PNG capture
 //! - `POST /dump-pipelines` — dump used pipeline keys for `VICTORY_PREWARM_MODE=file:<path>`
+//! - `POST /exit`           — gracefully terminate process (`exit(0)`, flushes PGO/atexit)
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -257,12 +258,20 @@ fn handle_connection(mut stream: TcpStream) {
     }
     let body_str = String::from_utf8_lossy(&body);
 
+    let exiting = (method, path) == ("POST", "/exit");
     let (status, json) = match (method, path) {
         ("GET", "/status") => (200, handle_status()),
         ("POST", "/reload") => (200, handle_reload(&body_str)),
         ("POST", "/measure") => (200, handle_measure(&body_str)),
         ("POST", "/capture") => handle_capture(&body_str),
         ("POST", "/dump-pipelines") => handle_dump_pipelines(&body_str),
+        ("POST", "/exit") => {
+            let resp = match flush_pgo_profile() {
+                Some(rc) => format!(r#"{{"exiting":true,"pgo_rc":{rc}}}"#),
+                None => r#"{"exiting":true}"#.to_owned(),
+            };
+            (200, resp)
+        }
         _ => (404, r#"{"error":"not found"}"#.to_owned()),
     };
 
@@ -273,6 +282,28 @@ fn handle_connection(mut stream: TcpStream) {
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    if exiting {
+        // Yield briefly so the HTTP client receives the 200 OK before CRT atexit flushes profiles.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            std::process::exit(0);
+        });
+    }
+}
+
+#[allow(unexpected_cfgs)]
+fn flush_pgo_profile() -> Option<i32> {
+    #[cfg(pgo_gen)]
+    {
+        // SAFETY: linked by `rustc -Cprofile-generate` when `--cfg pgo_gen` is set;
+        // flush before `std::process::exit(0)` so title/driver teardown cannot drop `.profraw`.
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> core::ffi::c_int;
+        }
+        return Some(unsafe { __llvm_profile_write_file() });
+    }
+    #[cfg(not(pgo_gen))]
+    None
 }
 
 fn handle_status() -> String {

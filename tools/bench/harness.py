@@ -170,20 +170,20 @@ def cmd_launch_session(args: argparse.Namespace) -> int:
     return 1
 
 
-def build_static_mask(frame_paths: list[Path], out_mask: Path, diff_thresh: float = 16.0) -> float:
+def build_static_mask(frame_paths: list[Path], out_mask: Path, diff_thresh: float = 14.0) -> float:
     """Builds a grayscale motion mask (255=static compare, 0=moving region excluded)."""
     arrays = [verify_frame.load_rgb(p) for p in frame_paths]
     ref = arrays[0]
     moving = np.zeros(ref.shape[:2], dtype=bool)
-    for other in arrays[1:]:
-        max_diff = np.abs(other - ref).max(axis=2)
-        moving |= max_diff > diff_thresh
-    # Erode 1px denoiser speckles before dilating real motion clusters by 10px radius
+    for idx, other in enumerate(arrays[1:], start=1):
+        moving |= np.abs(other - ref).max(axis=2) > diff_thresh
+        moving |= np.abs(other - arrays[idx - 1]).max(axis=2) > diff_thresh
+    # Erode 1px denoiser speckles before dilating real motion clusters by 14px radius
     moving_u8 = np.where(moving, 255, 0).astype(np.uint8)
     dilated = (
         Image.fromarray(moving_u8, mode="L")
         .filter(ImageFilter.MinFilter(3))
-        .filter(ImageFilter.MaxFilter(21))
+        .filter(ImageFilter.MaxFilter(29))
     )
     mask_arr = 255 - np.asarray(dilated, dtype=np.uint8)
     Image.fromarray(mask_arr, mode="L").save(out_mask)
@@ -195,8 +195,7 @@ def cmd_capture_golden(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     golden_png = out_dir / "golden.png"
-    idle1_png = out_dir / "golden_idle1.png"
-    idle2_png = out_dir / "golden_idle2.png"
+    idle_pngs = [out_dir / f"golden_idle{i}.png" for i in range(1, 6)]
     static_mask_png = out_dir / "static_mask.png"
     pipelines_txt = out_dir / "used_pipelines.txt"
     baseline_json = out_dir / "baseline.json"
@@ -205,18 +204,18 @@ def cmd_capture_golden(args: argparse.Namespace) -> int:
     cap = api_call(args.port, "POST", "/capture", {"path": str(golden_png)})
     print(f"  Captured frame {cap['frame']} ({cap['width']}x{cap['height']})")
 
-    api_call(args.port, "POST", "/capture", {"path": str(idle1_png)})
-    time.sleep(1.5)
-    api_call(args.port, "POST", "/capture", {"path": str(idle2_png)})
-    kept_pct = build_static_mask([golden_png, idle1_png, idle2_png], static_mask_png)
+    for idle_png in idle_pngs:
+        time.sleep(0.6)
+        api_call(args.port, "POST", "/capture", {"path": str(idle_png)})
+    kept_pct = build_static_mask([golden_png, *idle_pngs], static_mask_png)
     self_chk = verify_frame.verify_frames(
         golden_path=golden_png,
-        candidate_path=idle2_png,
+        candidate_path=idle_pngs[-1],
         mask_path=static_mask_png,
         ignore_hud=True,
     )
-    idle1_png.unlink(missing_ok=True)
-    idle2_png.unlink(missing_ok=True)
+    for idle_png in idle_pngs:
+        idle_png.unlink(missing_ok=True)
     print(
         f"  Static mask saved ({kept_pct:.2f}% pixels kept); self-check={self_chk['verdict']} "
         f"(PSNR={self_chk['global']['psnr_db']} dB, failing_tiles={self_chk['failing_tile_count']})"
@@ -378,14 +377,19 @@ def verify_live_ab(
             mask_arr = np.asarray(Image.open(mask_to_use).convert("L"), dtype=np.uint8)
         else:
             # Never mask using after0/after1 diff: flickering/NaN candidate corruption would hide itself!
-            moving = np.abs(b1 - b0).max(axis=2) > 12.0
+            moving = np.abs(b1 - b0).max(axis=2) > 14.0
             moving_u8 = np.where(moving, 255, 0).astype(np.uint8)
             dilated = (
                 Image.fromarray(moving_u8, mode="L")
                 .filter(ImageFilter.MinFilter(3))
-                .filter(ImageFilter.MaxFilter(41))
+                .filter(ImageFilter.MaxFilter(29))
             )
             mask_arr = 255 - np.asarray(dilated, dtype=np.uint8)
+            golden_mask = out_dir / "static_mask.png"
+            if golden_mask.is_file():
+                golden_arr = np.asarray(Image.open(golden_mask).convert("L"), dtype=np.uint8)
+                if golden_arr.shape == mask_arr.shape:
+                    mask_arr = np.minimum(mask_arr, golden_arr)
             Image.fromarray(mask_arr, mode="L").save(ab_mask)
             mask_to_use = ab_mask
         mask_pct = float((mask_arr > 0).mean() * 100.0)
@@ -548,19 +552,26 @@ def cmd_test_shader(args: argparse.Namespace) -> int:
     before_sh = find_shader_ms(baseline, shader_hash) if baseline else None
     after_sh = find_shader_ms(meas, shader_hash)
 
+    sh_delta = (
+        f" (delta={after_sh - before_sh:+.3f} ms)"
+        if before_sh is not None and after_sh is not None
+        else ""
+    )
     print("\n=== Before vs After ===")
     print(f"  visual_verdict:     {v['verdict']}")
     print(
         f"  shader_ms:          {before_sh if before_sh is not None else 'n/a'} -> "
-        f"{after_sh if after_sh is not None else 'n/a'}"
+        f"{after_sh if after_sh is not None else 'n/a'}{sh_delta}"
     )
     print(
         f"  graphics_queue_ms:  {before_cz.get('graphics_queue_ms', 0.0):.2f} -> "
-        f"{after_cz.get('graphics_queue_ms', 0.0):.2f}"
+        f"{after_cz.get('graphics_queue_ms', 0.0):.2f} "
+        f"(delta={after_cz.get('graphics_queue_ms', 0.0) - before_cz.get('graphics_queue_ms', 0.0):+.2f} ms)"
     )
     print(
         f"  clean_fps_median:   {before_c.get('fps_median', 0.0):.2f} -> "
-        f"{after_c['fps_median']:.2f}"
+        f"{after_c['fps_median']:.2f} "
+        f"({after_c['median_ms'] - before_c.get('median_ms', after_c['median_ms']):+.2f} ms/frame)"
     )
     print(
         f"  clean_fps_1pct_low: {before_c.get('fps_1pct_low', 0.0):.2f} -> "
@@ -572,7 +583,9 @@ def cmd_test_shader(args: argparse.Namespace) -> int:
         and before_cz.get("graphics_queue_ms")
         and after_cz.get("graphics_queue_ms", 0.0) > before_cz["graphics_queue_ms"] + 0.15
     ):
-        print("  GPU time regressed; auto-reverting...")
+        print(
+            f"  GPU time regressed (shader_ms{sh_delta or ': n/a'}); auto-reverting..."
+        )
         revert_and_reload(args.port, backups)
         return 2
 

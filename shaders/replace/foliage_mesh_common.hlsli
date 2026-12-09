@@ -80,13 +80,35 @@ groupshared uint2 gs_meshCounts;
 
 uint safe_addr(uint base, uint off)
 {
-    uint sum = off + base;
-    return min(max(off, sum), RAW_MAX_OFFSET);
+    uint sum = base + off;
+    return min(max(max(base, off), sum), RAW_MAX_OFFSET);
 }
 
 uint table_slot(uint tab, uint off)
 {
     return t_tables.Load(((tab + off) >> 5) << 2);
+}
+
+uint table_tex_slot(uint tab, uint off)
+{
+    return min(table_slot(tab, off), NULL_VIEW_SLOT);
+}
+
+uint dynamic_slot(uint raw)
+{
+    return min(raw & 0x07ffffffu, TITLE_VIEW_LIMIT);
+}
+
+float2 safe_normalize2(float2 v)
+{
+    float d = dot(v, v);
+    return (d > 0.0f) ? (v * rsqrt(d)) : float2(0.0f, 0.0f);
+}
+
+float3 safe_normalize3(float3 v)
+{
+    float d = dot(v, v);
+    return (d > 0.0f) ? (v * rsqrt(d)) : float3(0.0f, 0.0f, 0.0f);
 }
 
 RawBuf open_raw(uint tab, uint off)
@@ -232,10 +254,10 @@ float3 eval_wind_field(
     uint   propModeBit,
     bool   propWindNonZero)
 {
-    uint wbBase = windBuf.base + (usePrevWind ? 680u : 0u);
+    uint wbOff = usePrevWind ? 680u : 0u;
 
-    float wbScale    = asfloat(windBuf.buf.Load(wbBase + 92u)) * cbC_64_z;
-    uint  windFlags  = windBuf.buf.Load(wbBase + 140u);
+    float wbScale    = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 92u))) * cbC_64_z;
+    uint  windFlags  = windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 140u));
     bool  useAltGrid = ((windFlags >> 2) & 1u) != 0u;
     bool  useTurb    = ((windFlags >> 1) & 1u) != 0u;
     bool  forceOv    = (propModeBit == 1u) && propWindNonZero;
@@ -249,38 +271,38 @@ float3 eval_wind_field(
     {
         if (!useAltGrid)
         {
-            float3 gOrig = asfloat(windBuf.buf.Load3(wbBase + 296u));
-            float3 gInv  = asfloat(windBuf.buf.Load3(wbBase + 332u));
-            float  gS    = asfloat(windBuf.buf.Load(wbBase + 348u));
+            float3 gOrig = asfloat(windBuf.buf.Load3(safe_addr(windBuf.base, wbOff + 296u)));
+            float3 gInv  = asfloat(windBuf.buf.Load3(safe_addr(windBuf.base, wbOff + 332u)));
+            float  gS    = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 348u)));
             float3 uvw   = (samplePos - gOrig) * gInv * gS;
             float3 d     = abs(uvw - 0.5f);
             if (d.x <= 0.5f && d.y <= 0.5f && d.z <= 0.5f)
             {
                 coverage = saturate(-5.0f * (max(max(d.x, d.y), d.z) - 0.5f));
-                Texture3D<float4> gridTex = ResourceDescriptorHeap[table_slot(tabA, usePrevWind ? 4320u : 3936u)];
+                Texture3D<float4> gridTex = ResourceDescriptorHeap[table_tex_slot(tabA, usePrevWind ? 4320u : 3936u)];
                 w = gridTex.SampleLevel(samp64, uvw, 0.0f).xyz;
                 if (useTurb && (wbScale > 0.0f))
                 {
-                    Texture3D<float4> turbTex = ResourceDescriptorHeap[table_slot(tabA, 3456u)];
+                    Texture3D<float4> turbTex = ResourceDescriptorHeap[table_tex_slot(tabA, 3456u)];
                     float dens = turbTex.SampleLevel(samp64, uvw, 0.0f).x;
-                    float p96  = asfloat(windBuf.buf.Load(wbBase + 96u));
-                    float p372 = asfloat(windBuf.buf.Load(wbBase + 372u));
+                    float p96  = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 96u)));
+                    float p372 = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 372u)));
                     float k    = clamp((2.0f - p96) - length(w) / p372, 0.001f, 1.0f);
-                    ovBlend    = saturate((1.0f - exp2(log2(1.0f - dens) / k)) * wbScale);
+                    ovBlend    = (dens >= 1.0f) ? saturate(wbScale) : saturate((1.0f - exp2(log2(1.0f - dens) / k)) * wbScale);
                 }
             }
         }
         else
         {
-            float3 gOrig = asfloat(windBuf.buf.Load3(wbBase + 488u));
-            float3 gInv  = asfloat(windBuf.buf.Load3(wbBase + 524u));
-            float  gS    = asfloat(windBuf.buf.Load(wbBase + 540u));
+            float3 gOrig = asfloat(windBuf.buf.Load3(safe_addr(windBuf.base, wbOff + 488u)));
+            float3 gInv  = asfloat(windBuf.buf.Load3(safe_addr(windBuf.base, wbOff + 524u)));
+            float  gS    = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 540u)));
             float3 uvw   = (samplePos - gOrig) * gInv * gS;
             float3 d     = abs(uvw - 0.5f);
             if (d.x <= 0.5f && d.y <= 0.5f && d.z <= 0.5f)
             {
                 coverage = saturate(-10.0f * (max(max(d.x, d.y), d.z) - 0.5f));
-                Texture3D<float4> altTex = ResourceDescriptorHeap[table_slot(tabA, usePrevWind ? 4000u : 5888u)];
+                Texture3D<float4> altTex = ResourceDescriptorHeap[table_tex_slot(tabA, usePrevWind ? 4000u : 5888u)];
                 float4 s = altTex.SampleLevel(samp64, uvw, 0.0f);
                 w = s.xyz;
                 ovBlend = saturate(s.w * wbScale);
@@ -291,12 +313,12 @@ float3 eval_wind_field(
     // Stage 2: High-detail overlay 3D wind grid
     if ((ovBlend > 0.0f) || forceOv)
     {
-        float  ovScale = asfloat(windBuf.buf.Load(wbBase + 292u));
-        float3 ovOrig  = asfloat(windBuf.buf.Load3(wbBase + 584u));
-        float3 ovInv   = asfloat(windBuf.buf.Load3(wbBase + 620u));
-        float  ovS     = asfloat(windBuf.buf.Load(wbBase + 636u));
+        float  ovScale = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 292u)));
+        float3 ovOrig  = asfloat(windBuf.buf.Load3(safe_addr(windBuf.base, wbOff + 584u)));
+        float3 ovInv   = asfloat(windBuf.buf.Load3(safe_addr(windBuf.base, wbOff + 620u)));
+        float  ovS     = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 636u)));
         float3 ovUvw   = (samplePos - ovOrig) * ovInv * ovS;
-        Texture3D<float4> ovTex = ResourceDescriptorHeap[table_slot(tabA, usePrevWind ? 5632u : 5312u)];
+        Texture3D<float4> ovTex = ResourceDescriptorHeap[table_tex_slot(tabA, usePrevWind ? 5632u : 5312u)];
         float3 wOv = ovTex.SampleLevel(samp64, ovUvw, 0.0f).xyz * ovScale;
         w = forceOv ? wOv : lerp(w, wOv, ovBlend);
         coverage = 1.0f;
@@ -305,18 +327,18 @@ float3 eval_wind_field(
     // Stage 3: Medium-range 3D wind fallback
     if ((coverage < 1.0f) && !forceOv)
     {
-        float3 mOrig = asfloat(windBuf.buf.Load3(wbBase + 392u));
-        float3 mInv  = asfloat(windBuf.buf.Load3(wbBase + 428u));
-        float  mS    = asfloat(windBuf.buf.Load(wbBase + 444u));
+        float3 mOrig = asfloat(windBuf.buf.Load3(safe_addr(windBuf.base, wbOff + 392u)));
+        float3 mInv  = asfloat(windBuf.buf.Load3(safe_addr(windBuf.base, wbOff + 428u)));
+        float  mS    = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 444u)));
         float3 mUvw  = (samplePos - mOrig) * mS * mInv;
         float3 d     = abs(mUvw - 0.5f);
         if (d.x <= 0.5f && d.y <= 0.5f && d.z <= 0.5f)
         {
-            Texture3D<float4> medTex = ResourceDescriptorHeap[table_slot(tabA, usePrevWind ? 3104u : 4960u)];
+            Texture3D<float4> medTex = ResourceDescriptorHeap[table_tex_slot(tabA, usePrevWind ? 3104u : 4960u)];
             float3 wMed     = medTex.SampleLevel(samp64, mUvw, 0.0f).xyz;
-            float4 baseWind = asfloat(windBuf.buf.Load4(wbBase + 160u));
-            float2 hMinMax  = asfloat(windBuf.buf.Load2(wbBase + 176u));
-            float  medMix   = asfloat(windBuf.buf.Load(wbBase + 288u));
+            float4 baseWind = asfloat(windBuf.buf.Load4(safe_addr(windBuf.base, wbOff + 160u)));
+            float2 hMinMax  = asfloat(windBuf.buf.Load2(safe_addr(windBuf.base, wbOff + 176u)));
+            float  medMix   = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 288u)));
             float3 baseVec  = baseWind.xyz * lerp(hMinMax.x, hMinMax.y, saturate(baseWind.w * samplePos.z));
             float3 wMedAdj  = baseVec + medMix * (wMed - baseVec);
             w        = lerp(wMedAdj, w, coverage);
@@ -330,19 +352,19 @@ float3 eval_wind_field(
         // Stage 4: Global 2D gust emitters
         if ((coverage < 1.0f) || !useAltGrid)
         {
-            float4 g0 = asfloat(windBuf.buf.Load4(wbBase + 184u));
-            float4 g1 = asfloat(windBuf.buf.Load4(wbBase + 200u));
-            float2 ampYZ = asfloat(windBuf.buf.Load2(wbBase + 216u));
-            uint   numEmitters = windBuf.buf.Load(wbBase + 284u);
+            float4 g0 = asfloat(windBuf.buf.Load4(safe_addr(windBuf.base, wbOff + 184u)));
+            float4 g1 = asfloat(windBuf.buf.Load4(safe_addr(windBuf.base, wbOff + 200u)));
+            float2 ampYZ = asfloat(windBuf.buf.Load2(safe_addr(windBuf.base, wbOff + 216u)));
+            uint   numEmitters = windBuf.buf.Load(safe_addr(windBuf.base, wbOff + 284u));
 
             float2 uvB = (samplePos.xy - g1.xy) * g1.z;
-            Texture2D<float4> globTexB = ResourceDescriptorHeap[table_slot(tabA, 5856u)];
+            Texture2D<float4> globTexB = ResourceDescriptorHeap[table_tex_slot(tabA, 5856u)];
             float3 gustAmp = globTexB.SampleLevel(samp66, uvB, 0.0f).xyz * float3(g1.w, ampYZ.x, ampYZ.y);
 
             if (numEmitters != 0u)
             {
                 float2 uvA = (samplePos.xy - g0.xy) * g0.z;
-                Texture2D<float4> globTexA = ResourceDescriptorHeap[table_slot(tabA, 4896u)];
+                Texture2D<float4> globTexA = ResourceDescriptorHeap[table_tex_slot(tabA, 4896u)];
                 float3 disp = globTexA.SampleLevel(samp66, uvA, 0.0f).xyz;
                 float2 dispOff = mad(disp.xy, 2.0f, -1.0f) * g0.w;
 
@@ -351,7 +373,7 @@ float3 eval_wind_field(
                 float3 scaledDisp = (d2 > 0.001f) ? (gustAmp * (disp * rsqrt(d2))) : float3(0.0f, 0.0f, 0.0f);
 
                 RawBuf emBuf = open_raw(tabA, usePrevWind ? 1984u : 1024u);
-                Texture2D<float4> emTex = ResourceDescriptorHeap[table_slot(tabA, 5792u)];
+                Texture2D<float4> emTex = ResourceDescriptorHeap[table_tex_slot(tabA, 5792u)];
 
                 float3 maxGust   = float3(0.0f, 0.0f, 0.0f);
                 float3 maxAbsDir = float3(0.0f, 0.0f, 0.0f);
@@ -383,13 +405,13 @@ float3 eval_wind_field(
         // Stage 5: Terrain normal deflection + local wind volumes
         if (coverage < 1.0f)
         {
-            Texture2D<float4> terrainTex = ResourceDescriptorHeap[table_slot(tabA, 4704u)];
+            Texture2D<float4> terrainTex = ResourceDescriptorHeap[table_tex_slot(tabA, 4704u)];
             uint tw, th;
             terrainTex.GetDimensions(tw, th);
 
-            float3 tOrig  = asfloat(windBuf.buf.Load3(wbBase + 236u));
-            float4 tScale = asfloat(windBuf.buf.Load4(wbBase + 256u));
-            float2 tCell  = asfloat(windBuf.buf.Load2(wbBase + 272u));
+            float3 tOrig  = asfloat(windBuf.buf.Load3(safe_addr(windBuf.base, wbOff + 236u)));
+            float4 tScale = asfloat(windBuf.buf.Load4(safe_addr(windBuf.base, wbOff + 256u)));
+            float2 tCell  = asfloat(windBuf.buf.Load2(safe_addr(windBuf.base, wbOff + 272u)));
             float2 uvT    = float2((samplePos.x - tOrig.x) * tScale.y,
                                    mad(-(samplePos.y - tOrig.y), tScale.z, 1.0f));
             float4 g = terrainTex.GatherRed(s_static, uvT);
@@ -405,11 +427,11 @@ float3 eval_wind_field(
             float cX2  = 2.0f * tScale.w;
             float3 terrN = normalize(float3(cY2 * dHdX, -cX2 * dHdY, -(cY2 * cX2)));
 
-            float4 bw      = asfloat(windBuf.buf.Load4(wbBase + 160u));
-            float2 hMM     = asfloat(windBuf.buf.Load2(wbBase + 176u));
+            float4 bw      = asfloat(windBuf.buf.Load4(safe_addr(windBuf.base, wbOff + 160u)));
+            float2 hMM     = asfloat(windBuf.buf.Load2(safe_addr(windBuf.base, wbOff + 176u)));
             float3 ambWind = bw.xyz * lerp(hMM.x, hMM.y, saturate(bw.w * samplePos.z));
 
-            uint numVols  = windBuf.buf.Load(wbBase + 0u);
+            uint numVols  = windBuf.buf.Load(safe_addr(windBuf.base, wbOff));
             uint volStart = usePrevWind ? numVols : 0u;
             uint volEnd   = usePrevWind ? (numVols << 1) : numVols;
             float3 volWind = float3(0.0f, 0.0f, 0.0f);
@@ -436,11 +458,11 @@ float3 eval_wind_field(
                     float  vWeight  = asfloat(vHdr.x);
                     float  vMipScl  = asfloat(vHdr.y);
                     uint   normMode = vHdr.z;
-                    uint   vTexSlot = vHdr.w & 0x07ffffffu;
+                    uint   vTexSlot = dynamic_slot(vHdr.w);
 
                     float3 rel = samplePos - vOrig;
                     float2 vUV = float2(rel.x * vInvXY.x, mad(-rel.y, vInvXY.y, 1.0f));
-                    Texture2D<float4> vTex = ResourceDescriptorHeap[vTexSlot];
+                    Texture2D<float4> vTex = ResourceDescriptorHeap[NonUniformResourceIndex(vTexSlot)];
                     float3 vRaw = vTex.SampleLevel(samp64, vUV, rel.z * vMipScl).xyz;
                     float3 vDir = mad(saturate((vRaw - vTexMin) * vTexInv), vOutRng, vOutMin);
 
@@ -469,7 +491,7 @@ float3 eval_wind_field(
             float  p2   = dot(proj, proj);
             float3 defl = (p2 > 0.001f) ? (proj * (rsqrt(p2) * length(rawW))) : float3(0.0f, 0.0f, 0.0f);
 
-            float3 tBlend   = asfloat(windBuf.buf.Load3(wbBase + 224u));
+            float3 tBlend   = asfloat(windBuf.buf.Load3(safe_addr(windBuf.base, wbOff + 224u)));
             float  tFactor  = tBlend.z * saturate((tBlend.x + (terrZ - samplePos.z)) * tBlend.y);
             float3 terrWind = lerp(rawW, defl, tFactor);
             w = lerp(terrWind, w, coverage);
@@ -556,8 +578,8 @@ float3 compute_frame_wind_delta(
 
     // 2. Transform world wind into object local space
     uint  runSeed = asuint(treeHash.z);
-    uint  wbBase1 = windBuf.base + (isPrevFrame ? 680u : 0u);
-    float windStr = asfloat(windBuf.buf.Load(wbBase1 + 280u));
+    uint  wbOff1  = isPrevFrame ? 680u : 0u;
+    float windStr = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, wbOff1 + 280u)));
     float3 ws1    = worldW1 * windStr;
 
     float3 rLenSq = float3(dot(instR0, instR0), dot(instR1, instR1), dot(instR2, instR2));
@@ -624,7 +646,7 @@ float3 compute_frame_wind_delta(
             runSeed  = h2.x;
 
             float2 uvBase = (float2(h1) + treeVf) * INV_2_24;
-            float2 dir    = normalize(mad(float2(h2), INV_2_23, -1.0f));
+            float2 dir    = safe_normalize2(mad(float2(h2), INV_2_23, -1.0f));
             float2 n0 = mad(noiseTex.SampleLevel(samp67, mad(dir, aFreq0 * frameTimeO2Pi, uvBase), 0.0f).xy, 2.0f, -1.0f);
             float2 n1 = mad(noiseTex.SampleLevel(samp67, mad(dir, aFreq1 * frameTimeO2Pi, uvBase), 0.0f).xy, 2.0f, -1.0f);
             float2 nOsc = lerp(n0, n1, wStr) * oscAmp;
@@ -642,9 +664,9 @@ float3 compute_frame_wind_delta(
             float3 stepD = eval_cantilever_disp(u, v, ax, attachS, aProf, aLen, fU, fV, slU, slV);
             delta += stepD * ((ai == 0u) ? shelter : 1.0f);
 
-            frameU = normalize(u - slU * ax);
-            frameV = normalize(v - slV * ax);
-            frameA = normalize(ax + slU * u + slV * v);
+            frameU = safe_normalize3(u - slU * ax);
+            frameV = safe_normalize3(v - slV * ax);
+            frameA = safe_normalize3(ax + slU * u + slV * v);
         }
     }
 
@@ -669,7 +691,7 @@ float3 compute_frame_wind_delta(
         uint2 h2 = pcg2d_24(h1.x);
 
         float2 uvBase = (float2(h1) + treeVf) * INV_2_24;
-        float2 dir    = normalize(mad(float2(h2), INV_2_23, -1.0f));
+        float2 dir    = safe_normalize2(mad(float2(h2), INV_2_23, -1.0f));
         float2 n0 = mad(noiseTex.SampleLevel(samp67, mad(dir, bFreq0 * frameTimeO2Pi, uvBase), 0.0f).xy, 2.0f, -1.0f);
         float2 n1 = mad(noiseTex.SampleLevel(samp67, mad(dir, bFreq1 * frameTimeO2Pi, uvBase), 0.0f).xy, 2.0f, -1.0f);
         float2 nOsc = lerp(n0, n1, wStr) * oscAmp;
@@ -691,7 +713,7 @@ float3 compute_frame_wind_delta(
     // 5. Distance-LOD trunk-only blend (skipped when windFade >= 1.0f)
     if (windFade < 1.0f)
     {
-        float  windStr2   = asfloat(windBuf.buf.Load(windBuf.base + 280u));
+        float  windStr2   = asfloat(windBuf.buf.Load(safe_addr(windBuf.base, 280u)));
         float3 ws2        = worldW2 * windStr2;
         float3 localW2    = float3(dot(instR0, ws2), dot(instR1, ws2), dot(instR2, ws2)) * invRS;
 
@@ -723,7 +745,7 @@ float3 compute_frame_wind_delta(
         uint2 th2 = pcg2d_24(th1.x);
 
         float2 tUvBase = (float2(th1) + treeVf) * INV_2_24;
-        float2 tDir    = normalize(mad(float2(th2), INV_2_23, -1.0f));
+        float2 tDir    = safe_normalize2(mad(float2(th2), INV_2_23, -1.0f));
         float2 tn0 = mad(noiseTex.SampleLevel(samp67, mad(tDir, tFreq0 * curTimeO2Pi, tUvBase), 0.0f).xy, 2.0f, -1.0f);
         float2 tn1 = mad(noiseTex.SampleLevel(samp67, mad(tDir, tFreq1 * curTimeO2Pi, tUvBase), 0.0f).xy, 2.0f, -1.0f);
         float2 tNOsc = lerp(tn0, tn1, tStr) * tOscAmp;
@@ -821,7 +843,7 @@ void main(
     RawBuf propBuf    = open_raw(tabB, 96u);
     RawBuf meshletBuf = open_raw(tabB, FOLIAGE_MESHLET_OFF);
 
-    uint meshletHdr0  = meshletBuf.buf.Load(meshletBuf.base);
+    uint meshletHdr0  = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 0u));
     uint meshletCount = meshletHdr0 & 131071u;
 
     uint baseMeshlet = gid;
@@ -832,7 +854,7 @@ void main(
     if (packShift != 0u)
     {
         baseMeshlet = gid << packShift;
-        uint packWord = meshletBuf.buf.Load(meshletBuf.base + 12u);
+        uint packWord = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 12u));
         uint packV = (packWord & 127u) + 1u;
         uint packP = ((packWord >> 7) & 127u) + 1u;
         subV = tid / packV;
@@ -860,7 +882,7 @@ void main(
             if (packShift != 0u)
             {
                 totalPacked = listWord >> 15;
-                clampSlot   = min(totalPacked - 1u, meshletSlot);
+                clampSlot   = min((totalPacked > 0u) ? (totalPacked - 1u) : 0u, meshletSlot);
             }
             uint baseIdx = listWord & 32767u;
             if (baseIdx == 32767u)
@@ -870,19 +892,19 @@ void main(
             else
             {
                 RawBuf globalCfg = open_raw(tabA, 1600u);
-                typedSlot = globalCfg.buf.Load(globalCfg.base + 2040u) & 0x07ffffffu;
+                typedSlot = dynamic_slot(globalCfg.buf.Load(safe_addr(globalCfg.base, 2040u)));
                 typedIdx  = (baseIdx << 4) + clampSlot;
             }
         }
         else
         {
-            typedSlot = packedCmd & 1023u;
+            typedSlot = dynamic_slot(packedCmd & 1023u);
             typedIdx  = ((packedCmd >> 6) & 0x1ffff0u) + meshletSlot;
         }
 
         if (validTyped)
         {
-            Buffer<float4> typedBuf = ResourceDescriptorHeap[typedSlot];
+            Buffer<float4> typedBuf = ResourceDescriptorHeap[NonUniformResourceIndex(typedSlot)];
             indirectEntry = asint(typedBuf.Load(min(typedIdx, 134217727u)).x);
         }
     }
@@ -908,7 +930,7 @@ void main(
     }
 #endif
 
-    uint  idxByteBase = meshletBuf.buf.Load(meshletBuf.base + 4u);
+    uint  idxByteBase = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 4u));
     uint2 mDesc       = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshlet << 4)));
     uint  mVertCount  = (mDesc.x & 127u) + 1u;
     uint  mPrimCount  = ((mDesc.x >> 7) & 127u) + 1u;
@@ -927,7 +949,7 @@ void main(
 
     if (packShift != 0u)
     {
-        uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - baseMeshlet;
+        uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - min(baseMeshlet, totalPacked);
         totalVerts   = packCount * mVertCount;
         totalPrims   = packCount * mPrimCount;
         localV       = tid - subV * mVertCount;
@@ -986,7 +1008,7 @@ void main(
     uint   instId      = instMeta & 65535u;
 
     RawBuf cullMaskBuf = open_raw(tabB, FOLIAGE_CULL_MASK_OFF);
-    uint   cullWord    = cullMaskBuf.buf.Load(cullMaskBuf.base + ((instId >> 5) << 2));
+    uint   cullWord    = cullMaskBuf.buf.Load(safe_addr(cullMaskBuf.base, (instId >> 5) << 2));
     if ((cullWord & (1u << (instId & 31u))) != 0u)
     {
         MeshVert z = (MeshVert)0;
@@ -999,7 +1021,7 @@ void main(
 
     // Fetch vertex index from meshlet vertex list
     uint vByteOff  = vertStreamOff + (localV << 1);
-    uint vIdxWord  = meshletBuf.buf.Load(min(meshletBuf.base + (vByteOff & 0x7ffffffcu), RAW_MAX_OFFSET));
+    uint vIdxWord  = meshletBuf.buf.Load(safe_addr(meshletBuf.base, vByteOff & 0x7ffffffcu));
     uint vbIdx     = ((vByteOff & 2u) != 0u) ? (vIdxWord >> 16) : (vIdxWord & 65535u);
 
     // Decode vertex position (24/24/16 packed with axis swizzle)
@@ -1102,14 +1124,14 @@ void main(
         bi &= 4095u;
 
         RawBuf skinDefBuf = open_raw(tabB, 32u);
-        uint2  defBoneOff = skinDefBuf.buf.Load2(skinDefBuf.base + 48u);
+        uint2  defBoneOff = skinDefBuf.buf.Load2(safe_addr(skinDefBuf.base, 48u));
 
         RawBuf curBoneOffBuf  = open_raw(tabB, 256u);
-        int    curOffRaw      = asint(curBoneOffBuf.buf.Load(min(curBoneOffBuf.base + (instId << 2), RAW_MAX_OFFSET)));
+        int    curOffRaw      = asint(curBoneOffBuf.buf.Load(safe_addr(curBoneOffBuf.base, instId << 2)));
         uint   curBoneBase    = (curOffRaw == -1) ? defBoneOff.x : asuint(curOffRaw);
 
         RawBuf prevBoneOffBuf = open_raw(tabB, 128u);
-        int    prevOffRaw     = asint(prevBoneOffBuf.buf.Load(min(prevBoneOffBuf.base + (instId << 2), RAW_MAX_OFFSET)));
+        int    prevOffRaw     = asint(prevBoneOffBuf.buf.Load(safe_addr(prevBoneOffBuf.base, instId << 2)));
         uint   prevBoneBase   = (prevOffRaw == -1) ? defBoneOff.y : asuint(prevOffRaw);
 
         RawBuf boneBuf = open_raw(tabA, 160u);
@@ -1119,8 +1141,8 @@ void main(
         curLocalPos = float3(dot(cr0.xyz, rawLocalPos) + cr0.w,
                              dot(cr1.xyz, rawLocalPos) + cr1.w,
                              dot(cr2.xyz, rawLocalPos) + cr2.w);
-        curLocalN   = normalize(float3(dot(cr0.xyz, rawLocalN), dot(cr1.xyz, rawLocalN), dot(cr2.xyz, rawLocalN)));
-        curLocalT   = normalize(float3(dot(cr0.xyz, rawLocalT), dot(cr1.xyz, rawLocalT), dot(cr2.xyz, rawLocalT)));
+        curLocalN   = safe_normalize3(float3(dot(cr0.xyz, rawLocalN), dot(cr1.xyz, rawLocalN), dot(cr2.xyz, rawLocalN)));
+        curLocalT   = safe_normalize3(float3(dot(cr0.xyz, rawLocalT), dot(cr1.xyz, rawLocalT), dot(cr2.xyz, rawLocalT)));
 
         float4 pr0, pr1, pr2;
         blend_bone_matrix(boneBuf, prevBoneBase, bi, bw, pr0, pr1, pr2);
@@ -1138,17 +1160,17 @@ void main(
 
     uint   instByteOff = instId << 6;
     RawBuf curInstBuf  = open_raw(tabB, FOLIAGE_CUR_INST_OFF);
-    float4 cR0  = asfloat(curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff,       RAW_MAX_OFFSET)));
-    float4 cR1  = asfloat(curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff + 16u, RAW_MAX_OFFSET)));
-    float4 cR2  = asfloat(curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff + 32u, RAW_MAX_OFFSET)));
-    uint4  cR3  = curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff + 48u, RAW_MAX_OFFSET));
+    float4 cR0  = asfloat(curInstBuf.buf.Load4(safe_addr(curInstBuf.base, instByteOff)));
+    float4 cR1  = asfloat(curInstBuf.buf.Load4(safe_addr(curInstBuf.base, instByteOff + 16u)));
+    float4 cR2  = asfloat(curInstBuf.buf.Load4(safe_addr(curInstBuf.base, instByteOff + 32u)));
+    uint4  cR3  = curInstBuf.buf.Load4(safe_addr(curInstBuf.base, instByteOff + 48u));
     uint   cTintRaw = cR3.y;
     uint   cExtra   = cR3.w;
 
     RawBuf prevInstBuf = open_raw(tabB, 64u);
-    float4 pR0  = asfloat(prevInstBuf.buf.Load4(min(prevInstBuf.base + instByteOff,       RAW_MAX_OFFSET)));
-    float4 pR1  = asfloat(prevInstBuf.buf.Load4(min(prevInstBuf.base + instByteOff + 16u, RAW_MAX_OFFSET)));
-    float4 pR2  = asfloat(prevInstBuf.buf.Load4(min(prevInstBuf.base + instByteOff + 32u, RAW_MAX_OFFSET)));
+    float4 pR0  = asfloat(prevInstBuf.buf.Load4(safe_addr(prevInstBuf.base, instByteOff)));
+    float4 pR1  = asfloat(prevInstBuf.buf.Load4(safe_addr(prevInstBuf.base, instByteOff + 16u)));
+    float4 pR2  = asfloat(prevInstBuf.buf.Load4(safe_addr(prevInstBuf.base, instByteOff + 32u)));
 
     float2 curSec = trunc(float2(cR0.w, cR1.w) * 0.03125f);
     float3 curInstPos = float3(
@@ -1169,12 +1191,12 @@ void main(
     float  instWindFactor = float((cExtra >> 16) & 255u) * INV_255;
 
     // Wind enable gate (computed ONCE, sinking all 18 wind descriptors inside if (!skipWind))
-    uint   useInstSeed     = propBuf.buf.Load(propBuf.base + 36u);
-    float  propWindFlag    = asfloat(propBuf.buf.Load(propBuf.base));
+    uint   useInstSeed     = propBuf.buf.Load(safe_addr(propBuf.base, 36u));
+    float  propWindFlag    = asfloat(propBuf.buf.Load(safe_addr(propBuf.base, 0u)));
     bool   propWindNonZero = (propWindFlag != 0.0f);
     bool   skipWind        = (useInstSeed != 0u) ? (propWindNonZero || (instWindFactor != 0.0f)) : propWindNonZero;
 
-    uint   propId      = propBuf.buf.Load(propBuf.base + 20u);
+    uint   propId      = propBuf.buf.Load(safe_addr(propBuf.base, 20u));
     RawBuf propInfoBuf = open_raw(tabA, 2848u);
     uint   propTypeIdx = propInfoBuf.buf.Load(safe_addr(propInfoBuf.base, propId * 48u + 36u)) & 65535u;
     RawBuf propTypeBuf = open_raw(tabA, 800u);
@@ -1199,7 +1221,7 @@ void main(
         }
         else
         {
-            uint2 pf = propBuf.buf.Load2(propBuf.base + 40u);
+            uint2 pf = propBuf.buf.Load2(safe_addr(propBuf.base, 40u));
             if ((pf.x & 1u) == 1u)
             {
                 instSeed = pf.y;
@@ -1217,7 +1239,7 @@ void main(
         }
 
         RawBuf globalCfg        = open_raw(tabA, 1600u);
-        float  windDistScale    = asfloat(globalCfg.buf.Load(globalCfg.base + 2032u));
+        float  windDistScale    = asfloat(globalCfg.buf.Load(safe_addr(globalCfg.base, 2032u)));
         float  propFadeStart    = asfloat(propTypeBuf.buf.Load(safe_addr(propTypeBuf.base, ptBase + 52u)));
         float  propFadeInvRange = asfloat(propTypeBuf.buf.Load(safe_addr(propTypeBuf.base, ptBase + 60u)));
         float  windFadeDist     = windDistScale * propFadeStart;
@@ -1234,8 +1256,8 @@ void main(
         RawBuf windBuf     = open_raw(tabA, 896u);
         RawBuf volBuf      = open_raw(tabA, 2656u);
         RawBuf timeBuf     = open_raw(tabA, 1760u);
-        Texture1D<float4> windCurve1D = ResourceDescriptorHeap[table_slot(tabB, FOLIAGE_WIND_CURVE_OFF)];
-        Texture2D<float4> noiseTex    = ResourceDescriptorHeap[table_slot(tabA, 3840u)];
+        Texture1D<float4> windCurve1D = ResourceDescriptorHeap[table_tex_slot(tabB, FOLIAGE_WIND_CURVE_OFF)];
+        Texture2D<float4> noiseTex    = ResourceDescriptorHeap[table_tex_slot(tabA, 3840u)];
         SamplerState samp64 = SamplerDescriptorHeap[64];
         SamplerState samp65 = SamplerDescriptorHeap[65];
         SamplerState samp66 = SamplerDescriptorHeap[66];
@@ -1244,11 +1266,12 @@ void main(
         // Hoist frame-invariant tree, branch, PRNG, and time data out of the 2-frame wind loop
         uint treeDim;
         propTreeBuf.buf.GetDimensions(treeDim);
-        uint  lastNodeIdx = (max(treeDim, propTreeBuf.base) - propTreeBuf.base) / 80u - 1u;
+        uint  nodeCount   = (max(treeDim, propTreeBuf.base) - propTreeBuf.base) / 80u;
+        uint  lastNodeIdx = (nodeCount > 0u) ? (nodeCount - 1u) : 0u;
         uint  lastNodeOff = lastNodeIdx * 80u;
         uint  trunkHdr    = propTreeBuf.buf.Load(safe_addr(propTreeBuf.base, lastNodeOff));
         float trunkLen    = f16tof32(trunkHdr >> 16);
-        uint  propModeBit = propBuf.buf.Load(propBuf.base + 40u) & 1u;
+        uint  propModeBit = propBuf.buf.Load(safe_addr(propBuf.base, 40u)) & 1u;
 
         uint3  treeV    = pcg3d_tree_seed(instSeed);
         float3 treeHash = float3(treeV) * INV_2_24;
@@ -1265,11 +1288,11 @@ void main(
         uint3  lfH1     = pcg3d_24(uint3(asuint(treeHash.x), asuint(treeHash.y), asuint(vtxCol.y)));
         uint3  lfH2     = pcg3d_24(lfH1);
         float2 lfUvBase = float2(lfH1.xy) * INV_2_24;
-        float2 lfDir    = normalize(mad(float2(lfH2.xy), INV_2_23, -1.0f));
+        float2 lfDir    = safe_normalize2(mad(float2(lfH2.xy), INV_2_23, -1.0f));
 
-        float2 frameTimesO2Pi = asfloat(timeBuf.buf.Load2(timeBuf.base + 1544u)) * INV_2PI;
-        float2 canopyOrig     = asfloat(canopyBuf.buf.Load2(canopyBuf.base));
-        float3 camDistOrig    = (windFadeDist > 0.0f) ? asfloat(jitterBuf.buf.Load3(jitterBuf.base + 84u)) : float3(0.0f, 0.0f, 0.0f);
+        float2 frameTimesO2Pi = asfloat(timeBuf.buf.Load2(safe_addr(timeBuf.base, 1544u))) * INV_2PI;
+        float2 canopyOrig     = asfloat(canopyBuf.buf.Load2(safe_addr(canopyBuf.base, 0u)));
+        float3 camDistOrig    = (windFadeDist > 0.0f) ? asfloat(jitterBuf.buf.Load3(safe_addr(jitterBuf.base, 84u))) : float3(0.0f, 0.0f, 0.0f);
         bool   sameInstPos    = (prevInstPos.x == curInstPos.x) && (prevInstPos.y == curInstPos.y) && (prevInstPos.z == curInstPos.z);
         bool   sameTrunkPose  = sameInstPos && (pR2.x == cR2.x) && (pR2.y == cR2.y) && (pR2.z == cR2.z);
 
@@ -1285,11 +1308,10 @@ void main(
         for (uint frame = 0u; frame < 2u; ++frame)
         {
             bool   isPrev = (frame != 0u);
-            float3 fPos   = isPrev ? prevInstPos  : curInstPos;
-            float3 fR0    = isPrev ? pR0.xyz      : cR0.xyz;
-            float3 fR1    = isPrev ? pR1.xyz      : cR1.xyz;
-            float3 fR2    = isPrev ? pR2.xyz      : cR2.xyz;
-            float3 fLoc   = isPrev ? prevLocalPos : curLocalPos;
+            float3 fPos   = isPrev ? prevInstPos : curInstPos;
+            float3 fR0    = isPrev ? pR0.xyz     : cR0.xyz;
+            float3 fR1    = isPrev ? pR1.xyz     : cR1.xyz;
+            float3 fR2    = isPrev ? pR2.xyz     : cR2.xyz;
             float  fTime  = isPrev ? frameTimesO2Pi.y : frameTimesO2Pi.x;
 
             float shelter  = savedShelter;
@@ -1302,7 +1324,7 @@ void main(
                 {
                     uint tx = uint(canopyTile.x);
                     uint ty = uint(canopyTile.y);
-                    uint tileSlot = canopyBuf.buf.Load(safe_addr(canopyBuf.base, 8u + (((ty << 1) + tx) << 2))) & 0x07ffffffu;
+                    uint tileSlot = dynamic_slot(canopyBuf.buf.Load(safe_addr(canopyBuf.base, 8u + (((ty << 1) + tx) << 2))));
                     Texture2D<float4> tileTex = ResourceDescriptorHeap[NonUniformResourceIndex(tileSlot)];
                     float2 tuv = float2(frac(canopyTile.x), 1.0f - frac(canopyTile.y));
                     canopyMask = tileTex.SampleLevel(samp65, tuv, 0.0f).y;
@@ -1323,7 +1345,7 @@ void main(
 
             float3 d = compute_frame_wind_delta(
                 isPrev, sameTrunkPose, savedWorldW2,
-                fPos, fR0, fR1, fR2, fLoc,
+                fPos, fR0, fR1, fR2, rawLocalPos,
                 curLocalN, curLocalT, localB,
                 branchIdx, shelter, windFade,
                 lastNodeIdx, lastNodeOff, trunkHdr, trunkLen, propModeBit,
@@ -1369,7 +1391,7 @@ void main(
     float4 pvp3 = asfloat(camCb.buf.Load4(camCb.base + 464u));
     float4 prevClip = prevWorldPos.x * pvp0 + prevWorldPos.y * pvp1 + prevWorldPos.z * pvp2 + pvp3;
 
-    float2 jitterScale = asfloat(jitterBuf.buf.Load2(jitterBuf.base + 68u));
+    float2 jitterScale = asfloat(jitterBuf.buf.Load2(safe_addr(jitterBuf.base, 68u)));
 
     MeshVert o;
     o.pos       = curClip;

@@ -52,8 +52,6 @@ struct MeshVert
     float  tc7      : TEXCOORD7;
 };
 
-groupshared uint2 gs_meshCounts;
-
 uint safe_addr(uint base, uint off)
 {
     uint sum = base + off;
@@ -428,71 +426,42 @@ void main(
 
     RawBuf meshletBuf = open_raw(tab1, 96u);
     uint   meshletHdr0  = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 0u));
+    uint   idxByteBase  = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 4u));
     uint   meshletCount = meshletHdr0 & 131071u;
-
-    uint baseMeshlet = gid;
-    uint meshletSlot = gid;
-    uint subV = 0u;
-    uint subP = 0u;
-
-    if (packShift != 0u)
-    {
-        baseMeshlet = gid << packShift;
-        uint packWord = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 12u));
-        uint packV = (packWord & 127u) + 1u;
-        uint packP = ((packWord >> 7) & 127u) + 1u;
-        subV = tid / packV;
-        subP = tid / packP;
-        meshletSlot = baseMeshlet + subV;
-    }
-
-    uint instSlot   = meshletSlot / meshletCount;
-    uint subMeshlet = meshletSlot % meshletCount;
 
     uint totalPacked = 0u;
     if (((packedCmd & 0x08000000u) != 0u) && (packShift != 0u))
     {
-        RawBuf listBuf = open_raw(tab0, 2752u);
+        RawBuf listBuf  = open_raw(tab0, 2752u);
         uint   listWord = listBuf.buf.Load(safe_addr(listBuf.base, (packedCmd << 2) & 0x1ffffffcu));
         totalPacked = listWord >> 15;
     }
 
-    uint  idxByteBase = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 4u));
-    uint2 mDesc       = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshlet << 4)));
-    uint  mVertCount  = (mDesc.x & 127u) + 1u;
-    uint  mPrimCount  = ((mDesc.x >> 7) & 127u) + 1u;
-    uint  vertListIdx = (mDesc.y & 65535u) | ((mDesc.x << 2) & 65536u);
-    uint  primListIdx = (mDesc.y >> 16) | ((mDesc.x << 1) & 65536u);
+    uint  baseMeshlet = gid;
+    uint  packV       = 0u;
+    uint  packP       = 0u;
+    uint  outV        = 0u;
+    uint  outP        = 0u;
+    uint  instSlot0   = 0u;
+    uint2 mDesc0      = uint2(0u, 0u);
 
-    uint primSectionBase = ((meshletHdr0 << 4) & 0x1ffff0u) | 12u;
-    uint vertSectionBase = primSectionBase + (idxByteBase << 2);
-    uint vertStreamOff   = vertSectionBase + (vertListIdx << 1);
-
-    uint totalVerts   = mVertCount;
-    uint totalPrims   = mPrimCount;
-    uint localV       = tid;
-    uint localP       = tid;
-    uint primVertBase = 0u;
-
-    if (packShift != 0u)
+    if (packShift == 0u)
     {
-        uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - min(baseMeshlet, totalPacked);
-        totalVerts   = packCount * mVertCount;
-        totalPrims   = packCount * mPrimCount;
-        localV       = tid - subV * mVertCount;
-        localP       = tid - subP * mPrimCount;
-        primVertBase = subP * mVertCount;
+        instSlot0     = gid / meshletCount;
+        uint subMesh0 = gid % meshletCount;
+        mDesc0        = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMesh0 << 4)));
+        outV          = (mDesc0.x & 127u) + 1u;
+        outP          = ((mDesc0.x >> 7) & 127u) + 1u;
     }
-
-    uint outV = totalVerts;
-    uint outP = totalPrims;
-    if (packShift != 0u)
+    else
     {
-        if (tid == 0u)
-            gs_meshCounts = uint2(totalVerts, totalPrims);
-        GroupMemoryBarrierWithGroupSync();
-        outV = gs_meshCounts.x;
-        outP = gs_meshCounts.y;
+        uint packWord  = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 12u));
+        packV          = (packWord & 127u) + 1u;
+        packP          = ((packWord >> 7) & 127u) + 1u;
+        baseMeshlet    = gid << packShift;
+        uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - min(baseMeshlet, totalPacked);
+        outV           = packCount * packV;
+        outP           = packCount * packP;
     }
 
     bool invalid = (outV == 0u) || (outP == 0u) || (outV > 128u) || (outP > 128u);
@@ -500,29 +469,44 @@ void main(
     if (invalid)
         return;
 
-    // Emit triangle indices first so primitive registers die before vertex & wind work
+    uint primSectionBase = ((meshletHdr0 << 4) & 0x1ffff0u) | 12u;
+    uint vertSectionBase = primSectionBase + (idxByteBase << 2);
+
+    // Emit triangle indices first using subP's own meshlet descriptor
     if (tid < outP)
     {
-        uint3 tri = uint3(0u, 0u, 0u);
-        if (tid < totalPrims)
+        uint  subP         = (packShift == 0u) ? 0u : (tid / packP);
+        uint  localP       = (packShift == 0u) ? tid : (tid - subP * packP);
+        uint  primVertBase = (packShift == 0u) ? 0u : (subP * packV);
+        uint2 mDescP       = mDesc0;
+        if (packShift != 0u)
         {
-            uint  triWord = meshletBuf.buf.Load(safe_addr(meshletBuf.base, primSectionBase + ((localP + primListIdx) << 2)));
-            uint3 idx     = uint3(triWord & 127u, (triWord >> 7) & 127u, (triWord >> 14) & 127u) + primVertBase;
-            if (idx.x < outV && idx.y < outV && idx.z < outV)
-                tri = idx;
+            uint subMeshP = (baseMeshlet + subP) % meshletCount;
+            mDescP = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshP << 4)));
         }
+        uint  primListIdxP = (mDescP.y >> 16) | ((mDescP.x << 1) & 65536u);
+        uint  triWord      = meshletBuf.buf.Load(safe_addr(meshletBuf.base, primSectionBase + ((localP + primListIdxP) << 2)));
+        uint3 idx          = uint3(triWord & 127u, (triWord >> 7) & 127u, (triWord >> 14) & 127u) + primVertBase;
+        uint3 tri          = (idx.x < outV && idx.y < outV && idx.z < outV) ? idx : uint3(0u, 0u, 0u);
         tris[tid] = tri;
     }
 
     if (tid >= outV)
         return;
 
-    if (tid >= totalVerts)
+    uint  subV          = (packShift == 0u) ? 0u : (tid / packV);
+    uint  localV        = (packShift == 0u) ? tid : (tid - subV * packV);
+    uint  instSlot      = instSlot0;
+    uint2 mDesc         = mDesc0;
+    if (packShift != 0u)
     {
-        MeshVert z = (MeshVert)0;
-        verts[tid] = z;
-        return;
+        uint meshSlotV = baseMeshlet + subV;
+        instSlot       = meshSlotV / meshletCount;
+        uint subMeshV  = meshSlotV % meshletCount;
+        mDesc          = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshV << 4)));
     }
+    uint vertListIdx   = (mDesc.y & 65535u) | ((mDesc.x << 2) & 65536u);
+    uint vertStreamOff = vertSectionBase + (vertListIdx << 1);
 
     // -------------------------------------------------------------------------
     // Phase 1: Vertex fetch from root raw VB (t3, space1)

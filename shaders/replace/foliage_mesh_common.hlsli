@@ -71,12 +71,10 @@ struct MeshVert
     float3 worldT    : TEXCOORD2;
     float3 worldB    : TEXCOORD3;
     float3 worldPos  : TEXCOORD4;
-    nointerpolation uint matBranch : TEXCOORD5;
+    uint   matBranch : TEXCOORD5;
     float4 color1    : COLOR1;
     float4 prevPos   : TEXCOORD6;
 };
-
-groupshared uint2 gs_meshCounts;
 
 uint safe_addr(uint base, uint off)
 {
@@ -824,6 +822,54 @@ void blend_bone_matrix(
 }
 #endif
 
+uint2 resolve_foliage_slot(
+    uint packedCmd,
+    uint packShift,
+    uint meshletCount,
+    bool hasIndirectMeta,
+    uint totalPacked,
+    uint typedSlot,
+    uint typedBase,
+    uint slot)
+{
+#if !FOLIAGE_SKINNED
+    int indirectEntry = -1;
+    if ((packedCmd & 0x10000000u) != 0u)
+    {
+        bool validTyped = true;
+        uint typedIdx   = 0u;
+        if (hasIndirectMeta)
+        {
+            if (typedBase == 32767u)
+            {
+                validTyped = false;
+            }
+            else
+            {
+                uint clampSlot = (packShift != 0u)
+                    ? min((totalPacked > 0u) ? (totalPacked - 1u) : 0u, slot)
+                    : slot;
+                typedIdx = (typedBase << 4) + clampSlot;
+            }
+        }
+        else
+        {
+            typedIdx = ((packedCmd >> 6) & 0x1ffff0u) + slot;
+        }
+
+        if (validTyped)
+        {
+            Buffer<float4> typedBuf = ResourceDescriptorHeap[NonUniformResourceIndex(typedSlot)];
+            indirectEntry = asint(typedBuf.Load(min(typedIdx, 134217727u)).x);
+        }
+    }
+
+    if (indirectEntry >= 0)
+        return uint2(asuint(indirectEntry) >> 16, asuint(indirectEntry) & 65535u);
+#endif
+    return uint2(slot / meshletCount, slot % meshletCount);
+}
+
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(
@@ -844,84 +890,37 @@ void main(
     RawBuf meshletBuf = open_raw(tabB, FOLIAGE_MESHLET_OFF);
 
     uint meshletHdr0  = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 0u));
+    uint idxByteBase  = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 4u));
     uint meshletCount = meshletHdr0 & 131071u;
 
-    uint baseMeshlet = gid;
-    uint meshletSlot = gid;
-    uint subV = 0u;
-    uint subP = 0u;
-
-    if (packShift != 0u)
-    {
-        baseMeshlet = gid << packShift;
-        uint packWord = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 12u));
-        uint packV = (packWord & 127u) + 1u;
-        uint packP = ((packWord >> 7) & 127u) + 1u;
-        subV = tid / packV;
-        subP = tid / packP;
-        meshletSlot = baseMeshlet + subV;
-    }
-
-    uint totalPacked = 0u;
-    uint subMeshlet;
-    uint instSlot;
+    bool hasIndirectMeta = false;
+    uint totalPacked     = 0u;
+    uint typedSlot       = 0u;
+    uint typedBase       = 0u;
 
 #if !FOLIAGE_SKINNED
-    int indirectEntry = -1;
     if ((packedCmd & 0x10000000u) != 0u)
     {
-        uint typedSlot = 0u;
-        uint typedIdx  = 0u;
-        bool validTyped = true;
-
         if ((packedCmd & 0x08000000u) != 0u)
         {
+            hasIndirectMeta = true;
             RawBuf listBuf = open_raw(tabA, 2752u);
             uint listWord  = listBuf.buf.Load(safe_addr(listBuf.base, (packedCmd << 2) & 0x1ffffffcu));
-            uint clampSlot = meshletSlot;
             if (packShift != 0u)
-            {
                 totalPacked = listWord >> 15;
-                clampSlot   = min((totalPacked > 0u) ? (totalPacked - 1u) : 0u, meshletSlot);
-            }
-            uint baseIdx = listWord & 32767u;
-            if (baseIdx == 32767u)
-            {
-                validTyped = false;
-            }
-            else
+            typedBase = listWord & 32767u;
+            if (typedBase != 32767u)
             {
                 RawBuf globalCfg = open_raw(tabA, 1600u);
                 typedSlot = dynamic_slot(globalCfg.buf.Load(safe_addr(globalCfg.base, 2040u)));
-                typedIdx  = (baseIdx << 4) + clampSlot;
             }
         }
         else
         {
             typedSlot = dynamic_slot(packedCmd & 1023u);
-            typedIdx  = ((packedCmd >> 6) & 0x1ffff0u) + meshletSlot;
         }
-
-        if (validTyped)
-        {
-            Buffer<float4> typedBuf = ResourceDescriptorHeap[NonUniformResourceIndex(typedSlot)];
-            indirectEntry = asint(typedBuf.Load(min(typedIdx, 134217727u)).x);
-        }
-    }
-
-    if (indirectEntry >= 0)
-    {
-        subMeshlet = asuint(indirectEntry) & 65535u;
-        instSlot   = asuint(indirectEntry) >> 16;
-    }
-    else
-    {
-        instSlot   = meshletSlot / meshletCount;
-        subMeshlet = meshletSlot % meshletCount;
     }
 #else
-    instSlot   = meshletSlot / meshletCount;
-    subMeshlet = meshletSlot % meshletCount;
     if (((packedCmd & 0x08000000u) != 0u) && (packShift != 0u))
     {
         RawBuf listBuf = open_raw(tabA, 2752u);
@@ -930,63 +929,56 @@ void main(
     }
 #endif
 
-    uint  idxByteBase = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 4u));
-    uint2 mDesc       = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshlet << 4)));
-    uint  mVertCount  = (mDesc.x & 127u) + 1u;
-    uint  mPrimCount  = ((mDesc.x >> 7) & 127u) + 1u;
-    uint  vertListIdx = (mDesc.y & 65535u) | ((mDesc.x << 2) & 65536u);
-    uint  primListIdx = (mDesc.y >> 16) | ((mDesc.x << 1) & 65536u);
+    uint  baseMeshlet = gid;
+    uint  packV       = 0u;
+    uint  packP       = 0u;
+    uint  outV        = 0u;
+    uint  outP        = 0u;
+    uint2 wp0         = uint2(0u, 0u);
+    uint2 mDesc0      = uint2(0u, 0u);
 
-    uint primSectionBase = ((meshletHdr0 << 4) & 0x1ffff0u) | 12u;
-    uint vertSectionBase = primSectionBase + (idxByteBase << 2);
-    uint vertStreamOff   = vertSectionBase + (vertListIdx << 1);
-
-    uint totalVerts   = mVertCount;
-    uint totalPrims   = mPrimCount;
-    uint localV       = tid;
-    uint localP       = tid;
-    uint primVertBase = 0u;
-
-    if (packShift != 0u)
+    if (packShift == 0u)
     {
-        uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - min(baseMeshlet, totalPacked);
-        totalVerts   = packCount * mVertCount;
-        totalPrims   = packCount * mPrimCount;
-        localV       = tid - subV * mVertCount;
-        localP       = tid - subP * mPrimCount;
-        primVertBase = subP * mVertCount;
+        wp0    = resolve_foliage_slot(packedCmd, packShift, meshletCount, hasIndirectMeta, totalPacked, typedSlot, typedBase, gid);
+        mDesc0 = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (wp0.y << 4)));
+        outV   = (mDesc0.x & 127u) + 1u;
+        outP   = ((mDesc0.x >> 7) & 127u) + 1u;
     }
-
-    // Group-uniform mesh output counts (zero barrier when packShift == 0)
-    uint outV = totalVerts;
-    uint outP = totalPrims;
-    if (packShift != 0u)
+    else
     {
-        if (tid == 0u)
-            gs_meshCounts = uint2(totalVerts, totalPrims);
-        GroupMemoryBarrierWithGroupSync();
-        outV = gs_meshCounts.x;
-        outP = gs_meshCounts.y;
+        uint packWord  = meshletBuf.buf.Load(safe_addr(meshletBuf.base, 12u));
+        packV          = (packWord & 127u) + 1u;
+        packP          = ((packWord >> 7) & 127u) + 1u;
+        baseMeshlet    = gid << packShift;
+        uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - min(baseMeshlet, totalPacked);
+        outV           = packCount * packV;
+        outP           = packCount * packP;
     }
 
     bool invalid = (outV == 0u) || (outP == 0u) || (outV > 128u) || (outP > 128u);
-    uint finalV  = invalid ? 0u : outV;
-    uint finalP  = invalid ? 0u : outP;
-    SetMeshOutputCounts(finalV, finalP);
+    SetMeshOutputCounts(invalid ? 0u : outV, invalid ? 0u : outP);
     if (invalid)
         return;
 
-    // Emit triangle indices immediately so primitive registers die before vertex/wind work
+    uint primSectionBase = ((meshletHdr0 << 4) & 0x1ffff0u) | 12u;
+    uint vertSectionBase = primSectionBase + (idxByteBase << 2);
+
+    // Emit triangle indices using subP's own meshlet descriptor (fixes subV != subP cross-meshlet indices)
     if (tid < outP)
     {
-        uint3 tri = uint3(0u, 0u, 0u);
-        if (tid < totalPrims)
+        uint  subP         = (packShift == 0u) ? 0u : (tid / packP);
+        uint  localP       = (packShift == 0u) ? tid : (tid - subP * packP);
+        uint  primVertBase = (packShift == 0u) ? 0u : (subP * packV);
+        uint2 mDescP       = mDesc0;
+        if (packShift != 0u)
         {
-            uint triWord = meshletBuf.buf.Load(safe_addr(meshletBuf.base, primSectionBase + ((localP + primListIdx) << 2)));
-            uint3 idx = uint3(triWord & 127u, (triWord >> 7) & 127u, (triWord >> 14) & 127u) + primVertBase;
-            if (idx.x < outV && idx.y < outV && idx.z < outV)
-                tri = idx;
+            uint2 wpP = resolve_foliage_slot(packedCmd, packShift, meshletCount, hasIndirectMeta, totalPacked, typedSlot, typedBase, baseMeshlet + subP);
+            mDescP = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (wpP.y << 4)));
         }
+        uint  primListIdxP = (mDescP.y >> 16) | ((mDescP.x << 1) & 65536u);
+        uint  triWord      = meshletBuf.buf.Load(safe_addr(meshletBuf.base, primSectionBase + ((localP + primListIdxP) << 2)));
+        uint3 idx          = uint3(triWord & 127u, (triWord >> 7) & 127u, (triWord >> 14) & 127u) + primVertBase;
+        uint3 tri          = (idx.x < outV && idx.y < outV && idx.z < outV) ? idx : uint3(0u, 0u, 0u);
         tris[tid] = tri;
     }
 
@@ -994,12 +986,18 @@ void main(
     if (tid >= outV)
         return;
 
-    if (tid >= totalVerts)
+    uint  subV          = (packShift == 0u) ? 0u : (tid / packV);
+    uint  localV        = (packShift == 0u) ? tid : (tid - subV * packV);
+    uint2 wpV           = wp0;
+    uint2 mDesc         = mDesc0;
+    if (packShift != 0u)
     {
-        MeshVert z = (MeshVert)0;
-        verts[tid] = z;
-        return;
+        wpV   = resolve_foliage_slot(packedCmd, packShift, meshletCount, hasIndirectMeta, totalPacked, typedSlot, typedBase, baseMeshlet + subV);
+        mDesc = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (wpV.y << 4)));
     }
+    uint instSlot      = wpV.x;
+    uint vertListIdx   = (mDesc.y & 65535u) | ((mDesc.x << 2) & 65536u);
+    uint vertStreamOff = vertSectionBase + (vertListIdx << 1);
 
     // Check per-instance cull bitmask early: culled instances output degenerate (0,0,0,1)
     // and skip VB decode, skinning, wind simulation, and camera projections completely!

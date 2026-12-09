@@ -2428,6 +2428,9 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        if matches!(self.roots_ref(compute).get(slot as usize), Some(Root::View(a, s)) if *a == address && *s == size) {
+            return;
+        }
         if !compute && slot < 64 {
             self.dirty_roots[0] |= 1u64 << slot;
         } else {
@@ -2437,6 +2440,10 @@ impl State {
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        let end = offset as usize + values.len();
+        if matches!(self.roots_ref(compute).get(slot as usize), Some(Root::Constants(c)) if c.len() >= end && &c[offset as usize..end] == values) {
+            return;
+        }
         if !compute && slot < 64 {
             self.dirty_roots[0] |= 1u64 << slot;
         } else {
@@ -2448,7 +2455,6 @@ impl State {
             set(roots, slot, Root::Constants(Vec::new()));
         }
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
             if c.len() < end {
                 c.resize(end, 0);
             }
@@ -2664,8 +2670,7 @@ impl State {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));

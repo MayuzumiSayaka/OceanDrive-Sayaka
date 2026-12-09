@@ -27,7 +27,7 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use crate::host::FastMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -69,7 +69,7 @@ thread_local! {
     /// its layout (0: none).
     static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     /// Thread-local cache of parsed descriptor table layouts (`(layout, persistent)`).
-    static LAYOUT_CACHE: RefCell<HashMap<(u64, bool), CachedLayout>> = RefCell::new(HashMap::new());
+    static LAYOUT_CACHE: RefCell<FastMap<(u64, bool), CachedLayout>> = RefCell::new(FastMap::default());
 }
 
 /// The title has filled the table at `table` (its CPU address, which is the

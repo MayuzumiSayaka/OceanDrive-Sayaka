@@ -4571,7 +4571,7 @@ fn plan_card_order(runs: &[&HostList]) {
     // steps), by copy, as (list, from, to): asked for each fill and each
     // refresh below, where a search of all the steps cost 1.9% of the
     // submitting thread (a run's profile, `plan_card_order`'s `any`).
-    let mut gpu_writes: std::collections::HashMap<usize, Vec<(usize, usize, usize)>> = std::collections::HashMap::new();
+    let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
     for t in items.iter().filter(|t| t.kind == 4) {
         if let Some(c) = &t.shadow {
             gpu_writes.entry(Arc::as_ptr(c) as usize).or_default().push((t.list, t.from, t.to));
@@ -7124,6 +7124,7 @@ impl Host {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
+        let mut exec: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2);
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -7133,7 +7134,7 @@ impl Host {
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
+                (|| -> windows::core::Result<ID3D12CommandList> {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         allocator.Reset()?;
                         list.Reset(allocator, None)
@@ -7196,18 +7197,14 @@ impl Host {
                         }
                     }
                     crate::cardzones::layer_close(list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
-                    Ok(())
+                    list.Close()?;
+                    list.cast()
                 })()
             };
-            if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+            match recorded {
+                Ok(cmd) => exec.push(Some(cmd)),
+                Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // Behind the send-up, in a list of their own (every buffer starts
@@ -7224,7 +7221,7 @@ impl Host {
             // SAFETY: as for the send-up's list; the ranges lie in the
             // buffers (checked when they were planned).
             let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
+                (|| -> windows::core::Result<ID3D12CommandList> {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         allocator.Reset()?;
                         list.Reset(allocator, None)
@@ -7234,19 +7231,22 @@ impl Host {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
                     crate::cardzones::layer_close(list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
-                    Ok(())
+                    list.Close()?;
+                    list.cast()
                 })()
             };
-            if let Err(e) = recorded {
-                fail(format_args!("copies between host copies on the card could not be sent ({e})"));
+            match recorded {
+                Ok(cmd) => exec.push(Some(cmd)),
+                Err(e) => fail(format_args!("copies between host copies on the card could not be sent ({e})")),
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
+        }
+        if !exec.is_empty() {
+            crate::submitzones::host(|| {
+                // SAFETY: closed lists in order (`dirty`, then `copies`) on our live `GRAPHICS` queue.
+                unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&exec) };
+            });
+            self.card_sent(crate::queues::GRAPHICS);
         }
         // The copies' buffers live until the flight lands.
         let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
@@ -7987,9 +7987,11 @@ impl Host {
                     }
                 }
             }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
-            in_air_changed(written, by_copy);
+            if !(written.is_empty() && by_copy.is_empty() && ranges.is_empty() && copy_ranges.is_empty()) {
+                join_ranges(written, ranges);
+                join_copy_ranges(by_copy, copy_ranges);
+                in_air_changed(written, by_copy);
+            }
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
             // locks a waiter may hold); the landed lists are reset by the
@@ -8022,7 +8024,7 @@ impl Host {
         &self,
         plan: &CardPlan,
         submitted: &mut [u64; 2],
-        seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+        seen: &mut FastSet<(usize, usize, usize)>,
     ) {
         let _zone = victory_tracy::zone!("card copies back");
         if plan.ranges.is_empty() {
@@ -8501,29 +8503,32 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let has_ranges = !(sent.back.is_empty() && sent.backs.is_empty() && sent.closed.is_empty());
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
+            if has_ranges {
+                join_ranges(
+                    written,
+                    sent.back
+                        .iter()
+                        .flat_map(|(_, ranges)| ranges.iter().copied())
+                        .chain(sent.backs.iter().copied())
+                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
+                );
+                join_copy_ranges(
+                    by_copy,
+                    sent.back
+                        .iter()
+                        .flat_map(|(shadow, ranges)| {
+                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                            ranges.iter().map(move |&(a, b)| (owner, a, b))
+                        })
+                        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+                        .chain(closed_in_line(&sent.closed)),
+                );
+                in_air_changed(written, by_copy);
+            }
             *flying += order.len();
             items.push(Late::Run(Flight {
                 number: sent.number,
@@ -8783,7 +8788,7 @@ impl Host {
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
         {
-            let mut spans: std::collections::HashMap<usize, (usize, usize)> = std::collections::HashMap::new();
+            let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len, _) = step
@@ -9228,7 +9233,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, &mut submitted, &mut FastSet::default());
         }
         let back = declared_writes(runs);
         hand_back(&back);

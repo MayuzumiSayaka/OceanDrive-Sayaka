@@ -2289,18 +2289,28 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+        let from_updatable = from.updatable;
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
         };
+        let had_work = !l.untouched();
         let (resource, gpu) = (block, dest);
-        // The copy's positions: the destination's own range again where it holds them, else a
-        // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
-        });
+        // Non-updatable source ranges are immutable after build, so sharing
+        // `from_range` avoids allocating and running the COPY shader; `own` below
+        // guards with `Arc::strong_count == 1` before reusing a range in place.
+        let share_range = !from_updatable && m.get(&dest).is_none_or(|s| s.range.is_none());
+        let range = if share_range {
+            from_range.clone()
+        } else {
+            // The copy's positions: the destination's own range again where it holds them, else a
+            // new one.
+            let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+            from_range.as_ref().and_then(|f| {
+                let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+                own.or_else(|| allocate(f.len, f.triangles, f.array))
+            })
+        };
         if top && from_range.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
             gone(m, dest);
@@ -2311,12 +2321,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        l.mark_gpu_work();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier()]);
+            if had_work {
+                l4.ResourceBarrier(&[uav_barrier()]);
+            }
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
-        if let (Some(f), Some(r)) = (&from_range, &range) {
+        let mut ran_copy_shader = false;
+        if !share_range && let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
@@ -2333,9 +2347,18 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l.hold(Box::new([f.clone(), r.clone()]));
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
+            ran_copy_shader = true;
+        } else if let Some(r) = &range {
+            l.hold(Box::new(r.clone()));
         }
-        // SAFETY: an open list.
-        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        // SAFETY: an open list and live resources.
+        unsafe {
+            if ran_copy_shader {
+                l4.ResourceBarrier(&[uav_barrier_on(&resource), uav_barrier_on(&ready.copies._pool)]);
+            } else {
+                l4.ResourceBarrier(&[uav_barrier_on(&resource)]);
+            }
+        }
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -3274,8 +3297,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 let own = m
                     .get(&job.dest)
                     .filter(|s| s.gpu == gpu)
-                    .and_then(|s| s.range.clone())
-                    .filter(|r| r.len >= len);
+                    .and_then(|s| s.range.as_ref().filter(|r| Arc::strong_count(r) == 1 && r.len >= len).cloned());
                 let range = if triangles == 0 {
                     None
                 } else if let Some(own) = own {

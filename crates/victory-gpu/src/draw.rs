@@ -419,6 +419,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Single dynamic slots and views made for byte-addressed records in
+    /// [`State::view_entry`], keyed by `(heap_key, i, generation)`.
+    byte_views: crate::host::FastMap<(usize, u32, u32), (u32, crate::descriptor::View)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -820,6 +823,7 @@ impl State {
         self.persistent.iter_mut().for_each(|b| b.made = false);
         self.singles.1.clear();
         self.list_views.clear();
+        self.byte_views.clear();
         self.tables_gone = true;
     }
 }
@@ -2070,6 +2074,7 @@ impl State {
             lent: _,
             singles,
             list_views,
+            byte_views,
             tables_gone,
             upload_blocks,
             part,
@@ -2134,6 +2139,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        byte_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -6226,7 +6232,14 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
-        let Some(view) = crate::descriptor::view(handle) else {
+        let Some((i, generation)) = crate::descriptor::view_key(handle) else {
+            return Some(host.title_null());
+        };
+        if let Some((index, view)) = self.byte_views.get(&(heap_key, i, generation)) {
+            readable(list, kind, view, None);
+            return Some(*index);
+        }
+        let Some(view) = crate::descriptor::view_at(i, generation) else {
             return Some(host.title_null());
         };
         let index = self.single(heap_key, host)?;
@@ -6234,6 +6247,7 @@ impl State {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, &view, None);
+        self.byte_views.insert((heap_key, i, generation), (index, view));
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         Some(index)
     }

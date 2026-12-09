@@ -242,56 +242,139 @@ struct CoalescedCopy {
 /// adjacent contiguous source/dest slices coalesced. Because all slices target
 /// non-overlapping destination bytes, the whole batch can execute in a single
 /// copy command list without copy-queue splits.
+/// Resolves overlapping copy ranges per destination buffer (`to`) in software
+/// so later copies win for every byte, returning sorted disjoint slices with
+/// adjacent contiguous source/dest slices coalesced. Because all slices target
+/// non-overlapping destination bytes, the whole batch can execute in a single
+/// copy command list without copy-queue splits.
+#[cfg(test)]
 fn coalesce_ranges(copies: &[(usize, usize, u64, u64, u64)]) -> Vec<CoalescedCopy> {
-    use std::collections::BTreeMap;
-    let mut by_to: BTreeMap<usize, BTreeMap<u64, (u64, usize, u64)>> = BTreeMap::new();
-    for (idx, &(to, _, offset, at, len)) in copies.iter().enumerate().rev() {
-        if len == 0 {
-            continue;
-        }
-        let end = at + len;
-        let map = by_to.entry(to).or_default();
-        let mut cur = at;
-        if let Some((_, &(prev_end, _, _))) = map.range(..at).next_back()
-            && prev_end > cur
-        {
-            cur = prev_end;
-        }
-        let mut add: Vec<(u64, u64, u64)> = Vec::new();
-        for (&s, &(e, _, _)) in map.range(at..end) {
-            if s > cur {
-                add.push((cur, s, offset + (cur - at)));
-            }
-            if e > cur {
-                cur = e;
-            }
-            if cur >= end {
-                break;
-            }
-        }
-        if cur < end {
-            add.push((cur, end, offset + (cur - at)));
-        }
-        for (gs, ge, goff) in add {
-            map.insert(gs, (ge, idx, goff));
+    coalesce_ranges_by(copies, |&c| c)
+}
+
+/// Sweep-line implementation of [`coalesce_ranges`] parameterized over the copy
+/// descriptor slice so callers do not allocate an intermediate raw tuple vector.
+fn coalesce_ranges_by<T>(copies: &[T], mut unpack: impl FnMut(&T) -> (usize, usize, u64, u64, u64)) -> Vec<CoalescedCopy> {
+    use std::collections::BinaryHeap;
+
+    #[derive(Clone, Copy)]
+    struct Item {
+        to: usize,
+        from: usize,
+        offset: u64,
+        at: u64,
+        end: u64,
+        idx: usize,
+    }
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    struct Active {
+        idx: usize,
+        from: usize,
+        offset: u64,
+        at: u64,
+        end: u64,
+    }
+
+    impl Ord for Active {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.idx.cmp(&other.idx)
         }
     }
-    let mut out: Vec<CoalescedCopy> = Vec::with_capacity(copies.len());
-    for (to, map) in by_to {
-        for (at, (end, idx, offset)) in map {
-            let len = end - at;
-            let from = copies[idx].1;
-            if let Some(prev) = out.last_mut()
-                && copies[prev.idx].0 == to
-                && copies[prev.idx].1 == from
-                && prev.at + prev.len == at
-                && prev.offset + prev.len == offset
-            {
-                prev.len += len;
-                continue;
-            }
-            out.push(CoalescedCopy { idx, at, offset, len });
+
+    impl PartialOrd for Active {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
         }
+    }
+
+    let mut items: Vec<Item> = Vec::with_capacity(copies.len());
+    for (idx, copy) in copies.iter().enumerate() {
+        let (to, from, offset, at, len) = unpack(copy);
+        if len != 0 {
+            items.push(Item { to, from, offset, at, end: at + len, idx });
+        }
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    items.sort_unstable_by(|a, b| {
+        a.to.cmp(&b.to)
+            .then_with(|| a.at.cmp(&b.at))
+            .then_with(|| b.idx.cmp(&a.idx))
+    });
+
+    let mut out: Vec<CoalescedCopy> = Vec::with_capacity(items.len());
+    let mut heap: BinaryHeap<Active> = BinaryHeap::new();
+    let mut push_slice = |out: &mut Vec<CoalescedCopy>, to: usize, idx: usize, from: usize, at: u64, offset: u64, len: u64| {
+        if let Some(prev) = out.last_mut()
+            && unpack(&copies[prev.idx]).0 == to
+            && unpack(&copies[prev.idx]).1 == from
+            && prev.at + prev.len == at
+            && prev.offset + prev.len == offset
+        {
+            prev.len += len;
+            return;
+        }
+        out.push(CoalescedCopy { idx, at, offset, len });
+    };
+
+    let mut g = 0;
+    while g < items.len() {
+        let to = items[g].to;
+        let mut g_end = g + 1;
+        while g_end < items.len() && items[g_end].to == to {
+            g_end += 1;
+        }
+        let group = &items[g..g_end];
+        if group.len() == 1 {
+            let it = group[0];
+            push_slice(&mut out, to, it.idx, it.from, it.at, it.offset, it.end - it.at);
+            g = g_end;
+            continue;
+        }
+        heap.clear();
+        let mut p = 0;
+        let mut x = 0;
+        while p < group.len() || !heap.is_empty() {
+            while let Some(top) = heap.peek() {
+                if top.end <= x {
+                    heap.pop();
+                } else {
+                    break;
+                }
+            }
+            if heap.is_empty() {
+                if p >= group.len() {
+                    break;
+                }
+                x = group[p].at;
+            }
+            while p < group.len() && group[p].at == x {
+                let it = group[p];
+                heap.push(Active {
+                    idx: it.idx,
+                    from: it.from,
+                    offset: it.offset,
+                    at: it.at,
+                    end: it.end,
+                });
+                p += 1;
+            }
+            let Some(&top) = heap.peek() else {
+                continue;
+            };
+            let next_x = if p < group.len() {
+                top.end.min(group[p].at)
+            } else {
+                top.end
+            };
+            let len = next_x - x;
+            let offset = top.offset + (x - top.at);
+            push_slice(&mut out, to, top.idx, top.from, x, offset, len);
+            x = next_x;
+        }
+        g = g_end;
     }
     out
 }
@@ -6218,11 +6301,34 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        let raw: Vec<(usize, usize, u64, u64, u64)> = copies
-            .iter()
-            .map(|c| (c.to.as_raw() as usize, c.from.as_raw() as usize, c.offset, c.at, c.len))
-            .collect();
-        let slices = coalesce_ranges(&raw);
+        let slices = coalesce_ranges_by(copies, |c| (c.to.as_raw() as usize, c.from.as_raw() as usize, c.offset, c.at, c.len));
+        self.copy_send_slices(number, &slices, |idx| (copies[idx].class, &copies[idx].to, &copies[idx].from));
+    }
+
+    /// Variant of [`Host::copy_send`] for a single destination resource (`to`)
+    /// and borrowed source upload buffers, avoiding per-entry COM AddRef/Release.
+    pub(crate) fn copy_send_same(
+        &self,
+        number: u64,
+        class: CopyClass,
+        to: &ID3D12Resource,
+        copies: &[(&ID3D12Resource, u64, u64, u64)],
+    ) {
+        let _zone = victory_tracy::zone!("copy_send");
+        if copies.is_empty() {
+            return;
+        }
+        let to_raw = to.as_raw() as usize;
+        let slices = coalesce_ranges_by(copies, |&(from, offset, at, len)| (to_raw, from.as_raw() as usize, offset, at, len));
+        self.copy_send_slices(number, &slices, |idx| (class, to, copies[idx].0));
+    }
+
+    fn copy_send_slices<'a>(
+        &self,
+        number: u64,
+        slices: &[CoalescedCopy],
+        mut get: impl FnMut(usize) -> (CopyClass, &'a ID3D12Resource, &'a ID3D12Resource),
+    ) {
         if slices.is_empty() {
             return;
         }
@@ -6233,9 +6339,9 @@ impl Host {
         // caller keeps them until this one has).
         let cast: windows::core::Result<ID3D12CommandList> = unsafe {
             (|| -> windows::core::Result<ID3D12CommandList> {
-                for slice in &slices {
-                    let copy = &copies[slice.idx];
-                    list.CopyBufferRegion(&copy.to, slice.at, &copy.from, slice.offset, slice.len);
+                for slice in slices {
+                    let (_, to, from) = get(slice.idx);
+                    list.CopyBufferRegion(to, slice.at, from, slice.offset, slice.len);
                 }
                 list.Close()?;
                 list.cast()
@@ -6252,8 +6358,8 @@ impl Host {
             });
         }
         keep_copy(number, (lease, list));
-        for slice in &slices {
-            let class = copies[slice.idx].class as usize;
+        for slice in slices {
+            let class = get(slice.idx).0 as usize;
             COPY_COUNTS[2 * class].fetch_add(1, Ordering::Relaxed);
             COPY_COUNTS[2 * class + 1].fetch_add(slice.len, Ordering::Relaxed);
         }

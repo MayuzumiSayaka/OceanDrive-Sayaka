@@ -223,9 +223,8 @@ struct Heap {
 /// Maximum announcement size buffered into cached RAM for coalescing before
 /// upload staging (`heapfeed` small-write coalescer).
 const SMALL_MAX: usize = 4096;
-/// Default maximum byte gap between two small fed-heap writes that may be
-/// bridged (from CPU title memory, only when outside `cards_own`) into a single
-/// sequential staging write and `CopyBufferRegion`.
+/// Default maximum byte gap between two small fed-heap writes tested in unit tests.
+#[cfg(test)]
 const COALESCE_GAP: u64 = 512;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
@@ -680,20 +679,10 @@ impl Feed {
             return Ok(());
         };
         let heap_start = heap.start;
-        let check_active = {
-            #[cfg(feature = "diagnostics")]
-            {
-                self.model.is_some()
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                false
-            }
-        };
-        // Keep gap bridging disabled while `cards_own` is empty (before the first
-        // frame-heap flip registers GPU-written heaps 4 & 5) or when VICTORY_HEAP_CHECK=1
-        // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
+        // Coalescing only merges contiguous/overlapping announced writes so unannounced or
+        // next-frame CPU title memory in gaps is never uploaded or allowed to clobber
+        // earlier large snapshots.
+        let max_gap = 0;
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -835,11 +824,11 @@ impl Feed {
             }
             return Ok(());
         }
-        // Preserve strict chronological ordering only when the direct large
-        // write overlaps or lies within a bridgeable gap of buffered writes.
+        // Preserve strict chronological ordering whenever the direct large
+        // write overlaps buffered writes.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
+        let pad = 0;
         if !self.pending_small.is_empty()
             && pending_conflicts(
                 &self.pending_small,

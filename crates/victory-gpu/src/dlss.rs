@@ -71,7 +71,7 @@ const DEFAULT: u32 = u32::MAX;
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -278,7 +278,7 @@ pub(crate) fn hud_info() -> (&'static str, f32, Option<([u32; 2], [u32; 2])>) {
         DLSS => "DLSS",
         FSR => "FSR",
         _ if crate::sharpen::strength() > 0.0 => "NIS",
-        _ => "Native",
+        _ => "Game TAAU",
     };
     (kind, scale, sizes)
 }

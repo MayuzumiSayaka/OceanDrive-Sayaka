@@ -227,7 +227,7 @@ fn ours(target: Target, value: Option<f64>) {
             victory_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => victory_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => victory_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => victory_gpu::dlss::ask_scale(value.unwrap_or(1.0)),
         Target::Sharpening => victory_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => victory_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => victory_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),

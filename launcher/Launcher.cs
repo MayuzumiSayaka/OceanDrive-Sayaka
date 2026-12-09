@@ -2816,6 +2816,12 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.23",
+                    "Native 1.0x Default Upscaler Scale & HUD Labeling",
+                    "- Changed the default upscaler render scale from 0.5x (540p at 1080p) to 1.0x (native/DLAA).\n" +
+                    "- Renamed the fallback console TAAU HUD label from \"Native\" / \"Native TAAU\" to \"Game TAAU\" to distinguish it from 1:1 native rendering."
+                },
+                new string[] {
                     "v0.9.22",
                     "Changelog Backfill for Recent Releases",
                     "- Backfilled launcher changelog entries for v0.9.18 through v0.9.21.\n" +

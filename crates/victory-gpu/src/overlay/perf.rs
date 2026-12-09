@@ -583,7 +583,7 @@ mod sampler {
             let out_h = (out_packed & 0xFFFF_FFFF) as u32;
             let (up_kind, up_scale, sizes) = crate::dlss::hud_info();
             let res_str = match (out_w > 0 && out_h > 0, sizes) {
-                (true, Some((ren, _))) if up_kind != "Native" && (ren[0] != out_w || ren[1] != out_h) => {
+                (true, Some((ren, _))) if up_kind != "Game TAAU" && (ren[0] != out_w || ren[1] != out_h) => {
                     format!("{}x{} -> {}x{}", ren[0], ren[1], out_w, out_h)
                 }
                 (true, _) => format!("{out_w}x{out_h}"),
@@ -593,14 +593,14 @@ mod sampler {
             };
             rows.push(line("Resolution", res_str, Tone::Text));
 
-            let up_str = if up_kind == "Native" {
-                "Native TAAU".to_owned()
+            let up_str = if up_kind == "Game TAAU" {
+                "Game TAAU".to_owned()
             } else if up_scale > 0.0 && up_scale <= 1.01 {
                 format!("{up_kind} ({:.0}%)", up_scale * 100.0)
             } else {
                 up_kind.to_owned()
             };
-            let up_tone = if up_kind == "Native" { Tone::Text } else { Tone::Value };
+            let up_tone = if up_kind == "Game TAAU" { Tone::Text } else { Tone::Value };
             rows.push(line("Upscaler", up_str, up_tone));
 
             let reflex = crate::reflex::hud_label();

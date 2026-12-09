@@ -4987,7 +4987,42 @@ impl State {
             use crate::descriptor::host::drawstat;
             drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
         };
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
+            let roots = self.roots_ref(compute);
+            for u in used {
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let (heap, host) = match cached {
+                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
+                    _ => {
+                        let Some(h) = self.heap_of(table) else { continue };
+                        if !h.samplers() {
+                            continue;
+                        }
+                        let Some(hh) = h.host() else { continue };
+                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
+                            cached = Some((self.heaps[1], h, hh));
+                        }
+                        (h, hh)
+                    }
+                };
+                if !heap.samplers() {
+                    continue;
+                }
+                let Some(index) = heap.index(handle) else { continue };
+                if index < host.count() {
+                    host.mirror_sampler_fast(index, handle);
+                }
+            }
+            let _ = list;
+            return;
+        }
         // (The plan's entries read through tables.)
+        #[cfg(feature = "diagnostics")]
         for u in used {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                 continue;
@@ -5040,7 +5075,7 @@ impl State {
         Some(TableCtx { heap, host, heap_key, staged_here, now })
     }
 
-    fn direct_tables_enabled() -> bool {
+    pub(crate) fn direct_tables_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
             !std::env::var("VICTORY_DIRECT_TABLES").ok().is_some_and(|v| {
@@ -6102,7 +6137,7 @@ impl State {
                             }
                         }
                     }
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    let texture = taken.is_texture();
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())

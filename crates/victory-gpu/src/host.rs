@@ -22,6 +22,7 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
+mod sweepfree;
 pub(crate) mod sendprep;
 
 /// Resource states without the console's own bits (compression hints from
@@ -42,24 +43,173 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 /// as many as a list binds at once.
 const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 
-/// A thread's own host target views ([`Host::rtv`], [`Host::dsv`]):
-/// [`TARGET_SLOTS`] render target slots and one depth slot, in heaps made
-/// at the thread's first view. A view lives only until the command that
-/// names it is recorded (`OMSetRenderTargets` or a `Clear*View`: D3D12
-/// copies the descriptors at that call), and only the thread that owns a
-/// slot writes it, so no other thread's view can take its place between
-/// the making and the recording. Every caller records before it makes
-/// another view at the same slot: the targets of a draw take one slot each,
-/// by their place; a clear and a layer pass make one view and record it at
-/// once. The heaps are released when the thread ends; the host device,
-/// static, outlives them.
+/// Cached CPU descriptor slots per recording thread for RTVs and DSVs.
+/// Sized well above `TARGET_SLOTS` (8) so hot frame targets stay resident and
+/// an 8-MRT draw can never evict an earlier RTV from the same `OMSetRenderTargets`.
+const RTV_CACHE_SLOTS: usize = 64;
+const DSV_CACHE_SLOTS: usize = 32;
+/// Minimum age (in calls) before a cached slot may be evicted: strictly above
+/// `TARGET_SLOTS` so even a wrapped ring or mid-draw epoch invalidation cannot
+/// overwrite a handle already returned for the current `OMSetRenderTargets`.
+const RTV_PIN_WINDOW: u64 = 16;
+const DSV_PIN_WINDOW: u64 = 4;
+
+/// Monotonic invalidation epoch for per-thread [`TargetViews`] caches.
+/// Incremented whenever any host texture (`HostTexture::drop`), retired resource
+/// batch (`bury`), or swap-chain back buffer (`ResizeBuffers`) is released so a
+/// reused COM pointer can never match a stale cached descriptor.
+static TARGET_VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn invalidate_target_views() {
+    TARGET_VIEW_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+type RtvKey = (usize, Option<[u32; 6]>);
+type DsvKey = (usize, Option<[u32; 6]>);
+
+/// Deterministic key for a `D3D12_RENDER_TARGET_VIEW_DESC`, reading only the
+/// active union member for its `ViewDimension` (zero uninitialized padding).
+fn rtv_desc_key(d: &D3D12_RENDER_TARGET_VIEW_DESC) -> Option<[u32; 6]> {
+    let fmt = d.Format.0 as u32;
+    let dim = d.ViewDimension.0 as u32;
+    // SAFETY: reading only the union field matching `d.ViewDimension`.
+    unsafe {
+        Some(match d.ViewDimension {
+            D3D12_RTV_DIMENSION_BUFFER => {
+                let b = d.Anonymous.Buffer;
+                [fmt, dim, b.FirstElement as u32, (b.FirstElement >> 32) as u32, b.NumElements, 0]
+            }
+            D3D12_RTV_DIMENSION_TEXTURE1D => [fmt, dim, d.Anonymous.Texture1D.MipSlice, 0, 0, 0],
+            D3D12_RTV_DIMENSION_TEXTURE1DARRAY => {
+                let t = d.Anonymous.Texture1DArray;
+                [fmt, dim, t.MipSlice, t.FirstArraySlice, t.ArraySize, 0]
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2D => {
+                let t = d.Anonymous.Texture2D;
+                [fmt, dim, t.MipSlice, t.PlaneSlice, 0, 0]
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
+                let t = d.Anonymous.Texture2DArray;
+                [fmt, dim, t.MipSlice, t.FirstArraySlice, t.ArraySize, t.PlaneSlice]
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2DMS => [fmt, dim, 0, 0, 0, 0],
+            D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => {
+                let t = d.Anonymous.Texture2DMSArray;
+                [fmt, dim, t.FirstArraySlice, t.ArraySize, 0, 0]
+            }
+            D3D12_RTV_DIMENSION_TEXTURE3D => {
+                let t = d.Anonymous.Texture3D;
+                [fmt, dim, t.MipSlice, t.FirstWSlice, t.WSize, 0]
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Deterministic key for a `D3D12_DEPTH_STENCIL_VIEW_DESC`, reading only the
+/// active union member for its `ViewDimension`.
+fn dsv_desc_key(d: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> Option<[u32; 6]> {
+    let fmt = d.Format.0 as u32;
+    let dim = d.ViewDimension.0 as u32;
+    let flags = d.Flags.0 as u32;
+    // SAFETY: reading only the union field matching `d.ViewDimension`.
+    unsafe {
+        Some(match d.ViewDimension {
+            D3D12_DSV_DIMENSION_TEXTURE1D => [fmt, dim, flags, d.Anonymous.Texture1D.MipSlice, 0, 0],
+            D3D12_DSV_DIMENSION_TEXTURE1DARRAY => {
+                let t = d.Anonymous.Texture1DArray;
+                [fmt, dim, flags, t.MipSlice, t.FirstArraySlice, t.ArraySize]
+            }
+            D3D12_DSV_DIMENSION_TEXTURE2D => [fmt, dim, flags, d.Anonymous.Texture2D.MipSlice, 0, 0],
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+                let t = d.Anonymous.Texture2DArray;
+                [fmt, dim, flags, t.MipSlice, t.FirstArraySlice, t.ArraySize]
+            }
+            D3D12_DSV_DIMENSION_TEXTURE2DMS => [fmt, dim, flags, 0, 0, 0],
+            D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => {
+                let t = d.Anonymous.Texture2DMSArray;
+                [fmt, dim, flags, t.FirstArraySlice, t.ArraySize, 0]
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Fixed-capacity CLOCK-pinned descriptor-slot cache.
+///
+/// Stores only plain-data keys (never `ID3D12Resource` COM references, so zero
+/// VRAM retention). `next` and `last_used` are preserved across `clear()` so a
+/// concurrent epoch invalidation mid-draw can never overwrite a slot already
+/// returned to the caller for the same `OMSetRenderTargets` call.
+struct ViewSlotCache<K: Copy + Eq + std::hash::Hash, const N: usize, const PIN: u64> {
+    map: FastMap<K, usize>,
+    keys: [Option<K>; N],
+    last_used: [u64; N],
+    next: usize,
+    tick: u64,
+}
+
+impl<K: Copy + Eq + std::hash::Hash, const N: usize, const PIN: u64> ViewSlotCache<K, N, PIN> {
+    fn new() -> Self {
+        Self {
+            map: FastMap::default(),
+            keys: [None; N],
+            last_used: [0; N],
+            next: 0,
+            tick: PIN,
+        }
+    }
+
+    /// Invalidates all cached key mappings without resetting `next` or `last_used`
+    /// so handles returned within the last `PIN` calls remain untouched.
+    fn clear(&mut self) {
+        self.map.clear();
+        self.keys.fill(None);
+    }
+
+    /// Returns `(slot, hit)`. On miss (`hit == false`), reserves a slot not used
+    /// within the last `PIN` calls and binds `key` to it for the caller to fill.
+    fn lookup_or_alloc(&mut self, key: K) -> (usize, bool) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(&slot) = self.map.get(&key) {
+            self.last_used[slot] = self.tick;
+            return (slot, true);
+        }
+        let mut slot = self.next;
+        for _ in 0..N {
+            if self.tick.wrapping_sub(self.last_used[slot]) >= PIN {
+                break;
+            }
+            slot = (slot + 1) % N;
+        }
+        if let Some(old) = self.keys[slot].replace(key) {
+            self.map.remove(&old);
+        }
+        self.map.insert(key, slot);
+        self.last_used[slot] = self.tick;
+        self.next = (slot + 1) % N;
+        (slot, false)
+    }
+}
+
+/// A thread's own host target view heaps ([`Host::rtv`], [`Host::dsv`]):
+/// cached CPU-only RTV/DSV descriptor heaps (plus uncached fallback scratch
+/// slots at the end of each heap for unknown view dimensions), with heap start
+/// handles queried once at thread initialization. The heaps are released when
+/// the thread ends; the host device, static, outlives them.
 struct TargetViews {
-    rtvs: ID3D12DescriptorHeap,
-    dsvs: ID3D12DescriptorHeap,
+    _rtvs: ID3D12DescriptorHeap,
+    _dsvs: ID3D12DescriptorHeap,
+    rtv_start: usize,
+    dsv_start: usize,
+    epoch: u64,
+    rtv_cache: ViewSlotCache<RtvKey, RTV_CACHE_SLOTS, RTV_PIN_WINDOW>,
+    dsv_cache: ViewSlotCache<DsvKey, DSV_CACHE_SLOTS, DSV_PIN_WINDOW>,
 }
 
 thread_local! {
-    static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
+    static TARGET_VIEWS: std::cell::RefCell<Option<TargetViews>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) struct Host {
@@ -107,9 +257,10 @@ pub(crate) struct Host {
     tiles_waited: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
-    /// The size of a render target descriptor, for the slots of the
-    /// threads' own view heaps ([`TargetViews`]; the depth heap has one).
+    /// The sizes of render target and depth-stencil descriptors, for the slots
+    /// of the threads' own view heaps ([`TargetViews`]).
     rtv_size: u32,
+    dsv_size: u32,
     /// With `VICTORY_D3D12_DEBUG` set: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
@@ -523,6 +674,9 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    let finished = finished();
+    crate::shadow::trim_uploads(finished, now);
+    crate::heapfeed::trim_uploads(finished, now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -803,21 +957,32 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
+    let Some(object) = sweepfree::capture(object) else { return };
+    let started = started();
+    if started > finished() {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        // The last flight can finish between the first check and the lock.
+        // Its bury pass either sees this entry or already published FINISHED.
+        if started > finished() {
+            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            retired.push((started, Retired(Box::new(object))));
+            return;
+        }
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+    RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+    if crate::renderopt::release_held()
+        && std::any::TypeId::of::<T>() == std::any::TypeId::of::<ID3D12Resource>()
+    {
+        drop_retired([Retired(Box::new(object))]);
+    } else {
+        invalidate_target_views();
+        drop(object);
+    }
 }
 
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
+    sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -829,7 +994,21 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    drop(done);
+    drop_retired(done.into_iter().map(|(_, object)| object));
+}
+
+/// Called after the submission tags for these objects have completed.
+fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
+    let mut objects = objects.into_iter().peekable();
+    if objects.peek().is_none() {
+        return;
+    }
+    invalidate_target_views();
+    if crate::renderopt::release_held() {
+        crate::renderopt::reap(objects.filter_map(|object| object.0.downcast::<ID3D12Resource>().ok().map(|r| *r)));
+    } else {
+        objects.for_each(drop);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1563,6 +1742,7 @@ fn create() -> windows::core::Result<Host> {
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -1614,6 +1794,8 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host device: D3D12 device made");
+        // Before anything else has a static sampler.
+        crate::pipeline::samplers::prime(&device);
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -1633,6 +1815,7 @@ fn create() -> windows::core::Result<Host> {
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
+            dsv_size,
             messages,
             presenter: Mutex::new(None),
             adapter,
@@ -6514,7 +6697,7 @@ impl Host {
             }
         }
         for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
     }
 
@@ -8667,7 +8850,9 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if sweepfree::enabled() {
+            sweepfree::sweep();
+        } else if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
@@ -9385,11 +9570,13 @@ impl Host {
         first_error
     }
 
-    /// This thread's own view heaps ([`TargetViews`]): the start of each,
-    /// render target and depth.
-    fn target_views(&self) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE) {
-        TARGET_VIEWS.with(|views| {
-            let views = views.get_or_init(|| {
+    /// Runs `f` with this thread's lazily created [`TargetViews`], clearing the
+    /// descriptor caches if [`TARGET_VIEW_EPOCH`] has advanced since last use.
+    #[inline]
+    fn with_target_views<R>(&self, f: impl FnOnce(&mut TargetViews) -> R) -> R {
+        TARGET_VIEWS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let views = slot.get_or_insert_with(|| {
                 let heap = |kind, count| {
                     // SAFETY: a plain creation on our device.
                     unsafe {
@@ -9401,20 +9588,39 @@ impl Host {
                     }
                     .unwrap_or_else(|e| fail(format_args!("no heap for a thread's target views ({e})")))
                 };
+                let rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, RTV_CACHE_SLOTS as u32 + TARGET_SLOTS);
+                let dsvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, DSV_CACHE_SLOTS as u32 + 1);
+                // SAFETY: plain queries of live heaps; start handles never change.
+                let (rtv_start, dsv_start) = unsafe {
+                    (
+                        rtvs.GetCPUDescriptorHandleForHeapStart().ptr,
+                        dsvs.GetCPUDescriptorHandleForHeapStart().ptr,
+                    )
+                };
                 TargetViews {
-                    rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
-                    dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
+                    _rtvs: rtvs,
+                    _dsvs: dsvs,
+                    rtv_start,
+                    dsv_start,
+                    epoch: TARGET_VIEW_EPOCH.load(Ordering::Acquire),
+                    rtv_cache: ViewSlotCache::new(),
+                    dsv_cache: ViewSlotCache::new(),
                 }
             });
-            // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            let current = TARGET_VIEW_EPOCH.load(Ordering::Acquire);
+            if views.epoch != current {
+                views.rtv_cache.clear();
+                views.dsv_cache.clear();
+                views.epoch = current;
+            }
+            f(views)
         })
     }
 
-    /// A host render target view of `resource` in this thread's render
-    /// target slot `slot` (below [`TARGET_SLOTS`]), valid until it is
-    /// recorded or this thread makes another view at that slot
-    /// ([`TargetViews`]).
+    /// A host render target view of `resource` in this thread's cached render
+    /// target heap ([`TargetViews`]), valid across draws until invalidated or
+    /// evicted (and pinned for at least [`RTV_PIN_WINDOW`] calls so simultaneous
+    /// targets of a draw never collide).
     pub(crate) fn rtv(
         &self,
         slot: u32,
@@ -9422,52 +9628,80 @@ impl Host {
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         debug_assert!(slot < TARGET_SLOTS, "render target slot {slot}");
-        // (A list binds no more targets than there are slots.)
-        let slot = slot % TARGET_SLOTS;
-        // A view of a mip or slice the host texture does not have is a
-        // typed null view instead (`descriptor::host::in_texture`: a render
-        // target view's description is laid out as an unordered access
-        // view's): the host would draw into memory that is not the
-        // texture's.
-        let resource = match (resource, desc) {
-            (Some(texture), Some(d))
-                if !crate::descriptor::host::in_texture(
-                    texture,
-                    &crate::descriptor::host::view_words(d),
-                    2,
-                    true,
-                ) =>
-            {
-                None
-            }
-            _ => resource,
+        let raw = resource.map_or(0usize, |r| r.as_raw() as usize);
+        let desc_key = match desc {
+            None => Some(None),
+            Some(d) => rtv_desc_key(d).map(Some),
         };
-        // SAFETY: a slot of this thread's heap and a live resource, or none
-        // with a description (a typed null view).
-        unsafe {
-            let mut handle = self.target_views().0;
-            handle.ptr += (slot * self.rtv_size) as usize;
-            self.device
-                .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
+        self.with_target_views(|views| {
+            let (index, hit) = match desc_key {
+                Some(dk) => views.rtv_cache.lookup_or_alloc((raw, dk)),
+                None => (RTV_CACHE_SLOTS + (slot % TARGET_SLOTS) as usize, false),
+            };
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: views.rtv_start + index * self.rtv_size as usize,
+            };
+            if hit {
+                return handle;
+            }
+            // A view of a mip or slice the host texture does not have is a
+            // typed null view instead (`descriptor::host::in_texture`: a render
+            // target view's description is laid out as an unordered access
+            // view's): the host would draw into memory that is not the
+            // texture's.
+            let resource = match (resource, desc) {
+                (Some(texture), Some(d))
+                    if !crate::descriptor::host::in_texture(
+                        texture,
+                        &crate::descriptor::host::view_words(d),
+                        2,
+                        true,
+                    ) =>
+                {
+                    None
+                }
+                _ => resource,
+            };
+            // SAFETY: a slot of this thread's heap and a live resource, or none
+            // with a description (a typed null view).
+            unsafe {
+                self.device
+                    .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
+            }
             handle
-        }
+        })
     }
 
-    /// A host depth view of `resource` in this thread's depth slot, valid
-    /// until it is recorded or this thread makes another depth view
+    /// A host depth view of `resource` in this thread's cached depth heap
     /// ([`TargetViews`]).
     pub(crate) fn dsv(
         &self,
         resource: &ID3D12Resource,
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        // SAFETY: this thread's depth slot and a live resource.
-        unsafe {
-            let handle = self.target_views().1;
-            self.device
-                .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
+        let raw = resource.as_raw() as usize;
+        let desc_key = match desc {
+            None => Some(None),
+            Some(d) => dsv_desc_key(d).map(Some),
+        };
+        self.with_target_views(|views| {
+            let (index, hit) = match desc_key {
+                Some(dk) => views.dsv_cache.lookup_or_alloc((raw, dk)),
+                None => (DSV_CACHE_SLOTS, false),
+            };
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: views.dsv_start + index * self.dsv_size as usize,
+            };
+            if hit {
+                return handle;
+            }
+            // SAFETY: a slot of this thread's depth heap and a live resource.
+            unsafe {
+                self.device
+                    .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
+            }
             handle
-        }
+        })
     }
 }
 
@@ -12562,6 +12796,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Advance the target-view epoch strictly before `ResizeBuffers`
+            // releases the old back buffers (`self.presenter` is locked).
+            invalidate_target_views();
             crate::dlssfg::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -13212,6 +13449,63 @@ impl Host {
         }
     }
 
+    /// Title memory synchronized with enhanced barriers. Creating the buffer
+    /// with an initial layout keeps copies and shader accesses in the same
+    /// barrier model, including when a copy destination becomes a source in
+    /// one ExecuteCommandLists scope.
+    pub(crate) fn owned_title_buffer(
+        &self,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+    ) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain buffer, with a live heap for a placed allocation.
+        let made = unsafe {
+            if let Some((heap, offset)) = placement {
+                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+            } else {
+                crate::made::at("card buffer", size);
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                device.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut buffer,
+                ).map(|()| {
+                    if let Some(buffer) = &buffer {
+                        crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                        note_buffer("unordered access", buffer, size);
+                    }
+                })
+            }
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                None
+            }
+        }
+    }
+
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
     /// 64 KiB) placed over the whole of a heap of its own in the card's
     /// memory, with the heap: the buffer's bytes are the heap's, so a
@@ -13566,5 +13860,104 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod target_views_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    use super::{
+        RTV_CACHE_SLOTS, RTV_PIN_WINDOW, ViewSlotCache, dsv_desc_key, rtv_desc_key,
+    };
+
+    #[test]
+    fn view_slot_cache_hits_and_reuses_slots() {
+        let mut cache: ViewSlotCache<u32, 8, 4> = ViewSlotCache::new();
+        let (s1, hit1) = cache.lookup_or_alloc(10);
+        assert!(!hit1);
+        let (s2, hit2) = cache.lookup_or_alloc(20);
+        assert!(!hit2);
+        assert_ne!(s1, s2);
+
+        let (s1_again, hit1_again) = cache.lookup_or_alloc(10);
+        assert!(hit1_again);
+        assert_eq!(s1_again, s1);
+    }
+
+    #[test]
+    fn view_slot_cache_never_evicts_recently_hit_slot_within_same_draw_batch() {
+        let mut cache: ViewSlotCache<u32, RTV_CACHE_SLOTS, RTV_PIN_WINDOW> = ViewSlotCache::new();
+        for k in 0..RTV_CACHE_SLOTS as u32 {
+            let (slot, hit) = cache.lookup_or_alloc(k);
+            assert!(!hit);
+            assert_eq!(slot, k as usize);
+        }
+        let mut batch_slots = Vec::new();
+        let (s0, hit0) = cache.lookup_or_alloc(0);
+        assert!(hit0);
+        assert_eq!(s0, 0);
+        batch_slots.push(s0);
+        for extra in 1000..1007u32 {
+            let (s, hit) = cache.lookup_or_alloc(extra);
+            assert!(!hit);
+            assert!(!batch_slots.contains(&s), "batch slot {s} collided with earlier MRT handle {batch_slots:?}");
+            batch_slots.push(s);
+        }
+    }
+
+    #[test]
+    fn view_slot_cache_epoch_clear_preserves_recent_slot_pins() {
+        let mut cache: ViewSlotCache<u32, RTV_CACHE_SLOTS, RTV_PIN_WINDOW> = ViewSlotCache::new();
+        let mut batch_slots = Vec::new();
+        for i in 0..8u32 {
+            cache.clear();
+            let (s, hit) = cache.lookup_or_alloc(i);
+            assert!(!hit);
+            assert!(!batch_slots.contains(&s), "mid-draw epoch clear overwrote earlier MRT slot {s}");
+            batch_slots.push(s);
+        }
+    }
+
+    #[test]
+    fn rtv_and_dsv_desc_keys_ignore_union_tail_bytes_and_distinguish_fields() {
+        let mut rtv_a = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT(28),
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let mut rtv_b = rtv_a;
+        rtv_b.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV {
+            MipSlice: 1,
+            FirstArraySlice: 99,
+            ArraySize: 77,
+            PlaneSlice: 0,
+        };
+        rtv_a.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: 1, PlaneSlice: 0 };
+        rtv_b.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: 1, PlaneSlice: 0 };
+        assert_eq!(rtv_desc_key(&rtv_a), rtv_desc_key(&rtv_b));
+
+        rtv_b.Anonymous.Texture2D.MipSlice = 2;
+        assert_ne!(rtv_desc_key(&rtv_a), rtv_desc_key(&rtv_b));
+
+        let mut dsv_a = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT(40),
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut dsv_b = dsv_a;
+        dsv_b.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV {
+            MipSlice: 0,
+            FirstArraySlice: 55,
+            ArraySize: 12,
+        };
+        dsv_a.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: 0 };
+        dsv_b.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: 0 };
+        assert_eq!(dsv_desc_key(&dsv_a), dsv_desc_key(&dsv_b));
+
+        dsv_b.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        assert_ne!(dsv_desc_key(&dsv_a), dsv_desc_key(&dsv_b));
     }
 }

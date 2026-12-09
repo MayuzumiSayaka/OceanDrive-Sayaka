@@ -1,10 +1,10 @@
 // 48e74d16cbfa45e3, pixel (paired with vertex shader 25ebc92075b62822).
-// Exact native SM 6.6 HLSL replacement:
-// - Eliminates Wave64->32 WaveReadLaneFirst/IsHelperLane/WaveActive* waterfall loop and 128-iteration count_iteration discard;
-//   each pixel walks only its own tiled word range [word_min..word_max] and set bits via firstbitlow().
-// - Eliminates all legacy_mul (a == 0 || b == 0) select bloat and FMax/FMin NaN/zero select bloat.
-// - Hoists t252/t253 descriptor and RawView/CBView lookups once at earliest dominating scope and out of the light loop.
-// - Uses runtime heap constants: HEAP_VIEW_SLOT=606783u, VIEW_TITLE_LIMIT=606782u, NULL_SLOT=999999u, SHIFT_MASK=2097151u, MAX_BYTE=2147483584u.
+// Exact native SM 6.6 HLSL replacement optimized for Blackwell (RTX 5080):
+// - Scalarizes all draw-uniform table/CBV/raw loads and uniform handles via WaveReadLaneFirst (reducing VGPR pressure -> UR).
+// - Eliminates redundant object-table loads, duplicate luminance computations, and unused type-punning casts.
+// - Reorders light-loop culling and shadow checks before loading full light payloads or computing basis/roughness/LTC/MRP.
+// - Early-outs on zero light contribution (atten/shadow/cone/NdotL) before LTC and NonUniformResourceIndex texture samples.
+// - Restructures rect/capsule/spot/point light math and delays optional fields (fog, texture params) to narrow peak live ranges.
 
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 
@@ -21,69 +21,99 @@ static const uint HEAP_VIEW_SLOT   = 606783u;
 static const uint VIEW_TITLE_LIMIT = 606782u;
 static const uint NULL_SLOT        = 999999u;
 static const uint SHIFT_MASK       = 2097151u;
-static const uint MAX_BYTE         = 2147483584u;
 
 struct RawView {
     ByteAddressBuffer buf;
     uint base;
 };
 
-uint table_entry(uint tbl_base, uint byte_off) {
-    return table_lists.Load(tbl_base + (byte_off >> 3u));
+uint table_entry_u(uint tbl_base, uint byte_off) {
+    return WaveReadLaneFirst(table_lists.Load(tbl_base + (byte_off >> 3u)));
 }
 
-RawView make_cbv(uint word) {
+RawView make_cbv_u(uint tbl_base, uint byte_off) {
+    uint word = table_entry_u(tbl_base, byte_off);
     RawView v;
-    bool in_heap = (word >> 31u) != 0u;
-    v.buf = ResourceDescriptorHeap[in_heap ? HEAP_VIEW_SLOT : min(word, NULL_SLOT)];
-    v.base = in_heap ? (word << 4u) : 0u;
+    if ((word >> 31u) != 0u) {
+        v.buf = ResourceDescriptorHeap[HEAP_VIEW_SLOT];
+        v.base = word << 4u;
+    } else {
+        v.buf = ResourceDescriptorHeap[min(word, NULL_SLOT)];
+        v.base = 0u;
+    }
     return v;
 }
 
-RawView make_raw(uint word) {
+RawView make_raw_u(uint tbl_base, uint byte_off) {
+    uint word = table_entry_u(tbl_base, byte_off);
     RawView v;
-    bool in_heap = (word >> 31u) != 0u;
-    v.buf = ResourceDescriptorHeap[in_heap ? HEAP_VIEW_SLOT : min(word, NULL_SLOT)];
-    v.base = in_heap ? (word << 4u) : view_shifts.Load(min(word, SHIFT_MASK) << 2u);
+    if ((word >> 31u) != 0u) {
+        v.buf = ResourceDescriptorHeap[HEAP_VIEW_SLOT];
+        v.base = word << 4u;
+    } else {
+        v.buf = ResourceDescriptorHeap[min(word, NULL_SLOT)];
+        v.base = WaveReadLaneFirst(view_shifts.Load(min(word, SHIFT_MASK) << 2u));
+    }
     return v;
 }
 
-uint  cbv_load1(RawView v, uint off) { return v.buf.Load(v.base + off); }
-uint2 cbv_load2(RawView v, uint off) { return v.buf.Load2(v.base + off); }
-uint3 cbv_load3(RawView v, uint off) { return v.buf.Load3(v.base + off); }
-uint4 cbv_load4(RawView v, uint off) { return v.buf.Load4(v.base + off); }
+uint  u_load1(RawView v, uint off) { return WaveReadLaneFirst(v.buf.Load(v.base + off)); }
+uint2 u_load2(RawView v, uint off) { return WaveReadLaneFirst(v.buf.Load2(v.base + off)); }
+uint3 u_load3(RawView v, uint off) { return WaveReadLaneFirst(v.buf.Load3(v.base + off)); }
+uint4 u_load4(RawView v, uint off) { return WaveReadLaneFirst(v.buf.Load4(v.base + off)); }
 
-uint raw_addr(uint base, uint off) {
-    return base + off;
-}
+uint  raw_load1(RawView v, uint off) { return v.buf.Load(v.base + off); }
+uint2 raw_load2(RawView v, uint off) { return v.buf.Load2(v.base + off); }
+uint3 raw_load3(RawView v, uint off) { return v.buf.Load3(v.base + off); }
+uint4 raw_load4(RawView v, uint off) { return v.buf.Load4(v.base + off); }
 
-uint raw_addr_s(uint base, uint off) {
-    return base + off;
-}
+Texture1D<float4>   heap_tex1d_u(uint tbl_base, uint byte_off) { return ResourceDescriptorHeap[min(table_entry_u(tbl_base, byte_off), NULL_SLOT)]; }
+Texture2D<float4>   heap_tex2d_u(uint tbl_base, uint byte_off) { return ResourceDescriptorHeap[min(table_entry_u(tbl_base, byte_off), NULL_SLOT)]; }
+Texture3D<float4>   heap_tex3d_u(uint tbl_base, uint byte_off) { return ResourceDescriptorHeap[min(table_entry_u(tbl_base, byte_off), NULL_SLOT)]; }
+Texture2D<float4>   heap_tex2d_nu(uint idx)   { return ResourceDescriptorHeap[NonUniformResourceIndex(min(idx, VIEW_TITLE_LIMIT))]; }
+TextureCube<float4> heap_texcube_nu(uint idx) { return ResourceDescriptorHeap[NonUniformResourceIndex(min(idx, VIEW_TITLE_LIMIT))]; }
 
-uint  raw_load1(RawView v, uint off) { return v.buf.Load(raw_addr(v.base, off)); }
-uint2 raw_load2(RawView v, uint off) { return v.buf.Load2(raw_addr(v.base, off)); }
-uint3 raw_load3(RawView v, uint off) { return v.buf.Load3(raw_addr(v.base, off)); }
-uint4 raw_load4(RawView v, uint off) { return v.buf.Load4(raw_addr(v.base, off)); }
-
-uint  raw_load1_s(RawView v, uint off) { return v.buf.Load(raw_addr_s(v.base, off)); }
-uint2 raw_load2_s(RawView v, uint off) { return v.buf.Load2(raw_addr_s(v.base, off)); }
-uint3 raw_load3_s(RawView v, uint off) { return v.buf.Load3(raw_addr_s(v.base, off)); }
-uint4 raw_load4_s(RawView v, uint off) { return v.buf.Load4(raw_addr_s(v.base, off)); }
-
-Texture1D<float4>   heap_tex1d(uint word)      { Texture1D<float4>   r = ResourceDescriptorHeap[min(word, NULL_SLOT)]; return r; }
-Texture2D<float4>   heap_tex2d(uint word)      { Texture2D<float4>   r = ResourceDescriptorHeap[min(word, NULL_SLOT)]; return r; }
-Texture3D<float4>   heap_tex3d(uint word)      { Texture3D<float4>   r = ResourceDescriptorHeap[min(word, NULL_SLOT)]; return r; }
-Texture2D<float4>   heap_tex2d_nu(uint idx)    { Texture2D<float4>   r = ResourceDescriptorHeap[NonUniformResourceIndex(min(idx, VIEW_TITLE_LIMIT))]; return r; }
-TextureCube<float4> heap_texcube_nu(uint idx)  { TextureCube<float4> r = ResourceDescriptorHeap[NonUniformResourceIndex(min(idx, VIEW_TITLE_LIMIT))]; return r; }
-
-float max_zero(float x) { return x > 0.0f ? x : 0.0f; }
+float max_zero(float x) { return max(x, 0.0f); }
 float fix_inf_sign(float x) { return isinf(x) ? abs(x) : x; }
+
 float rect_edge_angle(float d) {
     float x = abs(d);
     float p = mad(mad(mad(mad(mad(-0.00436013239f, x, 0.0194674674f), x, -0.0451302677f), x, 0.087973088f), x, -0.214532927f), x, 1.57079637f);
     float sq = sqrt(1.0f - x);
     return (-0.0f > d) ? (p * sq) : mad(-p, sq, 3.14159274f);
+}
+
+float3 norm_cross(float3 a, float3 b) {
+    float3 c = cross(a, b);
+    return c * rsqrt(dot(c, c));
+}
+
+float ltc_sample(Texture2D<float4> tex, float ndotl, float r2_over_d2) {
+    float sq = sqrt(abs(ndotl));
+    float u = mad((0.0f > ndotl) ? -sq : sq, 0.5f, 0.5f);
+    float v = sqrt(saturate(mad(rsqrt(r2_over_d2), 0.0101010101f, -0.0101010101f)));
+    return tex.SampleLevel(s0, float2(u, v), 0.0f).x;
+}
+
+struct RoughTerms {
+    float r2;
+    float vis_v;
+    float r_eff;
+};
+
+RoughTerms calc_rough_terms(float r, float ndotv2) {
+    RoughTerms o;
+    o.r_eff = r;
+    o.r2 = max(0.00100000005f, r * r);
+    o.vis_v = sqrt(mad(ndotv2, mad(-o.r2, o.r2, 1.0f), o.r2 * o.r2));
+    return o;
+}
+
+float3 unpack_f16_vec3(uint lo_pair, uint hi_pair) {
+    return float3(
+        f16tof32(lo_pair & 65535u),
+        f16tof32(lo_pair >> 16u),
+        f16tof32(hi_pair & 65535u));
 }
 
 struct PSInput {
@@ -98,3336 +128,1009 @@ struct PSOutput {
 PSOutput main(PSInput stage_input)
 {
     PSOutput stage_output = (PSOutput)0;
-    uint v_387 = 0u;
-    uint v_512 = 0u;
-    uint v_536 = 0u;
-    uint v_762 = 0u;
-    uint v_763 = 0u;
-    uint v_764 = 0u;
-    uint v_765 = 0u;
-    uint v_766 = 0u;
-    uint v_767 = 0u;
-    uint v_815 = 0u;
-    uint v_816 = 0u;
-    uint v_817 = 0u;
-    uint v_818 = 0u;
-    uint v_819 = 0u;
-    uint v_820 = 0u;
-    uint v_863 = 0u;
-    uint v_864 = 0u;
-    uint v_865 = 0u;
-    uint v_866 = 0u;
-    uint v_867 = 0u;
-    uint v_868 = 0u;
-    uint v_1071 = 0u;
-    uint v_1072 = 0u;
-    uint v_1073 = 0u;
-    uint v_1136 = 0u;
-    uint v_2025 = 0u;
-    uint v_2026 = 0u;
-    uint v_2029 = 0u;
-    uint v_2030 = 0u;
-    uint v_2189 = 0u;
-    uint v_2190 = 0u;
-    uint v_2191 = 0u;
-    uint v_2400 = 0u;
-    uint v_2401 = 0u;
-    uint v_2402 = 0u;
-    uint v_2403 = 0u;
-    uint v_2612 = 0u;
-    uint v_2697 = 0u;
-    uint v_2718 = 0u;
-    uint v_2896 = 0u;
-    uint v_2897 = 0u;
-    uint v_2901 = 0u;
-    uint v_3029 = 0u;
-    uint v_5330 = 0u;
-    uint v_5331 = 0u;
-    uint v_5332 = 0u;
-    uint v_5375 = 0u;
-    uint v_5376 = 0u;
-    uint v_5377 = 0u;
-    uint v_5378 = 0u;
-    uint v_5403 = 0u;
-    uint v_5404 = 0u;
-    uint v_5405 = 0u;
-    uint v_5440 = 0u;
-    uint v_5441 = 0u;
-    uint v_5442 = 0u;
-    uint v_5612 = 0u;
-    uint v_5613 = 0u;
-    uint v_5614 = 0u;
-    uint v_5615 = 0u;
-    uint v_5616 = 0u;
-    uint v_5617 = 0u;
-    uint v_6172 = 0u;
-    uint v_6284 = 0u;
-    uint v_6285 = 0u;
-    uint v_6286 = 0u;
-    uint v_6287 = 0u;
-    uint v_6288 = 0u;
-    uint v_6289 = 0u;
-    uint v_6540 = 0u;
-    uint v_6541 = 0u;
-    uint v_6542 = 0u;
-    uint v_6770 = 0u;
-    uint v_6771 = 0u;
-    uint v_6772 = 0u;
-    uint g_obj_word = 0u;
-    uint g_mat_word = 0u;
-    uint v_2659 = 0u;
-    uint v_5917 = 0u;
-    uint v_5918 = 0u;
-    uint v_5919 = 0u;
-    uint v_5920 = 0u;
-    uint v_5921 = 0u;
-    uint v_5922 = 0u;
-    uint v_5923 = 0u;
-    uint v_5924 = 0u;
-    uint v_5925 = 0u;
+
     uint tbl_A = (ud[2].x >> 5u) << 2u;
     uint tbl_B = (ud[2].y >> 5u) << 2u;
-    RawView rv_A_540 = make_raw(table_entry(tbl_A, 0x540u));
-    RawView rv_A_e0 = make_raw(table_entry(tbl_A, 0xe0u));
-    RawView rv_A_300 = make_raw(table_entry(tbl_A, 0x300u));
-    RawView rv_B_80 = make_raw(table_entry(tbl_B, 0x80u));
-    float v_1 = stage_input.pos.x;
-    float v_2 = stage_input.pos.y;
-    uint v_7 = uint(v_2);
-    uint v_8 = uint(v_1);
-    uint v_9 = (v_7 >> 4u);
-    float v_10 = float(v_7);
-    uint v_11 = asuint(v_10);
-    float v_12 = float(v_8);
-    uint v_13 = asuint(v_12);
-    uint v_14 = (15u & v_7);
-    float v_15 = (0.5f + v_12);
-    uint v_16 = (1u << v_14);
-    float v_17 = (v_15 + v_15);
-    Texture2D<float4> tex2d_A_1240 = heap_tex2d(table_entry(tbl_A, 0x1240u));
-    float4 v_30 = tex2d_A_1240.Load(int3(int(v_8), int(v_7), 0));
-    float v_31 = v_30.x;
-    float v_32 = v_30.y;
-    float v_33 = v_30.z;
-    float v_34 = v_30.w;
-    float4 v_61 = asfloat(raw_load4_s(rv_B_80, 68u));
-    float v_62 = v_61.x;
-    float v_63 = v_61.y;
-    float v_64 = v_61.z;
-    float v_65 = v_61.w;
-    float4 v_88 = float4(asfloat(raw_load2_s(rv_A_300, 900u)), 0, 0);
-    float v_89 = v_88.x;
-    uint v_90 = asuint(v_89);
-    float v_91 = v_88.y;
-    uint v_92 = asuint(v_91);
-    float4 v_97 = float4(asfloat(raw_load1_s(rv_A_300, 1804u)), 0, 0, 0);
-    float v_98 = v_97.x;
-    uint v_99 = asuint(v_98);
-    float v_100 = mad(v_17, v_64, -1.0f);
-    uint v_101 = (v_92 + 0xffffffffu);
-    Texture2D<float4> tex2d_A_fa0 = heap_tex2d(table_entry(tbl_A, 0xfa0u));
-    float4 v_109 = tex2d_A_fa0.Load(int3(int(v_8), int(v_7), 0));
-    float v_110 = v_109.z;
-    float v_111 = v_109.w;
-    Texture2D<float4> tex2d_A_6c0 = heap_tex2d(table_entry(tbl_A, 0x6c0u));
-    float4 v_119 = tex2d_A_6c0.Load(int3(int(v_8), int(v_7), 0));
-    float v_120 = v_119.y;
-    uint v_121 = asuint(v_120);
-    uint v_122 = (v_90 + 0xffffffffu);
-    bool v_123 = (v_101 < v_9);
-    uint v_124 = (v_123 ? v_101 : v_9);
-    bool v_125 = (v_122 < v_8);
-    uint v_126 = (v_125 ? v_122 : v_8);
-    Texture2D<float4> tex2d_A_bc0 = heap_tex2d(table_entry(tbl_A, 0xbc0u));
-    float4 v_134 = tex2d_A_bc0.Load(int3(int(v_8), int(v_7), 0));
-    float v_135 = v_134.x;
-    float v_136 = v_134.y;
-    float v_137 = v_134.z;
-    Texture2D<float4> tex2d_A_7a0 = heap_tex2d(table_entry(tbl_A, 0x7a0u));
-    float4 v_145 = tex2d_A_7a0.Load(int3(int(v_126), int(v_124), 0));
-    float v_146 = v_145.x;
-    uint v_147 = asuint(v_146);
-    Texture2D<float4> tex2d_A_f80 = heap_tex2d(table_entry(tbl_A, 0xf80u));
-    float4 v_155 = tex2d_A_f80.Load(int3(int(v_8), int(v_7), 0));
-    float v_156 = v_155.x;
-    uint v_157 = asuint(v_156);
-    Texture2D<float4> tex2d_A_920 = heap_tex2d(table_entry(tbl_A, 0x920u));
-    float4 v_165 = tex2d_A_920.Load(int3(int(v_8), int(v_7), 0));
-    float v_166 = v_165.x;
-    float v_167 = v_165.y;
-    float v_168 = v_165.z;
-    float v_170 = v_165.w;
-    float4 v_175 = asfloat(raw_load4_s(rv_B_80, 16u));
-    float v_176 = v_175.x;
-    float v_177 = v_175.y;
-    float v_178 = v_175.z;
-    float v_179 = v_175.w;
-    float4 v_184 = asfloat(raw_load4_s(rv_B_80, 32u));
-    float v_185 = v_184.x;
-    float v_186 = v_184.y;
-    float v_187 = v_184.z;
-    float v_188 = v_184.w;
-    float4 v_193 = float4(asfloat(raw_load3_s(rv_B_80, 48u)), 0);
-    float v_194 = v_193.x;
-    float v_195 = v_193.y;
-    float v_196 = v_193.z;
-    uint v_197 = (v_99 & 2097152u);
-    bool v_198 = (v_197 == 0u);
-    float v_199 = (255.0f * v_32);
-    float v_200 = (255.0f * v_33);
-    float v_201 = (255.0f * v_34);
-    uint v_202 = uint(v_199);
-    uint v_203 = uint(v_200);
-    uint v_204 = (v_203 << 8u);
-    uint v_205 = (v_204 | v_202);
-    uint v_206 = uint(v_201);
-    uint v_207 = (v_206 << 16u);
-    uint v_208 = (v_207 | v_205);
-    uint v_209 = (4095u & v_205);
-    uint v_210 = (v_208 >> 12u);
-    uint v_211 = (v_210 & 4095u);
-    float v_212 = float(v_209);
-    float v_213 = float(v_211);
-    float v_214 = mad(0.000488400517f, v_212, -1.0f);
-    float v_215 = mad(0.000488400517f, v_213, -1.0f);
-    float v_216 = abs(v_214);
-    float v_217 = (1.0f - v_216);
-    bool v_218 = (0.0f <= v_215);
-    float v_219 = abs(v_215);
-    float v_220 = (v_217 - v_219);
-    float v_221 = (-v_220);
-    float v_226 = v_221;
-    float v_227 = saturate(v_226);
-    float v_228 = (255.0f * v_110);
-    uint v_229 = (v_121 >> 3u);
-    float v_230 = (255.0f * v_111);
-    float v_231 = (-v_227);
-    float v_232 = (v_218 ? v_231 : v_227);
-    bool v_233 = (0.0f <= v_214);
-    uint v_234 = uint(v_228);
-    uint v_235 = (1u & v_229);
-    float v_236 = (-v_136);
-    float v_237 = mad(v_236, v_136, 2.0f);
-    float v_238 = (v_232 + v_215);
-    float v_239 = (v_233 ? v_231 : v_227);
-    float v_240 = (0.5f + v_10);
-    float v_241 = (v_136 * v_136);
-    bool v_242 = (1u == v_235);
-    uint v_243 = (v_147 & v_16);
-    float v_244 = (v_239 + v_214);
-    float v_245 = (v_238 * v_238);
-    float v_246 = (v_240 + v_240);
-    uint v_247 = uint(v_230);
-    float v_248 = (v_135 * v_135);
-    float v_249 = mad(v_244, v_244, v_245);
-    float v_250 = (-v_246);
-    float v_251 = mad(v_250, v_65, 1.0f);
-    float v_256 = (v_241 * v_237);
-    uint v_257 = asuint(v_256);
-    float v_258 = (1.0f - v_31);
-    uint v_259 = (v_247 << 8u);
-    uint v_260 = (v_259 | v_234);
-    float v_261 = mad(v_220, v_220, v_249);
-    float v_262 = mad(v_185, v_251, v_186);
-    float v_263 = mad(v_251, v_177, v_178);
-    float v_264 = mad(v_188, v_251, v_194);
-    float v_265 = (-v_135);
-    float v_266 = mad(v_265, v_135, 2.0f);
-    float v_267 = rsqrt(v_261);
-    float v_268 = (-v_137);
-    float v_269 = mad(v_268, v_137, 2.0f);
-    float v_270 = (v_137 * v_137);
-    float v_271 = mad(v_179, v_100, v_262);
-    float v_272 = mad(v_187, v_100, v_264);
-    float v_273 = mad(v_176, v_100, v_263);
-    uint v_274 = (2147483647u & v_157);
-    float v_279 = (v_270 * v_269);
-    uint v_280 = asuint(v_279);
-    float v_285 = (v_248 * v_266);
-    uint v_286 = asuint(v_285);
-    bool v_288 = (0u != v_243);
-    float v_293 = (v_267 * v_220);
-    float v_297 = (v_238 * v_267);
-    float v_301 = (v_244 * v_267);
-    if (v_198) {
-        v_387 = 0u;
-    } else {
-        uint v_323 = (7u & v_121);
-        if (2u == v_323) {
-            v_387 = asuint(float((uint(255.0f * v_170) >> 7u) & 1u));
-        } else if ((3u & v_121) == 1u || v_323 == 0u) {
-            uint v_358 = raw_load1(rv_A_540, (v_260 * 48u) + 12u);
-            uint v_376 = raw_load1(rv_A_e0, ((v_358 >> 16u) * 32u) + 24u);
-            v_387 = asuint(0.00392156886f * float(v_376 & 255u));
-        } else {
-            v_387 = 0u;
-        }
+
+    uint pix_x = uint(stage_input.pos.x);
+    uint pix_y = uint(stage_input.pos.y);
+    float pix_xf = float(pix_x);
+    float pix_yf = float(pix_y);
+    float pix_xc = 0.5f + pix_xf;
+    float pix_yc = 0.5f + pix_yf;
+
+    // Uniform camera / screen params (rv_B_80 dies right after world_pos & screen_uv)
+    RawView rv_B_80 = make_raw_u(tbl_B, 0x80u);
+    float4 u_b80_68 = asfloat(u_load4(rv_B_80, 68u)); // x: w, y: h, z: inv_w, w: inv_h
+    float4 u_b80_16 = asfloat(u_load4(rv_B_80, 16u));
+    float4 u_b80_32 = asfloat(u_load4(rv_B_80, 32u));
+    float3 u_b80_48 = asfloat(u_load3(rv_B_80, 48u));
+
+    float ndc_x = mad(pix_xc + pix_xc, u_b80_68.z, -1.0f);
+    float ndc_y = mad(-(pix_yc + pix_yc), u_b80_68.w, 1.0f);
+    float2 screen_uv = float2(u_b80_68.z * pix_xc, u_b80_68.w * pix_yc);
+
+    float3 view_ray_dir;
+    view_ray_dir.x = mad(u_b80_16.x, ndc_x, mad(u_b80_16.y, ndc_y, u_b80_16.z));
+    view_ray_dir.y = mad(u_b80_16.w, ndc_x, mad(u_b80_32.x, ndc_y, u_b80_32.y));
+    view_ray_dir.z = mad(u_b80_32.z, ndc_x, mad(u_b80_32.w, ndc_y, u_b80_48.x));
+
+    float depth_n = u_b80_48.y;
+    float depth_f = u_b80_48.z;
+    float depth_diff = depth_f - depth_n;
+    float depth_prod = depth_f * depth_n;
+
+    // Uniform rv_A_300 loads hoisted before rv_A_300 dies
+    RawView rv_A_300 = make_raw_u(tbl_A, 0x300u);
+    uint2 u_300_900 = u_load2(rv_A_300, 900u);
+    uint u_300_1804 = u_load1(rv_A_300, 1804u);
+    bool flag_no_obj_rough = ((u_300_1804 & 2097152u) == 0u);
+    float3 u_300_1588 = asfloat(u_load3(rv_A_300, 1588u));
+    uint u_300_1520 = u_load1(rv_A_300, 1520u);
+    float u_300_1544 = asfloat(u_load1(rv_A_300, 1544u));
+    uint u_300_2044 = u_load1(rv_A_300, 2044u);
+    float u_spot_r_bias = f16tof32(u_300_2044 & 65535u);
+    float u_spot_r_scale = f16tof32(u_300_2044 >> 16u);
+
+    int3 pix_i3 = int3(int(pix_x), int(pix_y), 0);
+
+    // GBuffer loads
+    float4 gb_1240 = heap_tex2d_u(tbl_A, 0x1240u).Load(pix_i3);
+    float v_258 = 1.0f - gb_1240.x;
+    float3 N;
+    {
+        uint packed_n = (uint(255.0f * gb_1240.w) << 16u) | (uint(255.0f * gb_1240.z) << 8u) | uint(255.0f * gb_1240.y);
+        float nx = mad(0.000488400517f, float(packed_n & 4095u), -1.0f);
+        float ny = mad(0.000488400517f, float((packed_n >> 12u) & 4095u), -1.0f);
+        float nz = (1.0f - abs(nx)) - abs(ny);
+        float fold = saturate(-nz);
+        float fold_neg = -fold;
+        float ox = (0.0f <= nx ? fold_neg : fold) + nx;
+        float oy = (0.0f <= ny ? fold_neg : fold) + ny;
+        float inv_len = rsqrt(mad(ox, ox, mad(oy, oy, nz * nz)));
+        N = float3(ox * inv_len, oy * inv_len, nz * inv_len);
     }
-    RawView rv_A_1620 = make_cbv(table_entry(tbl_A, 0x1620u));
-    RawView rv_B_180 = make_raw(table_entry(tbl_B, 0x180u));
-    float v_388 = (v_196 - v_195);
-    float v_393 = (v_196 * v_195);
-    float v_394 = asfloat(v_274);
-    float v_395 = mad(v_388, v_394, v_195);
-    float v_396 = (1.0f / v_395);
-    float v_401 = (v_393 * v_396);
-    float v_407 = (v_401 * v_273);
-    float v_411 = (v_401 * v_271);
-    float v_415 = (v_401 * v_272);
-    float4 v_541 = asfloat(cbv_load4(rv_B_180, 192u));
-    float v_542 = v_541.x;
-    float v_543 = v_541.y;
-    float v_544 = v_541.z;
-    float4 v_549 = asfloat(cbv_load4(rv_A_1620, 1840u));
-    float v_550 = v_549.x;
-    uint v_551 = asuint(v_550);
-    float v_552 = v_549.y;
-    uint v_553 = asuint(v_552);
-    float v_554 = v_549.z;
-    uint v_555 = asuint(v_554);
-    float v_556 = v_549.w;
-    uint v_557 = asuint(v_556);
-    float4 v_560 = asfloat(cbv_load4(rv_A_1620, 1856u));
+
+    float4 gb_fa0 = heap_tex2d_u(tbl_A, 0xfa0u).Load(pix_i3);
+    uint v_260 = (uint(255.0f * gb_fa0.w) << 8u) | uint(255.0f * gb_fa0.z);
+
+    uint v_121 = asuint(heap_tex2d_u(tbl_A, 0x6c0u).Load(pix_i3).y);
+    bool v_242 = (1u == ((v_121 >> 3u) & 1u));
+
+    float3 gb_bc0 = heap_tex2d_u(tbl_A, 0xbc0u).Load(pix_i3).xyz;
+    float3 f0_sq = gb_bc0 * gb_bc0;
+    float3 f0_raw = f0_sq * mad(-gb_bc0, gb_bc0, 2.0f);
+
+    uint tile_y_sub = pix_y >> 4u;
+    uint clamped_ty = min(u_300_900.y - 1u, tile_y_sub);
+    uint clamped_tx = min(u_300_900.x - 1u, pix_x);
+    uint mask_7a0 = asuint(heap_tex2d_u(tbl_A, 0x7a0u).Load(int3(int(clamped_tx), int(clamped_ty), 0)).x);
+    bool v_288 = (0u != (mask_7a0 & (1u << (15u & pix_y))));
+
+    float depth_raw = asfloat(asuint(heap_tex2d_u(tbl_A, 0xf80u).Load(pix_i3).x) & 2147483647u);
+    float lin_depth = depth_prod / mad(depth_diff, depth_raw, depth_n);
+    float3 world_pos = lin_depth * view_ray_dir;
+
+    float4 gb_920 = heap_tex2d_u(tbl_A, 0x920u).Load(pix_i3);
+
+    // Uniform camera world pos & view-dependent AOV / fog params
+    RawView rv_B_180 = make_raw_u(tbl_B, 0x180u);
+    float3 cam_pos = asfloat(u_load3(rv_B_180, 192u));
+
+    RawView rv_A_1620 = make_cbv_u(tbl_A, 0x1620u);
+    float4 u_1620_1840 = asfloat(u_load4(rv_A_1620, 1840u));
+    float4 u_1620_1856 = asfloat(u_load4(rv_A_1620, 1856u));
+    uint u_1620_flags = asuint(u_1620_1840.w);
+
+    float v_536 = 0.0f;
     if (v_288) {
-        float v_443 = v_544;
-        float v_449 = asfloat(cbv_load4(rv_A_1620, 2352u).x);
-        uint v_462_u = ((v_449 < -1.0f) || (v_449 > -1.0f)) ? asuint(v_449) : asuint(v_560.w);
-        Texture2D<float4> tex2d_A_1480 = heap_tex2d(table_entry(tbl_A, 0x1480u));
-        float v_471 = tex2d_A_1480.Load(int3(int(v_8), int(v_7), 0)).x;
-        Texture2D<float4> tex2d_A_a60 = heap_tex2d(table_entry(tbl_A, 0xa60u));
-        float v_480 = tex2d_A_a60.Load(int3(int(v_8), int(v_7), 0)).x;
-        if (!(0.0f < v_471) && !(0.0f < v_480)) {
-            v_512 = 0xc47a0000u;
-        } else if (v_480 > v_471) {
-            v_512 = raw_load1_s(rv_A_300, 880u);
+        float cb_2352 = asfloat(u_load4(rv_A_1620, 2352u).x);
+        float fallback_h = ((cb_2352 < -1.0f) || (cb_2352 > -1.0f)) ? cb_2352 : u_1620_1856.w;
+        float d_1480 = heap_tex2d_u(tbl_A, 0x1480u).Load(pix_i3).x;
+        float d_a60 = heap_tex2d_u(tbl_A, 0xa60u).Load(pix_i3).x;
+        float h_sample;
+        if (!(0.0f < d_1480) && !(0.0f < d_a60)) {
+            h_sample = -1000.0f;
+        } else if (d_a60 > d_1480) {
+            h_sample = asfloat(u_load1(rv_A_300, 880u));
         } else {
-            float v_505 = (v_393 / mad(v_388, v_471, v_195));
-            v_512 = asuint(mad(v_505, v_272, -v_443));
+            float d_eff = depth_prod / mad(depth_diff, d_1480, depth_n);
+            h_sample = mad(d_eff, view_ray_dir.z, -cam_pos.z);
         }
-        float v_513 = asfloat(v_512);
-        uint v_517 = ((-1000.0f < v_513) || (-1000.0f > v_513)) ? v_512 : v_462_u;
-        float v_520 = (v_443 - v_415) + asfloat(v_517);
-        v_536 = asuint(max(max_zero(v_520), 9.99999975e-05f));
-    } else {
-        v_536 = 0u;
+        float h_chosen = ((-1000.0f < h_sample) || (-1000.0f > h_sample)) ? h_sample : fallback_h;
+        v_536 = max(max_zero((cam_pos.z - world_pos.z) + h_chosen), 9.99999975e-05f);
     }
-    float v_561 = v_560.x;
-    uint v_562 = asuint(v_561);
-    float v_563 = v_560.y;
-    uint v_564 = asuint(v_563);
-    float v_565 = v_560.z;
-    uint v_566 = asuint(v_565);
-    float v_567 = (v_407 - v_542);
-    uint v_568 = asuint(v_567);
-    float v_569 = (v_411 - v_543);
-    uint v_570 = asuint(v_569);
-    uint v_571 = (v_557 & 8u);
-    bool v_572 = (v_571 == 0u);
-    if (v_572) {
-        v_762 = v_555;
-        v_763 = v_553;
-        v_764 = v_551;
-        v_765 = v_562;
-        v_766 = v_564;
-        v_767 = v_566;
+
+    float3 fog_a, fog_b;
+    if ((u_1620_flags & 8u) == 0u) {
+        fog_a = u_1620_1840.zyx;
+        fog_b = u_1620_1856.xyz;
     } else {
-        RawView rv_A_1680 = make_cbv(table_entry(tbl_A, 0x1680u));
-        float4 v_587 = asfloat(cbv_load4(rv_A_1680, 0u));
-        float v_588 = v_587.x;
-        float v_589 = v_587.y;
-        float v_590 = v_587.z;
-        float v_591 = v_587.w;
-        float4 v_594 = asfloat(cbv_load4(rv_A_1680, 16u));
-        float v_595 = v_594.x;
-        float v_596 = v_594.y;
-        float v_597 = v_594.z;
-        float v_598 = v_594.w;
-        float v_599 = (1.0f / v_597);
-        float v_600 = (v_567 - v_595);
-        float v_601 = (v_569 - v_596);
-        float v_602 = (v_567 - v_588);
-        float v_603 = (v_569 - v_589);
-        float v_604 = (1.0f / v_598);
-        float v_605 = (v_597 * 0.5f);
-        float v_606 = (v_598 * 0.5f);
-        float v_607 = (1.0f / v_590);
-        float v_612 = (v_600 * v_599);
-        float v_613 = (1.0f / v_591);
-        float v_614 = (-v_601);
-        float v_615 = mad(v_614, v_604, 1.0f);
-        float v_620 = (v_602 * v_607);
-        float v_621 = (1.0f / v_605);
-        float v_622 = (v_567 - v_605);
-        float v_623 = (-v_603);
-        float v_624 = mad(v_623, v_613, 1.0f);
-        Texture2D<float4> tex2d_A_e80 = heap_tex2d(table_entry(tbl_A, 0xe80u));
-        float4 v_634 = tex2d_A_e80.SampleLevel(s0, float2(v_612, v_615), 0.0f);
-        float v_635 = v_634.x;
-        float v_636 = v_634.y;
-        float v_637 = v_634.z;
-        float v_638 = v_634.w;
-        float v_639 = (1.0f / v_606);
-        float v_640 = (v_569 - v_606);
-        float v_641 = (v_622 - v_595);
-        Texture2D<float4> tex2d_A_860 = heap_tex2d(table_entry(tbl_A, 0x860u));
-        float4 v_649 = tex2d_A_860.SampleLevel(s0, float2(v_620, v_624), 0.0f);
-        float v_650 = v_649.x;
-        float v_651 = v_649.y;
-        float v_652 = v_649.z;
-        float v_653 = v_649.w;
-        Texture2D<float4> tex2d_A_1380 = heap_tex2d(table_entry(tbl_A, 0x1380u));
-        float4 v_661 = tex2d_A_1380.SampleLevel(s0, float2(v_612, v_615), 0.0f);
-        float v_662 = v_661.x;
-        float v_663 = v_661.y;
-        float v_664 = v_661.z;
-        float v_665 = v_661.w;
-        Texture2D<float4> tex2d_A_6e0 = heap_tex2d(table_entry(tbl_A, 0x6e0u));
-        float4 v_673 = tex2d_A_6e0.SampleLevel(s0, float2(v_620, v_624), 0.0f);
-        float v_674 = v_673.x;
-        float v_675 = v_673.y;
-        float v_676 = v_673.z;
-        float v_677 = v_673.w;
-        float v_678 = (v_640 - v_596);
-        float v_679 = abs(v_641);
-        float v_684 = (v_679 * v_621);
-        float v_685 = saturate(v_684);
-        float v_687 = abs(v_678);
-        float v_692 = (v_687 * v_639);
-        float v_693 = saturate(v_692);
-        float v_701 = max(v_685, v_693);
-        float v_702 = (-0.800000012f + v_701);
-        float v_703 = (5.00000048f * v_702);
-        float v_704 = saturate(v_703);
-        float v_705 = mad(-2.0f, v_704, 3.0f);
-        float v_706 = (v_704 * v_704);
-        float v_711 = (v_706 * v_705);
-        float v_712 = (v_650 - v_635);
-        float v_713 = (v_651 - v_636);
-        float v_714 = (v_653 - v_638);
-        float v_715 = (v_652 - v_637);
-        float v_716 = (v_674 - v_662);
-        float v_717 = (v_675 - v_663);
-        float v_718 = (v_676 - v_664);
-        float v_719 = (v_677 - v_665);
-        float v_720 = mad(v_711, v_712, v_635);
-        float v_721 = mad(v_711, v_713, v_636);
-        float v_722 = mad(v_711, v_714, v_638);
-        float v_723 = mad(v_711, v_715, v_637);
-        float v_724 = mad(v_711, v_716, v_662);
-        float v_725 = mad(v_711, v_717, v_663);
-        float v_726 = mad(v_711, v_719, v_665);
-        float v_727 = mad(v_711, v_718, v_664);
-        float v_732 = (v_720 * v_722);
-        uint v_733 = asuint(v_732);
-        float v_737 = (v_723 * v_722);
-        uint v_738 = asuint(v_737);
-        float v_742 = (v_721 * v_722);
-        uint v_743 = asuint(v_742);
-        float v_748 = (v_724 * v_726);
-        uint v_749 = asuint(v_748);
-        float v_753 = (v_725 * v_726);
-        uint v_754 = asuint(v_753);
-        float v_758 = (v_727 * v_726);
-        uint v_759 = asuint(v_758);
-        v_762 = v_738;
-        v_763 = v_743;
-        v_764 = v_733;
-        v_765 = v_749;
-        v_766 = v_754;
-        v_767 = v_759;
+        RawView rv_A_1680 = make_cbv_u(tbl_A, 0x1680u);
+        float4 c0 = asfloat(u_load4(rv_A_1680, 0u));
+        float4 c1 = asfloat(u_load4(rv_A_1680, 16u));
+        float2 rel = world_pos.xy - cam_pos.xy;
+        float2 uv_1 = float2((rel.x - c1.x) / c1.z, mad(-(rel.y - c1.y), 1.0f / c1.w, 1.0f));
+        float2 uv_0 = float2((rel.x - c0.x) / c0.z, mad(-(rel.y - c0.y), 1.0f / c0.w, 1.0f));
+        float4 s_e80 = heap_tex2d_u(tbl_A, 0xe80u).SampleLevel(s0, uv_1, 0.0f);
+        float4 s_860 = heap_tex2d_u(tbl_A, 0x860u).SampleLevel(s0, uv_0, 0.0f);
+        float4 s_1380 = heap_tex2d_u(tbl_A, 0x1380u).SampleLevel(s0, uv_1, 0.0f);
+        float4 s_6e0 = heap_tex2d_u(tbl_A, 0x6e0u).SampleLevel(s0, uv_0, 0.0f);
+        float2 half_s = c1.zw * 0.5f;
+        float edge_t = saturate((max(saturate(abs((rel.x - half_s.x) - c1.x) / half_s.x),
+                                     saturate(abs((rel.y - half_s.y) - c1.y) / half_s.y)) - 0.800000012f) * 5.00000048f);
+        float blend = (edge_t * edge_t) * mad(-2.0f, edge_t, 3.0f);
+        float4 m0 = mad(blend, s_860 - s_e80, s_e80);
+        float4 m1 = mad(blend, s_6e0 - s_1380, s_1380);
+        fog_a = m0.zyx * m0.w;
+        fog_b = m1.xyz * m1.w;
     }
-    uint v_768 = (v_557 & 40u);
-    bool v_769 = (v_768 != 40u);
-    if (v_769) {
-        v_815 = v_762;
-        v_816 = v_763;
-        v_817 = v_764;
-        v_818 = v_765;
-        v_819 = v_766;
-        v_820 = v_767;
+    if ((u_1620_flags & 40u) == 40u) {
+        fog_a *= u_1620_1840.zyx;
+        fog_b *= u_1620_1856.xyz;
+    }
+    if ((u_1620_flags & 16u) != 0u) {
+        float4 c_1792 = asfloat(u_load4(rv_A_1620, 1792u));
+        float3 c_1808 = asfloat(u_load3(rv_A_1620, 1808u));
+        fog_a = mad(c_1792.w, c_1792.zyx - fog_a, fog_a);
+        fog_b = mad(c_1792.w, c_1808 - fog_b, fog_b);
+    }
+    float v_877 = max(fog_b.x, fog_a.z);
+    float v_898 = max(fog_b.y, fog_a.y);
+    float v_907 = max(fog_b.z, fog_a.x);
+
+    float ray_inv_len = rsqrt(dot(view_ray_dir, view_ray_dir));
+    float3 V = ray_inv_len * view_ray_dir;
+    float v_940 = world_pos.z - cam_pos.z;
+
+    float v_944 = saturate(16.5f * (f0_raw.x + f0_raw.y + f0_raw.z));
+    float roughness = mad(u_300_1588.z, u_300_1588.y - saturate(v_258 + u_300_1588.x), saturate(v_258 + u_300_1588.x));
+    float ndotv_raw = dot(N, V); // wait: v_971 = dot(N, V); v_970 = -dot(N, V)!
+    float ndotv_signed = -ndotv_raw;
+    float v_984 = max(9.99999975e-05f, abs(ndotv_signed));
+    float two_ndotv = ndotv_raw * 2.0f;
+    float3 R = mad(ray_inv_len, view_ray_dir, -(two_ndotv * N));
+
+    float3 f0_eff;
+    if (0.0f < v_536) {
+        float3 s = sqrt(f0_raw);
+        float3 num = mad(2.32999992f, s, -0.330000043f);
+        float3 den = mad(-0.330000043f, s, 2.32999992f);
+        float3 r = saturate(num / den);
+        f0_eff = r * r; // (.x=v_1073, .y=v_1072, .z=v_1071)
     } else {
-        float v_771 = asfloat(v_764);
-        float v_776 = (v_550 * v_771);
-        uint v_777 = asuint(v_776);
-        float v_778 = asfloat(v_763);
-        float v_783 = (v_552 * v_778);
-        uint v_784 = asuint(v_783);
-        float v_785 = asfloat(v_762);
-        float v_790 = (v_554 * v_785);
-        uint v_791 = asuint(v_790);
-        float v_792 = asfloat(v_765);
-        float v_797 = (v_561 * v_792);
-        uint v_798 = asuint(v_797);
-        float v_799 = asfloat(v_766);
-        float v_804 = (v_563 * v_799);
-        uint v_805 = asuint(v_804);
-        float v_806 = asfloat(v_767);
-        float v_811 = (v_565 * v_806);
-        uint v_812 = asuint(v_811);
-        v_815 = v_791;
-        v_816 = v_784;
-        v_817 = v_777;
-        v_818 = v_798;
-        v_819 = v_805;
-        v_820 = v_812;
+        f0_eff = f0_raw;
     }
-    uint v_821 = (v_557 & 16u);
-    bool v_822 = (v_821 == 0u);
-    if (v_822) {
-        v_863 = v_815;
-        v_864 = v_816;
-        v_865 = v_817;
-        v_866 = v_818;
-        v_867 = v_819;
-        v_868 = v_820;
-    } else {
-        float4 v_826 = asfloat(cbv_load4(rv_A_1620, 1792u));
-        float v_827 = v_826.x;
-        float v_828 = v_826.y;
-        float v_829 = v_826.z;
-        float v_830 = v_826.w;
-        float4 v_833 = asfloat(cbv_load4(rv_A_1620, 1808u));
-        float v_834 = v_833.x;
-        float v_835 = v_833.y;
-        float v_836 = v_833.z;
-        float v_837 = asfloat(v_817);
-        float v_838 = (v_827 - v_837);
-        float v_839 = asfloat(v_816);
-        float v_840 = (v_828 - v_839);
-        float v_841 = asfloat(v_815);
-        float v_842 = (v_829 - v_841);
-        float v_843 = asfloat(v_818);
-        float v_844 = (v_834 - v_843);
-        float v_845 = asfloat(v_819);
-        float v_846 = (v_835 - v_845);
-        float v_847 = asfloat(v_820);
-        float v_848 = (v_836 - v_847);
-        float v_849 = mad(v_830, v_838, v_837);
-        uint v_850 = asuint(v_849);
-        float v_851 = mad(v_830, v_840, v_839);
-        uint v_852 = asuint(v_851);
-        float v_853 = mad(v_830, v_842, v_841);
-        uint v_854 = asuint(v_853);
-        float v_855 = mad(v_830, v_844, v_843);
-        uint v_856 = asuint(v_855);
-        float v_857 = mad(v_830, v_846, v_845);
-        uint v_858 = asuint(v_857);
-        float v_859 = mad(v_830, v_848, v_847);
-        uint v_860 = asuint(v_859);
-        v_863 = v_854;
-        v_864 = v_852;
-        v_865 = v_850;
-        v_866 = v_856;
-        v_867 = v_858;
-        v_868 = v_860;
-    }
-    float v_869 = asfloat(v_866);
-    float v_870 = asfloat(v_865);
-    float v_877 = max(v_869, v_870);
-    float v_878 = (15.0f * v_168);
-    float v_883 = max_zero(v_878);
-    float v_884 = mad(v_166, 0.05859375f, 0.001953125f);
-    float v_885 = mad(v_167, 0.9375f, 0.03125f);
-    float v_886 = floor(v_883);
-    float v_887 = (v_271 * v_271);
-    float v_888 = (1.0f + v_886);
-    float v_889 = mad(0.0625f, v_886, v_884);
-    float v_890 = asfloat(v_867);
-    float v_891 = asfloat(v_864);
-    float v_898 = max(v_890, v_891);
-    float v_899 = asfloat(v_868);
-    float v_900 = asfloat(v_863);
-    float v_907 = max(v_899, v_900);
-    float v_908 = mad(v_273, v_273, v_887);
-    float v_909 = mad(0.0625f, v_888, v_884);
-    float4 v_914 = float4(asfloat(raw_load3_s(rv_A_300, 1588u)), 0);
-    float v_915 = v_914.x;
-    float v_916 = v_914.y;
-    float v_917 = v_914.z;
-    Texture2D<float4> tex2d_A_ba0 = heap_tex2d(table_entry(tbl_A, 0xba0u));
-    float4 v_927 = tex2d_A_ba0.SampleLevel(s1, float2(v_889, v_885), 0.0f);
-    float v_928 = v_927.x;
-    float v_929 = v_927.y;
-    float v_930 = v_927.z;
-    float v_931 = frac(v_883);
-    bool v_932 = (v_931 >= 1.0f);
-    float v_933 = (v_932 ? 0.99999994f : v_931);
-    float v_934 = mad(v_272, v_272, v_908);
-    float4 v_935 = tex2d_A_ba0.SampleLevel(s1, float2(v_909, v_885), 0.0f);
-    float v_936 = v_935.x;
-    float v_937 = v_935.y;
-    float v_938 = v_935.z;
-    float v_939 = (16.5f * v_256);
-    float v_940 = (v_415 - v_544);
-    float v_941 = rsqrt(v_934);
-    float v_942 = mad(16.5f, v_285, v_939);
-    float v_943 = mad(16.5f, v_279, v_942);
-    float v_944 = saturate(v_943);
-    float v_948 = (v_941 * v_271);
-    float v_951 = (v_941 * v_273);
-    float v_952 = (v_258 + v_915);
-    float v_953 = saturate(v_952);
-    float v_956 = (v_941 * v_272);
-    float v_961 = (v_948 * v_297);
-    float v_962 = (v_916 - v_953);
-    float v_963 = (-v_951);
-    float v_964 = (-v_961);
-    float v_965 = mad(v_963, v_301, v_964);
-    float v_966 = mad(v_951, v_301, v_961);
-    float v_967 = mad(v_917, v_962, v_953);
-    uint v_968 = asuint(v_967);
-    float v_969 = (-v_956);
-    float v_970 = mad(v_969, v_293, v_965);
-    float v_971 = mad(v_956, v_293, v_966);
-    float v_972 = (v_971 * 2.0f);
-    float v_973 = (v_967 * v_967);
-    float v_975 = (-0.0799999982f + v_967);
-    float v_976 = abs(v_970);
-    float v_984 = max(9.99999975e-05f, v_976);
-    float v_989 = (v_972 * v_301);
-    float v_996 = max(0.00100000005f, v_973);
-    uint v_997 = asuint(v_996);
-    float v_1000 = (v_972 * v_297);
-    float v_1004 = (v_972 * v_293);
-    float v_1005 = (v_984 * v_984);
-    float v_1006 = (-v_989);
-    float v_1007 = mad(v_941, v_273, v_1006);
-    float v_1008 = (v_996 * v_996);
-    float v_1009 = (-v_996);
-    float v_1010 = mad(v_1009, v_996, 1.0f);
-    float v_1011 = (-v_1000);
-    float v_1012 = mad(v_941, v_271, v_1011);
-    float v_1013 = (-v_1004);
-    float v_1014 = mad(v_941, v_272, v_1013);
-    float v_1015 = mad(v_1005, v_1010, v_1008);
-    float v_1016 = sqrt(v_1015);
-    uint v_1017 = asuint(v_1016);
-    float v_1018 = (v_936 - v_928);
-    float v_1019 = (v_937 - v_929);
-    float v_1020 = (v_938 - v_930);
-    float v_1021 = mad(v_1018, v_933, v_928);
-    float v_1022 = mad(v_1019, v_933, v_929);
-    float v_1023 = mad(v_1020, v_933, v_930);
-    float v_1024 = (1.0869565f * v_975);
-    float v_1025 = saturate(v_1024);
-    uint v_1026 = asuint(v_1025);
-    float v_1027 = (0.318309873f * v_1021);
-    float v_1028 = (0.318309873f * v_1022);
-    float v_1029 = (0.318309873f * v_1023);
-    float v_1030 = asfloat(v_536);
-    bool v_1031 = (0.0f < v_1030);
-    if (v_1031) {
-        float v_1034 = sqrt(v_285);
-        float v_1035 = sqrt(v_256);
-        float v_1036 = sqrt(v_279);
-        float v_1037 = mad(-0.330000043f, v_1034, 2.32999992f);
-        float v_1038 = mad(-0.330000043f, v_1035, 2.32999992f);
-        float v_1039 = (1.0f / v_1037);
-        float v_1040 = mad(-0.330000043f, v_1036, 2.32999992f);
-        float v_1041 = (1.0f / v_1038);
-        float v_1042 = mad(2.32999992f, v_1034, -0.330000043f);
-        float v_1043 = mad(2.32999992f, v_1035, -0.330000043f);
-        float v_1044 = (1.0f / v_1040);
-        float v_1045 = mad(2.32999992f, v_1036, -0.330000043f);
-        float v_1050 = (v_1042 * v_1039);
-        float v_1051 = saturate(v_1050);
-        float v_1056 = (v_1043 * v_1041);
-        float v_1057 = saturate(v_1056);
-        float v_1058 = (v_1051 * v_1051);
-        uint v_1059 = asuint(v_1058);
-        float v_1064 = (v_1045 * v_1044);
-        float v_1065 = saturate(v_1064);
-        float v_1066 = (v_1057 * v_1057);
-        uint v_1067 = asuint(v_1066);
-        float v_1068 = (v_1065 * v_1065);
-        uint v_1069 = asuint(v_1068);
-        v_1071 = v_1069;
-        v_1072 = v_1067;
-        v_1073 = v_1059;
-    } else {
-        v_1071 = v_280;
-        v_1072 = v_257;
-        v_1073 = v_286;
-    }
-    RawView rv_A_1640 = make_cbv(table_entry(tbl_A, 0x1640u));
-    float4 g_cbv_480 = asfloat(cbv_load4(rv_A_1640, 480u));
+
+    RawView rv_A_1640 = make_cbv_u(tbl_A, 0x1640u);
+    float4 g_cbv_480 = asfloat(u_load4(rv_A_1640, 480u));
+    float4 v_1151 = asfloat(u_load4(rv_A_1640, 464u));
+
     bool v_1074 = (65535u == v_260);
-    bool v_1075 = (65535u != v_260);
-    if (v_1075) {
-        g_obj_word = raw_load1(rv_A_540, (v_260 * 48u) + 12u);
-        uint v_1104 = g_obj_word;
-        uint v_1105 = (v_1104 >> 16u);
-        g_mat_word = raw_load1(rv_A_e0, (v_1105 * 32u) + 4u);
-        uint v_1122 = g_mat_word;
-        uint v_1123 = (v_1122 >> 2u);
-        uint v_1124 = (1u & v_1123);
-        bool v_1125 = (1u == v_1124);
-        if (v_1125) {
-            float v_1133 = g_cbv_480.w;
-            uint v_1134 = asuint(v_1133);
-            v_1136 = v_1134;
-        } else {
-            v_1136 = 0u;
-        }
-    } else {
-        v_1136 = 0u;
+    RawView rv_A_e0 = make_raw_u(tbl_A, 0xe0u);
+    uint g_obj_word = 0u;
+    uint g_mat_word = 0u;
+    float v_1136 = 0.0f;
+    float v_387 = 0.0f;
+    uint v_323 = 7u & v_121;
+    bool need_obj_rough = !flag_no_obj_rough && (2u != v_323) && ((3u & v_121) == 1u || v_323 == 0u);
+    if (!v_1074 || need_obj_rough) {
+        g_obj_word = raw_load1(make_raw_u(tbl_A, 0x540u), (v_260 * 48u) + 12u);
     }
-    Texture2D<float4> tex2d_A_1400 = heap_tex2d(table_entry(tbl_A, 0x1400u));
-    float4 v_1144 = tex2d_A_1400.Load(int3(int(v_8), int(v_7), 0));
-    float v_1145 = v_1144.x;
-    float4 v_1151 = asfloat(cbv_load4(rv_A_1640, 464u));
-    float v_1152 = v_1151.z;
-    float v_1153 = v_1151.w;
-    bool v_1154 = (v_1153 <= 0.0f);
-    bool v_1155 = (v_1152 <= 0.0f);
-    float v_1156 = (v_242 ? 1.0f : 0.0f);
-    float v_1163 = max(v_1156, v_1145);
-    bool v_1164 = (v_1155 && v_1154);
-    if (v_1164) {
-        v_2029 = 0u;
-        v_2030 = 0u;
-    } else {
-        Texture2D<float4> tex2d_A_dc0 = heap_tex2d(table_entry(tbl_A, 0xdc0u));
-        Texture2D<float4> tex2d_A_a80 = heap_tex2d(table_entry(tbl_A, 0xa80u));
-        Texture2D<float4> tex2d_A_1360 = heap_tex2d(table_entry(tbl_A, 0x1360u));
-        float v_1166 = (1.0f + v_12);
-        float v_1167 = (1.0f + v_10);
-        float v_1172 = (v_64 * v_1166);
-        float v_1177 = (v_65 * v_1167);
-        Texture2D<float4> tex2d_B_120 = heap_tex2d(table_entry(tbl_B, 0x120u));
-        float4 v_1187 = tex2d_B_120.GatherRed(s0, float2(v_1172, v_1177));
-        float v_1188 = v_1187.x;
-        uint v_1189 = asuint(v_1188);
-        float v_1190 = v_1187.y;
-        uint v_1191 = asuint(v_1190);
-        float v_1192 = v_1187.z;
-        uint v_1193 = asuint(v_1192);
-        float v_1194 = v_1187.w;
-        uint v_1195 = asuint(v_1194);
-        uint v_1196 = (v_1189 >> 6u);
-        uint v_1197 = (v_1196 & 31u);
-        uint v_1198 = (v_1191 >> 6u);
-        uint v_1199 = (v_1198 & 31u);
-        uint v_1200 = (v_1195 >> 11u);
-        uint v_1201 = (v_1200 & 31u);
-        float v_1202 = float(v_1197);
-        float v_1203 = float(v_1199);
-        float v_1204 = (0.0322580636f * v_1202);
-        float v_1205 = saturate(v_1204);
-        uint v_1206 = asuint(v_1205);
-        uint v_1207 = (v_1193 >> 6u);
-        uint v_1208 = (v_1207 & 31u);
-        float v_1209 = (0.0322580636f * v_1203);
-        float v_1210 = saturate(v_1209);
-        uint v_1211 = asuint(v_1210);
-        bool v_1212 = (0.0f < v_1205);
-        float v_1213 = float(v_1208);
-        bool v_1214 = (0.0f < v_1210);
-        float v_1215 = (0.0322580636f * v_1213);
-        float v_1216 = saturate(v_1215);
-        uint v_1217 = asuint(v_1216);
-        uint v_1218 = (v_1195 >> 6u);
-        uint v_1219 = (v_1218 & 31u);
-        bool v_1220 = (0.0f < v_1216);
-        float v_1221 = float(v_1219);
-        float v_1222 = (0.0322580636f * v_1221);
-        float v_1223 = saturate(v_1222);
-        uint v_1224 = asuint(v_1223);
-        uint v_1225 = (v_1189 >> 11u);
-        uint v_1226 = (v_1225 & 31u);
-        bool v_1227 = (0.0f < v_1223);
-        float v_1228 = float(v_1226);
-        float v_1229 = (0.0322580636f * v_1228);
-        float v_1230 = saturate(v_1229);
-        uint v_1231 = (v_1191 >> 11u);
-        uint v_1232 = (v_1231 & 31u);
-        float v_1233 = float(v_1232);
-        float v_1234 = (0.0322580636f * v_1233);
-        float v_1235 = saturate(v_1234);
-        uint v_1236 = (v_1193 >> 11u);
-        uint v_1237 = (v_1236 & 31u);
-        float v_1238 = float(v_1237);
-        float v_1239 = (0.0322580636f * v_1238);
-        float v_1240 = saturate(v_1239);
-        uint v_1241 = asuint(v_1240);
-        float v_1242 = float(v_1201);
-        uint v_1243 = asuint(v_1242);
-        float v_1244 = (0.0322580636f * v_1242);
-        float v_1245 = saturate(v_1244);
-        bool v_1246 = !(v_1212);
-        bool v_1247 = (v_1214 ? false : v_1246);
-        bool v_1248 = (v_1220 ? false : v_1247);
-        bool v_1249 = (v_1227 ? false : v_1248);
-        bool has_A = (v_1212 || v_1214 || v_1220 || v_1227);
-        bool has_B = ((0.0f < v_1230) || (0.0f < v_1235) || (0.0f < v_1240) || (0.0f < v_1245));
-        if (!has_A && !has_B) {
-            v_2025 = 0u;
-            v_2026 = 0u;
-        } else {
-            float v_1272 = (v_63 + -1.0f);
-            float v_1273 = (v_62 + -1.0f);
-            uint v_1274 = (0xfffffffeu & v_7);
-            uint v_1275 = (0xfffffffeu & v_8);
-            float v_1287 = (0.125f * max(9.99999975e-06f, v_401));
-            uint v_1283 = uint(v_1272);
-            uint v_1284 = uint(v_1273);
-            uint v_1285 = (2u + v_1274);
-            uint v_1286 = (2u + v_1275);
-            uint v_1290 = min(v_1284, v_1275);
-            uint v_1292 = min(v_1283, v_1285);
-            uint v_1294 = min(v_1284, v_1286);
-            uint v_1296 = min(v_1283, v_1274);
-            float v_1302 = tex2d_A_dc0.Load(int3(int(v_1294), int(v_1292), 0)).x;
-            float v_1304 = tex2d_A_dc0.Load(int3(int(v_1290), int(v_1296), 0)).x;
-            float v_1306 = tex2d_A_dc0.Load(int3(int(v_1290), int(v_1292), 0)).x;
-            float v_1308 = tex2d_A_dc0.Load(int3(int(v_1294), int(v_1296), 0)).x;
-            float v_1315 = frac(0.5f * v_12);
-            float v_1317 = (v_1315 >= 1.0f) ? 0.99999994f : v_1315;
-            float v_1318 = frac(0.5f * v_10);
-            float v_1320 = (v_1318 >= 1.0f) ? 0.99999994f : v_1318;
-            float v_1313 = saturate(0.0158730168f * float(63u & v_1191));
-            float v_1322 = saturate(0.0158730168f * float(63u & v_1189));
-            float v_1325 = saturate(0.0158730168f * float(63u & v_1195));
-            float v_1414 = saturate(0.0158730168f * float(63u & v_1193));
-            float v_1327 = (1.0f - v_1317);
-            float v_1328 = (1.0f - v_1320);
-            float v_1333 = (v_1320 * v_1317);
-            float v_1337 = (v_1327 * v_1320);
-            float v_1341 = (v_1328 * v_1327);
-            float v_1344 = (v_1328 * v_1317);
-            float v_1348 = g_cbv_480.y;
-            float v_1349 = g_cbv_480.z;
-            float v_1357 = (-v_401);
-            float v_1358 = mad(v_393, (1.0f / mad(v_388, v_1302, v_195)), v_1357);
-            float v_1362 = mad(v_393, (1.0f / mad(v_388, v_1304, v_195)), v_1357);
-            float v_1363 = mad(v_393, (1.0f / mad(v_388, v_1306, v_195)), v_1357);
-            float v_1370 = mad(v_393, (1.0f / mad(v_388, v_1308, v_195)), v_1357);
-            float v_1376 = (v_1333 * ((abs(v_1358) < v_1287) ? 1.0f : 0.0f));
-            float v_1390 = (v_1341 * ((abs(v_1362) < v_1287) ? 1.0f : 0.0f));
-            float v_1403 = (v_1337 * ((abs(v_1363) < v_1287) ? 1.0f : 0.0f));
-            float v_1419 = (v_1344 * ((abs(v_1370) < v_1287) ? 1.0f : 0.0f));
-            float v_1422 = ((v_1403 + v_1376) + (v_1419 + v_1390));
-            float v_1425 = mad(v_1414, v_1419, mad(v_1325, v_1390, mad(v_1322, v_1403, (v_1313 * v_1376))));
-            float v_1427 = (1.0f / v_1422);
-            float v_1430 = mad(v_1216, v_1419, mad(v_1223, v_1390, mad(v_1205, v_1403, (v_1210 * v_1376))));
-            float v_1432 = mad(v_1240, v_1419, mad(v_1245, v_1390, mad(v_1230, v_1403, (v_1235 * v_1376))));
-            float v_1438 = saturate(v_1425 * v_1427);
-            float v_1446 = saturate(mad(-v_1425, v_1427, 1.0f));
-            float v_1452 = saturate(v_1430 * v_1427);
-            float v_1457 = saturate(v_1432 * v_1427);
-            float v_1458 = (0.200000003f + v_1438);
-            float v_1464 = (v_1446 * v_1457);
-            float v_1468 = (1.0f / (v_1458 * v_1458));
-            float v_1472 = mad(v_1349, (mad(v_1468, 0.0399999991f, -0.0285999998f) - v_1446), v_1446);
-            float v_1478 = ((v_1152 * v_1452) * v_1472);
-            float v_1484 = (v_1153 * v_1464);
-            if (!(0.0f < v_1478) && !(0.0f < v_1484)) {
-                v_2025 = asuint(v_1484);
-                v_2026 = asuint(v_1478);
+    uint obj_hi = g_obj_word >> 16u;
+    if (!v_1074) {
+        g_mat_word = raw_load1(rv_A_e0, (obj_hi * 32u) + 4u);
+        if (1u == ((g_mat_word >> 2u) & 1u)) {
+            v_1136 = g_cbv_480.w;
+        }
+    }
+    if (!flag_no_obj_rough) {
+        if (2u == v_323) {
+            v_387 = float((uint(255.0f * gb_920.w) >> 7u) & 1u);
+        } else if (need_obj_rough) {
+            uint v_376 = raw_load1(rv_A_e0, (obj_hi * 32u) + 24u);
+            v_387 = 0.00392156886f * float(v_376 & 255u);
+        }
+    }
+
+    float v_1145 = heap_tex2d_u(tbl_A, 0x1400u).Load(pix_i3).x;
+    float v_1163 = max(v_242 ? 1.0f : 0.0f, v_1145);
+
+    float v_2029 = 0.0f;
+    float v_2031 = 0.0f;
+    if (!(v_1151.z <= 0.0f && v_1151.w <= 0.0f)) {
+        uint4 g_bits = asuint(heap_tex2d_u(tbl_B, 0x120u).GatherRed(s0, float2(u_b80_68.z * (1.0f + pix_xf), u_b80_68.w * (1.0f + pix_yf))));
+        float4 wA = saturate(0.0322580636f * float4((g_bits >> 6u) & 31u));
+        float4 wB = saturate(0.0322580636f * float4((g_bits >> 11u) & 31u));
+        if (any(wA > 0.0f) || any(wB > 0.0f)) {
+            Texture2D<float4> tex2d_A_dc0 = heap_tex2d_u(tbl_A, 0xdc0u);
+            uint max_x = uint(u_b80_68.x + -1.0f);
+            uint max_y = uint(u_b80_68.y + -1.0f);
+            uint x0 = min(max_x, pix_x & 0xfffffffeu);
+            uint x1 = min(max_x, (pix_x & 0xfffffffeu) + 2u);
+            uint y0 = min(max_y, pix_y & 0xfffffffeu);
+            uint y1 = min(max_y, (pix_y & 0xfffffffeu) + 2u);
+            float d11 = tex2d_A_dc0.Load(int3(int(x1), int(y1), 0)).x;
+            float d00 = tex2d_A_dc0.Load(int3(int(x0), int(y0), 0)).x;
+            float d01 = tex2d_A_dc0.Load(int3(int(x0), int(y1), 0)).x;
+            float d10 = tex2d_A_dc0.Load(int3(int(x1), int(y0), 0)).x;
+
+            float fx = frac(0.5f * pix_xf); fx = (fx >= 1.0f) ? 0.99999994f : fx;
+            float fy = frac(0.5f * pix_yf); fy = (fy >= 1.0f) ? 0.99999994f : fy;
+            float4 wC = saturate(0.0158730168f * float4(g_bits & 63u));
+
+            float d_thresh = 0.125f * max(9.99999975e-06f, lin_depth);
+            float4 d_vals = float4(d11, d00, d01, d10);
+            float4 lin_d = depth_prod / mad(depth_diff, d_vals, depth_n);
+            float k_11 = (fy * fx) * ((abs(lin_d.x - lin_depth) < d_thresh) ? 1.0f : 0.0f);
+            float k_00 = ((1.0f - fy) * (1.0f - fx)) * ((abs(lin_d.y - lin_depth) < d_thresh) ? 1.0f : 0.0f);
+            float k_01 = ((1.0f - fx) * fy) * ((abs(lin_d.z - lin_depth) < d_thresh) ? 1.0f : 0.0f);
+            float k_10 = ((1.0f - fy) * fx) * ((abs(lin_d.w - lin_depth) < d_thresh) ? 1.0f : 0.0f);
+
+            float k_sum = (k_01 + k_11) + (k_10 + k_00);
+            float inv_k = 1.0f / k_sum;
+            // Original mapping: wC.y->k_11, wC.x->k_01, wC.w->k_00, wC.z->k_10
+            float c_acc = mad(wC.z, k_10, mad(wC.w, k_00, mad(wC.x, k_01, wC.y * k_11)));
+            // wA.y->k_11, wA.x->k_01, wA.w->k_00, wA.z->k_10
+            float a_acc = mad(wA.z, k_10, mad(wA.w, k_00, mad(wA.x, k_01, wA.y * k_11)));
+            float b_acc = mad(wB.z, k_10, mad(wB.w, k_00, mad(wB.x, k_01, wB.y * k_11)));
+
+            float c_norm = saturate(c_acc * inv_k);
+            float c_inv = saturate(mad(-c_acc, inv_k, 1.0f));
+            float a_norm = saturate(a_acc * inv_k);
+            float b_norm = saturate(b_acc * inv_k);
+            float c_p = 0.200000003f + c_norm;
+            float f_val = mad(g_cbv_480.z, (mad(1.0f / (c_p * c_p), 0.0399999991f, -0.0285999998f) - c_inv), c_inv);
+            float w_2031 = (v_1151.z * a_norm) * f_val;
+            float w_2029 = v_1151.w * (c_inv * b_norm);
+            if (!(0.0f < w_2031) && !(0.0f < w_2029)) {
+                v_2029 = w_2029;
+                v_2031 = w_2031;
             } else {
-                float v_1494 = saturate((abs(v_293) - 0.5f) * 2.0f);
-                float v_1502 = (exp2(mad(-v_1348, v_1438, -0.5f)) * v_940);
-                uint v_1509 = raw_load1_s(rv_A_300, 1520u);
-                float v_1515 = asfloat(raw_load1_s(rv_A_300, 1544u));
-                float v_1518 = (5.58823776f * float(v_1509 & 63u));
-                float v_1524 = saturate((abs(v_301) - 0.5f) * 2.0f);
-                float v_1526 = mad(0.0671105608f, (v_1518 + v_12), (0.00583714992f * (v_1518 + v_10)));
-                float v_1530 = saturate((abs(v_297) - 0.5f) * 2.0f);
-                float v_1534 = asfloat(cbv_load4(rv_A_1620, 1872u).w);
-                float4 v_1537 = asfloat(cbv_load4(rv_A_1620, 1888u));
-                float v_1538 = v_1537.y;
-                float v_1539 = v_1537.w;
-                float v_1540 = frac(v_1526);
-                float v_1542 = (v_1540 >= 1.0f) ? 0.99999994f : v_1540;
-                float v_1543 = (v_1524 + v_1530);
-                float v_1546 = frac(52.9829178f * v_1542);
-                float v_1548 = (v_1546 >= 1.0f) ? 0.99999994f : v_1546;
-                float v_1553 = ((v_1543 + v_1494) * v_1548);
-                float v_1554 = (0.0238732416f * v_1515);
-                bool v_1557 = (v_1553 < v_1524);
-                bool v_1559 = (v_1557 || (v_1553 < v_1543));
-                float v_1564 = asfloat(cbv_load4(rv_A_1620, 2752u).w);
-                float v_1565 = (v_1559 ? v_1502 : v_569);
-                float v_1567 = (v_1557 ? v_569 : v_567);
-                float v_1573 = mad(v_1538, v_1567, 0.5f);
-                float v_1574 = mad(v_1538, v_1565, 0.5f);
-                float4 v_1583 = tex2d_A_a80.SampleLevel(s2, float2(0.075000003f * (v_1538 * v_1567), 0.075000003f * mad(v_1538, v_1565, v_1554)), 0.0f);
-                float v_1584 = v_1583.y;
-                float v_1585 = v_1583.z;
-                float v_1597 = max_zero(log2(mad((v_1564 * v_1438), v_1539, 1.0f)));
-                float v_1599 = mad(v_1538, v_1565, v_1585);
-                float v_1601 = (mad(v_1538, v_1567, v_1554) + v_1584);
-                float v_1606 = tex2d_A_1360.SampleLevel(s2, float2((v_1573 - v_1554) - v_1584, v_1574 - v_1585), v_1597).z;
-                float v_1608 = tex2d_A_1360.SampleLevel(s2, float2(v_1601, v_1599), v_1597).z;
-                float v_1616 = (v_1534 * ((v_1606 + v_1608) * 0.5f));
-                v_2025 = asuint(v_1616 * v_1484);
-                v_2026 = asuint(v_1616 * v_1478);
+                float nz_w = saturate((abs(N.z) - 0.5f) * 2.0f);
+                float nx_w = saturate((abs(N.x) - 0.5f) * 2.0f);
+                float ny_w = saturate((abs(N.y) - 0.5f) * 2.0f);
+                float j_off = 5.58823776f * float(u_300_1520 & 63u);
+                float h1 = frac(mad(0.0671105608f, j_off + pix_xf, 0.00583714992f * (j_off + pix_yf)));
+                if (h1 >= 1.0f) h1 = 0.99999994f;
+                float h2 = frac(52.9829178f * h1);
+                if (h2 >= 1.0f) h2 = 0.99999994f;
+                float nxy_w = nx_w + ny_w;
+                float pick = (nxy_w + nz_w) * h2;
+                bool use_z_alt = (pick < nx_w);
+                bool use_y_alt = use_z_alt || (pick < nxy_w);
+
+                float4 u_1620_1888 = asfloat(u_load4(rv_A_1620, 1888u));
+                float u_1620_1872w = asfloat(u_load4(rv_A_1620, 1872u).w);
+                float u_1620_2752w = asfloat(u_load4(rv_A_1620, 2752u).w);
+                float z_proj = exp2(mad(-g_cbv_480.y, c_norm, -0.5f)) * v_940;
+                float rel_x = world_pos.x - cam_pos.x;
+                float rel_y = world_pos.y - cam_pos.y;
+                float px = use_z_alt ? rel_y : rel_x;
+                float py = use_y_alt ? z_proj : rel_y;
+
+                float phase = 0.0238732416f * u_300_1544;
+                float2 d_uv = heap_tex2d_u(tbl_A, 0xa80u).SampleLevel(s2, float2(0.075000003f * (u_1620_1888.y * px), 0.075000003f * mad(u_1620_1888.y, py, phase)), 0.0f).yz;
+                float lod = max_zero(log2(mad(u_1620_2752w * c_norm, u_1620_1888.w, 1.0f)));
+                Texture2D<float4> tex2d_A_1360 = heap_tex2d_u(tbl_A, 0x1360u);
+                float s1_v = tex2d_A_1360.SampleLevel(s2, float2((mad(u_1620_1888.y, px, 0.5f) - phase) - d_uv.x, mad(u_1620_1888.y, py, 0.5f) - d_uv.y), lod).z;
+                float s2_v = tex2d_A_1360.SampleLevel(s2, float2(mad(u_1620_1888.y, px, phase) + d_uv.x, mad(u_1620_1888.y, py, d_uv.y)), lod).z;
+                float c_scale = u_1620_1872w * ((s1_v + s2_v) * 0.5f);
+                v_2029 = c_scale * w_2029;
+                v_2031 = c_scale * w_2031;
             }
         }
-        v_2029 = v_2025;
-        v_2030 = v_2026;
     }
-    float v_2031 = asfloat(v_2030);
-    bool v_2032 = (0.0f < v_2031);
-    if (v_2032) {
-        float v_2035 = (0.000125000006f * v_940);
-        float v_2036 = log2(v_2035);
-        float v_2037 = (0.318309873f * v_2031);
-        float v_2038 = (0.25f * v_2036);
-        float v_2039 = exp2(v_2038);
-        RawView rv_A_3a0 = make_raw(table_entry(tbl_A, 0x3a0u));
-        float4 v_2062 = float4(asfloat(raw_load1_s(rv_A_3a0, 84u)), 0, 0, 0);
-        float v_2063 = v_2062.x;
-        RawView rv_B_0 = make_raw(table_entry(tbl_B, 0x0u));
-        float4 v_2085 = float4(asfloat(raw_load3_s(rv_B_0, 272u)), 0);
-        float v_2086 = v_2085.x;
-        float v_2087 = v_2085.y;
-        float v_2088 = v_2085.z;
-        float4 v_2093 = float4(asfloat(raw_load3_s(rv_B_0, 300u)), 0);
-        float v_2094 = v_2093.x;
-        float v_2095 = v_2093.y;
-        float v_2096 = v_2093.z;
-        Texture1D<float4> tex1d_A_1320 = heap_tex1d(table_entry(tbl_A, 0x1320u));
-        float4 v_2106 = tex1d_A_1320.SampleLevel(s0, v_2039, 0.0f);
-        float v_2107 = v_2106.x;
-        float v_2108 = v_2106.y;
-        float v_2109 = v_2106.z;
-        float v_2110 = (v_2088 + v_2088);
-        float v_2111 = (-v_2087);
-        float v_2115 = (v_2111 * v_297);
-        float v_2120 = (v_2063 * v_2094);
-        float v_2124 = (v_2063 * v_2095);
-        float v_2128 = (v_2063 * v_2096);
-        float v_2129 = (v_2088 - v_2110);
-        float v_2130 = (-v_2086);
-        float v_2131 = mad(v_2130, v_301, v_2115);
-        float v_2132 = (0.0f - v_2129);
-        float v_2133 = (-v_2129);
-        float v_2134 = mad(v_2133, v_293, v_2131);
-        float v_2135 = saturate(v_2134);
-        float v_2136 = abs(v_2132);
-        float v_2137 = (1.0f - v_2136);
-        float v_2142 = (v_2037 * v_2135);
-        float v_2143 = (v_2137 * v_2137);
-        float v_2144 = (0.980000019f * v_2137);
-        float v_2145 = (v_2143 * v_2143);
-        float v_2150 = (v_2144 * v_2145);
-        float v_2151 = (0.0199999996f + v_2150);
-        float v_2156 = (v_2151 * v_2142);
-        float v_2161 = (v_2120 * v_2107);
-        float v_2166 = (v_2124 * v_2108);
-        float v_2171 = (v_2128 * v_2109);
-        float v_2176 = (v_2161 * v_2156);
-        uint v_2177 = asuint(v_2176);
-        float v_2181 = (v_2166 * v_2156);
-        uint v_2182 = asuint(v_2181);
-        float v_2186 = (v_2171 * v_2156);
-        uint v_2187 = asuint(v_2186);
-        v_2189 = v_2187;
-        v_2190 = v_2182;
-        v_2191 = v_2177;
-    } else {
-        v_2189 = 0u;
-        v_2190 = 0u;
-        v_2191 = 0u;
+
+    float3 diff_acc = float3(0.0f, 0.0f, 0.0f);
+    float3 amb_acc = float3(0.0f, 0.0f, 0.0f);
+    float3 spec_acc = float3(0.0f, 0.0f, 0.0f);
+
+    if (0.0f < v_2031) {
+        float t_arg = exp2(0.25f * log2(0.000125000006f * v_940));
+        float u_3a0_84 = asfloat(u_load1(make_raw_u(tbl_A, 0x3a0u), 84u));
+        RawView rv_B_0 = make_raw_u(tbl_B, 0x0u);
+        float3 u_b0_272 = asfloat(u_load3(rv_B_0, 272u));
+        float3 u_b0_300 = asfloat(u_load3(rv_B_0, 300u));
+        float3 tex_val = heap_tex1d_u(tbl_A, 0x1320u).SampleLevel(s0, t_arg, 0.0f).xyz;
+        float ndotl_u = saturate(mad(u_b0_272.z, N.z, mad(-u_b0_272.x, N.y, -u_b0_272.y * N.x)));
+        float one_minus = 1.0f - abs(u_b0_272.z);
+        float om2 = one_minus * one_minus;
+        float fres = 0.0199999996f + ((0.980000019f * one_minus) * (om2 * om2));
+        float w = fres * ((0.318309873f * v_2031) * ndotl_u);
+        diff_acc = ((u_3a0_84 * u_b0_300) * tex_val) * w;
     }
-    float v_2192 = (0.125f * v_15);
-    float v_2194 = (0.125f * v_240);
-    uint v_2196 = uint(v_2192);
-    uint v_2197 = uint(v_2194);
-    Texture3D<float4> tex3d_B_140 = heap_tex3d(table_entry(tbl_B, 0x140u));
-    float4 v_2205 = tex3d_B_140.Load(int4(int(v_2196), int(v_2197), int(0u), 0));
-    float v_2206 = v_2205.x;
-    uint v_2207 = asuint(v_2206);
-    bool v_2208 = (0xffffffffu != v_2207);
-    float v_5917_f = 0.0f; float v_5918_f = 0.0f; float v_5919_f = 0.0f;
-    float v_5920_f = asfloat(v_2189); float v_5921_f = asfloat(v_2190); float v_5922_f = asfloat(v_2191);
-    float v_5923_f = 0.0f; float v_5924_f = 0.0f; float v_5925_f = 0.0f;
-    if (v_2208) {
-        uint word_min = (65535u & v_2207);
-        uint word_max = (v_2207 >> 16u);
+
+    // Tile light loop
+    Texture3D<float4> tex3d_B_140 = heap_tex3d_u(tbl_B, 0x140u);
+    uint tile_x = pix_x >> 3u;
+    uint tile_y = pix_y >> 3u;
+    uint word_range = asuint(tex3d_B_140.Load(int4(int(tile_x), int(tile_y), 0, 0)).x);
+    if (0xffffffffu != word_range) {
+        uint word_min = 65535u & word_range;
+        uint word_max = word_range >> 16u;
         if (word_min <= word_max) {
-            RawView rv_A_360 = make_raw(table_entry(tbl_A, 0x360u));
-            RawView rv_B_60 = make_raw(table_entry(tbl_B, 0x60u));
-            Texture2D<float4> tex2d_A_f20 = heap_tex2d(table_entry(tbl_A, 0xf20u));
-            Texture2D<float4> tex2d_A_1220 = heap_tex2d(table_entry(tbl_A, 0x1220u));
-            Texture2D<float4> tex2d_A_c80 = heap_tex2d(table_entry(tbl_A, 0xc80u));
-            RawView rv_A_140 = make_raw(table_entry(tbl_A, 0x140u));
-            RawView rv_A_3c0 = make_raw(table_entry(tbl_A, 0x3c0u));
-            float v_2219 = (1.0f - v_967);
-            uint v_2220 = (3u & v_121);
-            bool v_2221 = (1u == v_2220);
-            bool v_2222 = !(v_2221);
-            bool v_2223 = (v_2221 ? false : v_198);
-            float v_2224 = asfloat(v_387);
-            float v_2225 = (1.0f - v_2224);
-            uint v_2226 = asuint(v_2225);
-            float v_2228 = (1.0f - v_1163);
-            uint v_2238 = (7u & v_7);
-            uint v_2244 = (1u & v_8);
-            bool v_2245 = (1u == v_2244);
-            float v_2257 = (-v_1007);
-            float v_2258 = (-v_1012);
-            float v_2259 = (-v_1014);
-            float v_2266 = (-1.44269502f * v_877);
-            float v_2267 = (-1.44269502f * v_898);
-            float v_2268 = (-1.44269502f * v_907);
-            float v_2272 = asfloat(v_1136);
-            float v_2273 = (1.0f - v_984);
-            float v_2274 = (v_2273 * v_2273);
-            float v_2275 = (v_2274 * v_2274);
-            float v_2280 = (v_2275 * v_2273);
-            float v_2282 = asfloat(v_1073);
-            float v_2283 = (v_944 - v_2282);
-            float v_2284 = asfloat(v_1072);
-            float v_2285 = (v_944 - v_2284);
-            float v_2286 = asfloat(v_1071);
-            float v_2287 = (v_944 - v_2286);
+            RawView rv_A_360 = make_raw_u(tbl_A, 0x360u);
+            RawView rv_B_60 = make_raw_u(tbl_B, 0x60u);
+            RawView rv_A_140 = make_raw_u(tbl_A, 0x140u);
+            RawView rv_A_3c0 = make_raw_u(tbl_A, 0x3c0u);
+            Texture2D<float4> tex2d_A_f20 = heap_tex2d_u(tbl_A, 0xf20u);
+            Texture2D<float4> tex2d_A_1220 = heap_tex2d_u(tbl_A, 0x1220u);
+            Texture2D<float4> tex2d_A_c80 = heap_tex2d_u(tbl_A, 0xc80u);
+
+            // Hoist diffuse probe lookup into light loop (skipped when tile has 0 lights)
+            float3 probe_diff;
+            {
+                float z_f = max_zero(15.0f * gb_920.z);
+                float z0 = floor(z_f);
+                float u_base = mad(gb_920.x, 0.05859375f, 0.001953125f);
+                float v_coord = mad(gb_920.y, 0.9375f, 0.03125f);
+                Texture2D<float4> tex2d_A_ba0 = heap_tex2d_u(tbl_A, 0xba0u);
+                float3 p0 = tex2d_A_ba0.SampleLevel(s1, float2(mad(0.0625f, z0, u_base), v_coord), 0.0f).xyz;
+                float3 p1 = tex2d_A_ba0.SampleLevel(s1, float2(mad(0.0625f, 1.0f + z0, u_base), v_coord), 0.0f).xyz;
+                float z_frac = frac(z_f);
+                if (z_frac >= 1.0f) z_frac = 0.99999994f;
+                probe_diff = 0.318309873f * mad(p1 - p0, z_frac, p0);
+            }
+
+            // Hoist uniform shadow parameters out of the light loop
+            uint u_cb128z = u_load4(rv_A_1640, 128u).z;
+            uint u_sh_bit = 1u & u_cb128z;
+            bool u_sh_b1 = (u_sh_bit == 1u);
+            uint u_sh_div = u_sh_bit + 1u;
+            float u_sh_scale = 1.0f / (u_sh_b1 ? 15.0f : 255.0f);
+            uint u_sh_mask = ((u_cb128z << 2u) & 4u) ^ 7u;
+            uint u_sh_mul = (((u_cb128z << 2u) & 4u) ^ 4u) + 4u;
+            uint u_cb80x = u_load4(rv_A_1640, 80u).x;
+            uint u_cb80_recip;
+            {
+                uint r0 = uint(4.29496678e+09f * (1.0f / float(u_cb80x)));
+                uint rem = (0u - u_cb80x) * r0;
+                u_cb80_recip = r0 + uint((uint64_t(r0) * uint64_t(rem)) >> 32u);
+            }
+            uint u_pix_x_masked = (pix_x >> u_sh_bit) & u_sh_mask;
+
+            // Precompute base roughness terms inside active light block
+            float ndotv2 = v_984 * v_984;
+            RoughTerms base_rt = calc_rough_terms(roughness, ndotv2);
+
+            bool mat_flag_1 = (1u == (3u & v_121));
+            bool mat_not_1 = !mat_flag_1;
+            bool mat_mask_cond = (mat_flag_1 ? false : flag_no_obj_rough);
+            float3 fog_k = float3(-1.44269502f * v_877, -1.44269502f * v_898, -1.44269502f * v_907);
+
             for (uint word_idx = word_min; word_idx <= word_max; ++word_idx) {
-                uint word_mask = asuint(tex3d_B_140.Load(int4(int(v_2196), int(v_2197), int(word_idx + 1u), 0)).x);
+                uint word_mask = asuint(tex3d_B_140.Load(int4(int(tile_x), int(tile_y), int(word_idx + 1u), 0)).x);
                 while (word_mask != 0u) {
                     uint bit_idx = firstbitlow(word_mask);
                     word_mask &= ~(1u << bit_idx);
-                    uint v_2333 = bit_idx + (word_idx << 5u);
-                    uint v_2334 = (v_2333 << 9u);
-                    float4 v_2356 = asfloat(raw_load4_s(rv_A_360, (v_2334 | 64u)));
-                    float v_2357 = v_2356.x;
-                    uint v_2358 = asuint(v_2357);
-                    float4 v_2364 = float4(v_2356.yzw, 0.0f);
-                    float v_2365 = v_2364.x;
-                    uint v_2366 = asuint(v_2365);
-                    float v_2367 = v_2364.y;
-                    uint v_2368 = asuint(v_2367);
-                    float v_2369 = v_2364.z;
-                    uint v_2370 = asuint(v_2369);
-                    uint v_2371 = (v_2370 >> 24u);
-                    float v_2372 = float(v_2371);
-                    float v_2373 = (0.00392156886f * v_2372);
-                    bool v_2374 = (0.0f >= v_2373);
-                    if (v_2374) {
-                        v_2400 = v_997;
-                        v_2401 = v_1017;
-                        v_2402 = v_1026;
-                        v_2403 = v_968;
-                    } else {
-                        float v_2376 = mad(v_2373, v_2219, v_967);
-                        uint v_2377 = asuint(v_2376);
-                        float v_2378 = (v_2376 * v_2376);
-                        float v_2386 = max(0.00100000005f, v_2378);
-                        uint v_2387 = asuint(v_2386);
-                        float v_2388 = (v_2386 * v_2386);
-                        float v_2389 = (-v_2386);
-                        float v_2390 = mad(v_2389, v_2386, 1.0f);
-                        float v_2391 = mad(v_1005, v_2390, v_2388);
-                        float v_2392 = (-0.0799999982f + v_2376);
-                        float v_2393 = sqrt(v_2391);
-                        uint v_2394 = asuint(v_2393);
-                        float v_2395 = (1.0869565f * v_2392);
-                        float v_2396 = saturate(v_2395);
-                        uint v_2397 = asuint(v_2396);
-                        v_2400 = v_2387;
-                        v_2401 = v_2394;
-                        v_2402 = v_2397;
-                        v_2403 = v_2377;
-                    }
-                    uint v_2404 = (v_2334 + 32u);
-                    float4 v_2409 = asfloat(raw_load4_s(rv_A_360, v_2334));
-                    float v_2410 = v_2409.x;
-                    float v_2411 = v_2409.y;
-                    float v_2412 = v_2409.z;
-                    float v_2413 = v_2409.w;
-                    uint v_2414 = asuint(v_2413);
-                    uint v_2415 = (v_2334 + 16u);
-                    float4 v_2420 = asfloat(raw_load4_s(rv_A_360, v_2415));
-                    float v_2421 = v_2420.x;
-                    uint v_2422 = asuint(v_2421);
-                    float v_2423 = v_2420.y;
-                    uint v_2424 = asuint(v_2423);
-                    float v_2425 = v_2420.z;
-                    uint v_2426 = asuint(v_2425);
-                    float v_2427 = v_2420.w;
-                    uint v_2428 = asuint(v_2427);
-                    float4 v_2433 = asfloat(raw_load4_s(rv_A_360, v_2404));
-                    float v_2434 = v_2433.x;
-                    uint v_2435 = asuint(v_2434);
-                    float v_2436 = v_2433.y;
-                    uint v_2437 = asuint(v_2436);
-                    float v_2438 = v_2433.z;
-                    uint v_2439 = asuint(v_2438);
-                    float v_2440 = v_2433.w;
-                    uint v_2441 = asuint(v_2440);
-                    uint v_2442 = (v_2424 & 65535u);
-                    float v_2443 = f16tof32(v_2442);
-                    uint v_2444 = (v_2424 >> 16u);
-                    float v_2445 = f16tof32(v_2444);
-                    uint v_2446 = (v_2426 & 65535u);
-                    float v_2447 = f16tof32(v_2446);
-                    float v_2448 = (v_2411 - v_411);
-                    uint v_2449 = (131072u & v_2426);
-                    float v_2450 = (v_2443 * v_2443);
-                    float v_2451 = mad(v_2445, v_2445, v_2450);
-                    float v_2452 = (v_2448 * v_2448);
-                    float v_2453 = mad(v_2447, v_2447, v_2451);
-                    uint v_2454 = (v_2435 >> 16u);
-                    uint v_2455 = (v_2435 & 65535u);
-                    float v_2456 = f16tof32(v_2455);
-                    float v_2457 = f16tof32(v_2454);
-                    uint v_2458 = (v_2437 & 65535u);
-                    float v_2459 = f16tof32(v_2458);
-                    float v_2460 = rsqrt(v_2453);
-                    uint v_2461 = (v_2441 >> 16u);
-                    float v_2462 = (v_2456 * v_2456);
-                    uint v_2463 = (v_2441 & 65535u);
-                    float v_2464 = f16tof32(v_2463);
-                    uint v_2465 = asuint(v_2464);
-                    float v_2466 = f16tof32(v_2461);
-                    uint v_2467 = asuint(v_2466);
-                    bool v_2468 = (v_2449 == 0u);
-                    float v_2469 = mad(v_2457, v_2457, v_2462);
-                    float v_2470 = (v_2410 - v_407);
-                    float v_2475 = (v_2443 * v_2460);
-                    uint v_2476 = asuint(v_2475);
-                    float v_2480 = (v_2445 * v_2460);
-                    uint v_2481 = asuint(v_2480);
-                    float v_2485 = (v_2447 * v_2460);
-                    uint v_2486 = asuint(v_2485);
-                    float v_2487 = mad(v_2459, v_2459, v_2469);
-                    float v_2488 = (v_2412 - v_415);
-                    float v_2489 = mad(v_2470, v_2470, v_2452);
-                    float v_2495 = rsqrt(v_2487);
-                    float v_2496 = mad(v_2488, v_2488, v_2489);
-                    uint v_2497 = asuint(v_2496);
-                    uint v_2500 = (v_2426 >> 30u);
-                    float v_2505 = rsqrt(v_2496);
-                    float v_2510 = (v_2459 * v_2495);
-                    uint v_2511 = asuint(v_2510);
-                    float v_2515 = (v_2457 * v_2495);
-                    uint v_2516 = asuint(v_2515);
-                    float v_2520 = (v_2456 * v_2495);
-                    uint v_2521 = asuint(v_2520);
-                    float v_2522 = sqrt(v_2496);
-                    float v_2533 = (v_2505 * v_2470);
-                    uint v_2534 = asuint(v_2533);
-                    float v_2535 = asfloat(v_2511);
-                    float v_2536 = asfloat(v_2481);
-                    float v_2541 = (v_2535 * v_2536);
-                    float v_2542 = asfloat(v_2516);
-                    float v_2543 = asfloat(v_2486);
-                    float v_2548 = (v_2542 * v_2543);
-                    float v_2549 = asfloat(v_2521);
-                    float v_2553 = (v_2549 * v_2543);
-                    float v_2554 = asfloat(v_2476);
-                    float v_2558 = (v_2535 * v_2554);
-                    float v_2561 = (v_2542 * v_2554);
-                    float v_2564 = (v_2549 * v_2536);
-                    float v_2565 = (v_2541 - v_2548);
-                    uint v_2566 = asuint(v_2565);
-                    float v_2570 = (v_2505 * v_2448);
-                    uint v_2571 = asuint(v_2570);
-                    float v_2572 = (v_2553 - v_2558);
-                    uint v_2573 = asuint(v_2572);
-                    float v_2577 = (v_2505 * v_2488);
-                    uint v_2578 = asuint(v_2577);
-                    float v_2579 = (v_2561 - v_2564);
-                    uint v_2580 = asuint(v_2579);
-                    if (v_2468 ? false : v_2222) continue;
-                    uint v_2589 = (v_2426 >> 26u);
-                    uint v_2590 = (1u & v_2589);
-                    bool v_2591 = (1u == v_2590);
-                    bool v_2592 = (v_2468 ? v_2221 : true);
-                    if (v_2591 && v_2592) continue;
-                    bool v_2595 = (v_2468 && v_2223);
-                    bool v_2596 = (v_2591 ? v_2595 : v_198);
-                    if (v_2596) {
-                        v_2612 = 1065353216u;
-                    } else {
-                        uint v_2598 = (v_2426 >> 22u);
-                        uint v_2599 = (v_2426 >> 23u);
-                        uint v_2600 = (1u & v_2598);
-                        uint v_2601 = (1u & v_2599);
-                        bool v_2602 = (1u == v_2600);
-                        bool v_2603 = (v_2468 && v_2222);
-                        bool v_2604 = (v_2591 ? v_2603 : true);
-                        bool v_2605 = (v_2602 && v_2604);
-                        uint v_2606 = (v_2605 ? v_387 : 1065353216u);
-                        bool v_2607 = (1u == v_2601);
-                        bool v_2608 = (v_2607 && v_2604);
-                        uint v_2609 = (v_2608 ? v_2226 : v_2606);
-                        v_2612 = v_2609;
-                    }
-                    float v_2613 = asfloat(v_2612);
-                    float v_2617 = (v_2613 * v_1163);
-                    uint v_2618 = asuint(v_2617);
-                    uint v_2619 = (v_2426 >> 20u);
-                    uint v_2620 = (16777216u & v_2426);
-                    bool v_2621 = (v_2620 == 0u);
-                    uint v_2622 = (1u & v_2619);
-                    bool v_2623 = (1u == v_2622);
-                    uint v_2624 = (v_2426 >> 21u);
-                    bool v_2625 = (v_2468 && v_2222);
-                    bool v_2626 = (v_2591 ? v_2625 : true);
-                    bool v_2627 = (v_2623 && v_2626);
-                    uint v_2628 = (v_2627 ? v_2618 : v_2612);
-                    uint v_2629 = (1u & v_2624);
-                    float v_2630 = asfloat(v_2628);
-                    float v_2634 = (v_2630 * v_2228);
-                    uint v_2635 = asuint(v_2634);
-                    bool v_2636 = (1u == v_2629);
-                    bool v_2637 = (v_2636 && v_2626);
-                    uint v_2638 = (v_2637 ? v_2635 : v_2628);
-                    bool v_2639 = (v_2621 && v_2626);
-                    if (v_2639) {
-                        v_2718 = v_2638;
-                    } else {
-                        uint v_2641 = (v_2334 + 60u);
-                        float4 v_2646 = float4(asfloat(raw_load1_s(rv_A_360, v_2641)), 0, 0, 0);
-                        float v_2647 = v_2646.x;
-                        uint v_2648 = asuint(v_2647);
-                        bool v_2649 = (v_2648 < 16777216u);
-                        if (v_2649) {
-                            v_2697 = 1065353216u;
+                    uint light_idx = bit_idx + (word_idx << 5u);
+                    uint l_base = light_idx << 9u;
+
+                    // Stage A: load offset 16u and cull by material flags
+                    uint4 l_16 = raw_load4(rv_A_360, l_base + 16u);
+                    uint l_flags = l_16.z;
+                    bool f_17 = ((131072u & l_flags) == 0u);
+                    if (f_17 ? false : mat_not_1) continue;
+                    bool f_26 = (1u == (1u & (l_flags >> 26u)));
+                    bool c_26 = (f_17 ? mat_flag_1 : true);
+                    if (f_26 && c_26) continue;
+
+                    // Stage B: load position (offset 0u) and compute clip-plane attenuation
+                    float4 l_0 = asfloat(raw_load4(rv_A_360, l_base));
+                    float3 delta = l_0.xyz - world_pos;
+
+                    float clip_atten;
+                    {
+                        bool cond_a = (f_26 ? (f_17 && mat_mask_cond) : flag_no_obj_rough);
+                        float w_base;
+                        bool cond_b = (f_26 ? (f_17 && mat_not_1) : true);
+                        if (cond_a) {
+                            w_base = 1.0f;
                         } else {
-                            float v_2651 = (-v_2448);
-                            float v_2653 = (-v_2470);
-                            uint v_2654 = (v_2648 >> 24u);
-                            float v_2655 = (-v_2488);
-                            uint v_2658 = 0u;
-                            v_2659 = 1065353216u;
-                            for (;;) {
-                                uint v_2660 = (v_2658 << 5u);
-                                uint v_2661 = (v_2658 + 1u);
-                                uint v_2662 = (v_2660 | 16u);
-                                uint v_2663 = (v_2662 + 144u);
-                                uint v_2664 = (v_2334 + v_2663);
-                                float4 v_2669 = asfloat(raw_load4_s(rv_A_360, v_2664));
-                                float v_2670 = v_2669.x;
-                                float v_2671 = v_2669.y;
-                                float v_2672 = v_2669.z;
-                                float v_2673 = v_2669.w;
-                                float v_2677 = (v_2651 * v_2671);
-                                float v_2678 = mad(v_2653, v_2670, v_2677);
-                                bool v_2679 = (v_2661 >= v_2654);
-                                float v_2680 = mad(v_2655, v_2672, v_2678);
-                                float v_2681 = (v_2680 + v_2673);
-                                float v_2682 = saturate(v_2681);
-                                float v_2683 = (v_2682 * v_2682);
-                                float v_2684 = asfloat(v_2659);
-                                float v_2689 = (v_2683 * v_2684);
-                                uint v_2690 = asuint(v_2689);
-                                v_2659 = v_2690;
-                                v_2658 = v_2661;
-                                if (v_2679) break;
-                            }
-                            v_2697 = v_2659;
+                            float w0 = (((1u & (l_flags >> 22u)) == 1u) && cond_b) ? v_387 : 1.0f;
+                            w_base = (((1u & (l_flags >> 23u)) == 1u) && cond_b) ? (1.0f - v_387) : w0;
                         }
-                        float v_2698 = asfloat(v_2697);
-                        float v_2699 = (1.0f - v_2698);
-                        uint v_2700 = asuint(v_2699);
-                        uint v_2701 = (v_2426 >> 27u);
-                        uint v_2702 = (1u & v_2701);
-                        bool v_2703 = (1u == v_2702);
-                        bool v_2704 = (v_2703 && v_2626);
-                        uint v_2705 = (v_2704 ? v_2700 : v_2697);
-                        float v_2706 = asfloat(v_2705);
-                        float v_2707 = asfloat(v_2638);
-                        float v_2712 = (v_2706 * v_2707);
-                        uint v_2713 = asuint(v_2712);
-                        v_2718 = v_2713;
+                        if (((1u & (l_flags >> 20u)) == 1u) && cond_b) {
+                            w_base *= v_1163;
+                        }
+                        if (((1u & (l_flags >> 21u)) == 1u) && cond_b) {
+                            w_base *= (1.0f - v_1163);
+                        }
+                        if (((16777216u & l_flags) == 0u) && cond_b) {
+                            clip_atten = w_base;
+                        } else {
+                            uint p_info = raw_load1(rv_A_360, l_base + 60u);
+                            float p_atten = 1.0f;
+                            if (p_info >= 16777216u) {
+                                uint p_cnt = p_info >> 24u;
+                                uint p_idx = 0u;
+                                for (;;) {
+                                    float4 pl = asfloat(raw_load4(rv_A_360, l_base + ((p_idx << 5u) | 16u) + 144u));
+                                    float d_pl = saturate(mad(-delta.z, pl.z, mad(-delta.x, pl.x, -delta.y * pl.y)) + pl.w);
+                                    p_atten *= (d_pl * d_pl);
+                                    p_idx += 1u;
+                                    if (p_idx >= p_cnt) break;
+                                }
+                            }
+                            if (((1u & (l_flags >> 27u)) == 1u) && cond_b) {
+                                p_atten = 1.0f - p_atten;
+                            }
+                            clip_atten = p_atten * w_base;
+                        }
                     }
-                    float v_2719 = asfloat(v_2718);
-                    bool v_2720 = (0.0f < v_2719);
-                    bool v_2721 = (0.0f > v_2719);
-                    bool v_2722 = (v_2720 || v_2721);
-                    if (!v_2722) continue;
-                    uint v_2725 = (v_2334 + 80u);
-                    float4 v_2730 = asfloat(raw_load4_s(rv_A_360, v_2725));
-                    float v_2731 = v_2730.x;
-                    uint v_2732 = asuint(v_2731);
-                    float v_2733 = v_2730.y;
-                    uint v_2734 = asuint(v_2733);
-                    float v_2735 = v_2730.z;
-                    float v_2736 = v_2730.w;
-                    uint v_2737 = asuint(v_2736);
-                    uint v_2738 = (v_2734 & 511u);
-                    bool v_2739 = (v_2738 == 511u);
-                    if (v_2739) {
-                        v_2901 = 1065353216u;
-                    } else {
-                        uint v_2741 = (v_2738 << 3u);
-                        float4 v_2762 = float4(asfloat(raw_load2_s(rv_B_60, v_2741)), 0, 0);
-                        float v_2763 = v_2762.x;
-                        uint v_2764 = asuint(v_2763);
-                        float v_2765 = v_2762.y;
-                        uint v_2766 = asuint(v_2765);
-                        uint v_2767 = (v_2766 + v_7);
-                        uint v_2768 = (v_2764 + v_8);
-                        float4 v_2769 = asfloat(cbv_load4(rv_A_1640, 128u));
-                        float v_2770 = v_2769.z;
-                        uint v_2771 = asuint(v_2770);
-                        uint v_2772 = uint(int(v_2767) >> 31u);
-                        uint v_2773 = uint(int(v_2768) >> 31u);
-                        uint v_2774 = (v_2772 >> 29u);
-                        uint v_2775 = (v_2773 >> 29u);
-                        uint v_2776 = (v_2767 + v_2774);
-                        uint v_2777 = (v_2768 + v_2775);
-                        uint v_2778 = uint(int(v_2776) >> 3u);
-                        uint v_2779 = uint(int(v_2777) >> 3u);
-                        uint v_2780 = (1u & v_2771);
-                        bool v_2781 = (v_2780 == 1u);
-                        float4 v_2787 = tex2d_A_f20.Load(int3(int(v_2779), int(v_2778), 0));
-                        float v_2788 = v_2787.x;
-                        uint v_2789 = asuint(v_2788);
-                        float v_2790 = (v_2781 ? 15.0f : 255.0f);
-                        float v_2791 = (1.0f / v_2790);
-                        float v_2792 = float(v_2789);
-                        float v_2797 = (v_2792 * v_2791);
-                        uint v_2798 = asuint(v_2797);
-                        bool v_2799 = (255u < v_2789);
-                        if (v_2799) {
-                            uint v_2802 = (v_2780 + 1u);
-                            uint v_2803 = (0xffffff00u + v_2789);
-                            float v_2804 = float(v_2802);
-                            uint v_2805 = (v_2771 << 2u);
-                            uint v_2806 = (v_2805 & 4u);
-                            float v_2807 = (1.0f / v_2804);
-                            uint v_2808 = (v_2806 ^ 4u);
-                            uint v_2809 = (v_2806 ^ 7u);
-                            uint v_2810 = (v_2808 + 4u);
-                            float v_2811 = (4.29496678e+09f * v_2807);
-                            float4 v_2812 = asfloat(cbv_load4(rv_A_1640, 80u));
-                            float v_2813 = v_2812.x;
-                            uint v_2814 = asuint(v_2813);
-                            float v_2815 = float(v_2814);
-                            uint v_2816 = (0u - v_2814);
-                            float v_2817 = (1.0f / v_2815);
-                            float v_2818 = (4.29496678e+09f * v_2817);
-                            uint v_2819 = uint(v_2818);
-                            uint v_2820 = uint(v_2811);
-                            uint v_2821 = (v_2816 * v_2819);
-                            uint64_t v_2822 = uint64_t(v_2819);
-                            uint64_t v_2823 = uint64_t(v_2821);
-                            uint64_t v_2824 = (v_2822 * v_2823);
-                            uint64_t v_2825 = (v_2824 >> 32u);
-                            uint v_2826 = uint(v_2825);
-                            uint v_2827 = (v_2819 + v_2826);
-                            uint v_2828 = (v_2780 ^ 0xffffffffu);
-                            uint64_t v_2829 = uint64_t(v_2803);
-                            uint64_t v_2830 = uint64_t(v_2827);
-                            uint64_t v_2831 = (v_2829 * v_2830);
-                            uint64_t v_2832 = (v_2831 >> 32u);
-                            uint v_2833 = uint(v_2832);
-                            uint v_2834 = (v_2828 * v_2820);
-                            uint v_2835 = (v_2833 * v_2814);
-                            uint64_t v_2836 = uint64_t(v_2820);
-                            uint64_t v_2837 = uint64_t(v_2834);
-                            uint64_t v_2838 = (v_2836 * v_2837);
-                            uint64_t v_2839 = (v_2838 >> 32u);
-                            uint v_2840 = uint(v_2839);
-                            uint v_2841 = (1u + v_2833);
-                            uint v_2842 = (v_2820 + v_2840);
-                            bool v_2843 = (v_2780 == 0u);
-                            uint64_t v_2844 = uint64_t(v_2842);
-                            uint64_t v_2845 = (uint64_t(v_8) * v_2844);
-                            uint64_t v_2846 = (v_2845 >> 32u);
-                            uint v_2847 = uint(v_2846);
-                            uint v_2848 = (v_2803 - v_2835);
-                            bool v_2849 = (v_2814 <= v_2848);
-                            uint v_2850 = (v_2848 - v_2814);
-                            uint v_2851 = (v_2847 * v_2802);
-                            uint v_2852 = (v_2849 ? v_2841 : v_2833);
-                            uint v_2853 = (v_2849 ? v_2850 : v_2848);
-                            uint v_2854 = (1u + v_2847);
-                            uint v_2855 = (1u + v_2852);
-                            bool v_2856 = (v_2814 <= v_2853);
-                            uint v_2857 = (v_8 - v_2851);
-                            uint v_2858 = (v_2856 ? v_2855 : v_2852);
-                            bool v_2859 = (v_2802 <= v_2857);
-                            uint v_2860 = (v_2857 - v_2802);
-                            uint v_2861 = (v_2858 * v_2814);
-                            uint v_2862 = (v_2859 ? v_2854 : v_2847);
-                            uint v_2863 = (v_2859 ? v_2860 : v_2857);
-                            uint v_2864 = (v_2858 << 3u);
-                            uint v_2865 = (v_2864 | v_2238);
-                            uint v_2866 = (1u + v_2862);
-                            bool v_2867 = (v_2802 <= v_2863);
-                            uint v_2868 = (v_2803 - v_2861);
-                            uint v_2869 = (v_2867 ? v_2866 : v_2862);
-                            uint v_2870 = (v_2810 * v_2868);
-                            uint v_2871 = (v_2809 & v_2869);
-                            uint v_2872 = (v_2871 + v_2870);
-                            float4 v_2878 = tex2d_A_1220.Load(int3(int(v_2872), int(v_2865), 0));
-                            float v_2879 = v_2878.x;
-                            uint v_2880 = asuint(v_2879);
-                            if (v_2843) {
-                                float v_2892 = float(v_2880);
-                                float v_2893 = (0.00392156886f * v_2892);
-                                uint v_2894 = asuint(v_2893);
-                                v_2896 = v_2894;
-                                v_2897 = v_2894;
+                    if (!(abs(clip_atten) > 0.0f)) continue;
+
+                    // Stage C: shadow map check (offsets 80u, 96u)
+                    uint4 l_80 = raw_load4(rv_A_360, l_base + 80u);
+                    uint2 l_96 = raw_load2(rv_A_360, l_base + 96u);
+                    uint sh_id = l_80.y & 511u;
+                    uint sh_opac_u = l_96.x >> 24u;
+                    float total_atten = clip_atten;
+                    if (sh_id != 511u && sh_opac_u != 0u) {
+                        uint2 sh_off = raw_load2(rv_B_60, sh_id << 3u);
+                        uint sx = sh_off.x + pix_x;
+                        uint sy = sh_off.y + pix_y;
+                        uint tx = uint(int(sx + (uint(int(sx) >> 31u) >> 29u)) >> 3u);
+                        uint ty = uint(int(sy + (uint(int(sy) >> 31u) >> 29u)) >> 3u);
+                        uint sh_raw = asuint(tex2d_A_f20.Load(int3(int(tx), int(ty), 0)).x);
+                        float sh_val;
+                        if (255u < sh_raw) {
+                            uint v_2803 = sh_raw - 256u;
+                            uint q = uint((uint64_t(v_2803) * uint64_t(u_cb80_recip)) >> 32u);
+                            uint rem = v_2803 - (q * u_cb80x);
+                            if (u_cb80x <= rem) { rem -= u_cb80x; q += 1u; }
+                            if (u_cb80x <= rem) { rem -= u_cb80x; q += 1u; }
+                            uint page_y = (q << 3u) | (7u & pix_y);
+                            uint page_x = u_pix_x_masked + (u_sh_mul * rem);
+                            uint byte_val = asuint(tex2d_A_1220.Load(int3(int(page_x), int(page_y), 0)).x);
+                            if (!u_sh_b1) {
+                                sh_val = 0.00392156886f * float(byte_val);
                             } else {
-                                uint v_2882 = (15u & v_2880);
-                                uint v_2883 = (v_2880 >> 4u);
-                                uint v_2884 = (v_2883 & 15u);
-                                float v_2885 = float(v_2882);
-                                float v_2886 = float(v_2884);
-                                float v_2887 = (0.0666666701f * v_2885);
-                                uint v_2888 = asuint(v_2887);
-                                float v_2889 = (0.0666666701f * v_2886);
-                                uint v_2890 = asuint(v_2889);
-                                v_2896 = v_2890;
-                                v_2897 = v_2888;
+                                uint nib = (1u == (1u & pix_x)) ? ((byte_val >> 4u) & 15u) : (15u & byte_val);
+                                sh_val = 0.0666666701f * float(nib);
                             }
                         } else {
-                            v_2896 = v_2798;
-                            v_2897 = v_2798;
+                            sh_val = float(sh_raw) * u_sh_scale;
                         }
-                        uint v_2898 = (v_2245 ? v_2896 : v_2897);
-                        v_2901 = v_2898;
+                        total_atten = mad(0.00392156886f * (-1.0f + sh_val), float(sh_opac_u), 1.0f) * clip_atten;
                     }
-                    uint v_2902 = (v_2334 + 96u);
-                    float v_2903 = asfloat(v_2901);
-                    float v_2904 = (-1.0f + v_2903);
-                    float v_2905 = (0.00392156886f * v_2904);
-                    float4 v_2910 = float4(asfloat(raw_load2_s(rv_A_360, v_2902)), 0, 0);
-                    float v_2911 = v_2910.x;
-                    uint v_2912 = asuint(v_2911);
-                    float v_2913 = v_2910.y;
-                    uint v_2914 = (v_2912 >> 24u);
-                    float v_2915 = float(v_2914);
-                    float v_2916 = mad(v_2905, v_2915, 1.0f);
-                    float v_2921 = (v_2916 * v_2719);
-                    bool v_2922 = (0.0f < v_2921);
-                    bool v_2923 = (0.0f > v_2921);
-                    bool v_2924 = (v_2922 || v_2923);
-                    if (!v_2924) continue;
-                    uint v_2927 = (v_2334 + 48u);
-                    uint v_2928 = (v_2732 >> 16u);
-                    float v_2931 = (v_2536 * v_2448);
-                    uint v_2932 = (v_2732 & 65535u);
-                    float v_2933 = f16tof32(v_2932);
-                    uint v_2934 = asuint(v_2933);
-                    float v_2935 = f16tof32(v_2928);
-                    uint v_2936 = asuint(v_2935);
-                    bool v_2937 = (1u != v_2500);
-                    float v_2938 = mad(v_2554, v_2470, v_2931);
-                    float v_2944 = asfloat(v_2465);
-                    float v_2945 = (v_2944 * v_2944);
-                    float v_2946 = mad(v_2543, v_2488, v_2938);
-                    float4 v_2951 = asfloat(raw_load4_s(rv_A_360, v_2927));
-                    float v_2952 = v_2951.x;
-                    uint v_2953 = asuint(v_2952);
-                    float v_2954 = v_2951.y;
-                    uint v_2955 = asuint(v_2954);
-                    float v_2956 = v_2951.z;
-                    float v_2957 = v_2951.w;
-                    uint v_2958 = asuint(v_2957);
-                    uint v_2959 = (v_2953 & 16777215u);
-                    bool v_2960 = (v_2959 != 0u);
-                    uint v_2961 = (v_2370 & 16777215u);
-                    bool v_2962 = (v_2961 != 0u);
-                    uint v_2963 = (v_2334 + 112u);
-                    float4 v_2968 = float4(asfloat(raw_load3_s(rv_A_360, v_2963)), 0);
-                    float v_2969 = v_2968.x;
-                    uint v_2970 = asuint(v_2969);
-                    float v_2971 = v_2968.y;
-                    uint v_2972 = asuint(v_2971);
-                    float v_2973 = v_2968.z;
-                    uint v_2974 = asuint(v_2973);
-                    uint v_2975 = (v_2422 >> 18u);
-                    uint v_2976 = (v_2975 & 15u);
-                    uint v_2977 = (v_2972 >> 16u);
-                    uint v_2978 = (v_2974 >> 16u);
-                    float v_2979 = f16tof32(v_2977);
-                    uint v_2980 = asuint(v_2979);
-                    uint v_2981 = (v_2974 & 65535u);
-                    float v_2982 = f16tof32(v_2981);
-                    uint v_2983 = asuint(v_2982);
-                    uint v_2984 = (v_2972 & 65535u);
-                    float v_2985 = f16tof32(v_2984);
-                    uint v_2986 = asuint(v_2985);
-                    float v_2987 = float(v_2976);
-                    uint v_2988 = asuint(v_2987);
-                    float v_2989 = f16tof32(v_2978);
-                    uint v_2990 = asuint(v_2989);
-                    bool v_3001 = (1u == v_2500);
-                    if (v_2937) {
-                        v_3029 = v_2402;
-                    } else {
-                        float4 v_3003 = float4(asfloat(raw_load1_s(rv_A_300, 2044u)), 0, 0, 0);
-                        float v_3004 = v_3003.x;
-                        uint v_3005 = asuint(v_3004);
-                        uint v_3006 = (v_3005 >> 16u);
-                        uint v_3007 = (v_3005 & 65535u);
-                        float v_3008 = f16tof32(v_3007);
-                        float v_3009 = f16tof32(v_3006);
-                        float v_3014 = (v_2944 * v_3009);
-                        float v_3015 = (v_3008 + v_3014);
-                        float v_3017 = asfloat(v_2402);
-                        float v_3018 = sqrt(v_3017);
-                        float v_3022 = v_3015;
-                        float v_3023 = saturate(v_3022);
-                        float v_3024 = (v_3017 - v_3018);
-                        float v_3025 = mad(v_3023, v_3024, v_3018);
-                        uint v_3026 = asuint(v_3025);
-                        v_3029 = v_3026;
+                    if (!(abs(total_atten) > 0.0f)) continue;
+
+                    // Stage D: load offset 32u (light basis/extents) and early backface cull for rect lights
+                    uint4 l_32 = raw_load4(rv_A_360, l_base + 32u);
+                    float3 A_raw = unpack_f16_vec3(l_16.y, l_16.z);
+                    float3 A = A_raw * rsqrt(dot(A_raw, A_raw));
+                    uint l_type = l_flags >> 30u;
+                    float ndotl_plane = dot(A, delta);
+                    if (l_type == 3u && !(-0.0f > ndotl_plane)) continue;
+
+                    // Stage E: load remaining light fields (64u, 48u)
+                    uint4 l_64 = raw_load4(rv_A_360, l_base + 64u);
+                    uint4 l_48 = raw_load4(rv_A_360, l_base + 48u);
+                    uint v_2959 = l_48.x & 16777215u;
+                    uint v_2961 = l_64.w & 16777215u;
+                    bool has_tex1 = (v_2959 != 0u);
+                    bool has_tex2 = (v_2961 != 0u);
+
+                    float r_add = 0.00392156886f * float(l_64.w >> 24u);
+                    RoughTerms rt = base_rt;
+                    if (0.0f < r_add) {
+                        rt = calc_rough_terms(mad(r_add, 1.0f - roughness, roughness), ndotv2);
                     }
-                    float v_3033 = (v_297 * v_2570);
-                    float v_3034 = asfloat(v_2988);
-                    float v_3035 = asfloat(v_3029);
-                    float v_3036 = (v_3034 * v_3035);
-                    uint v_3037 = (v_2958 & 65535u);
-                    float v_3038 = f16tof32(v_3037);
-                    float v_3039 = mad(v_301, v_2533, v_3033);
-                    float v_3040 = mad(v_293, v_2577, v_3039);
-                    uint v_3042 = (v_2414 & 65535u);
-                    float v_3043 = f16tof32(v_3042);
-                    float l_5211, l_5212, l_5213, l_5214, l_5215, l_5216, l_5217, l_5218, l_5219, l_5220, l_5221;
-                    float3 l_5222 = float3(1.0f, 1.0f, 1.0f), l_5225 = float3(1.0f, 1.0f, 1.0f), l_5228 = float3(1.0f, 1.0f, 1.0f);
-                    if (v_3001) {
-                        uint v_4774 = (v_2358 >> 24u);
-                        float v_4775 = float(v_4774);
-                        float v_4776 = (0.00392156886f * v_4775);
-                        float v_4780 = (v_2536 * v_4776);
-                        float v_4783 = (v_2554 * v_4776);
-                        float v_4786 = (v_2543 * v_4776);
-                        float v_4787 = abs(v_3040);
-                        float v_4788 = sqrt(v_4787);
-                        bool v_4789 = (0.0f > v_3040);
-                        uint v_4790 = (v_2333 << 3u);
-                        uint v_4791 = (v_2737 >> 16u);
-                        float v_4792 = (-v_2536);
-                        float v_4793 = (-v_2946);
-                        float v_4794 = (-v_2448);
-                        float v_4795 = mad(v_4792, v_4793, v_4794);
-                        float v_4798 = (v_2536 * v_2570);
-                        float v_4799 = (-v_2554);
-                        float v_4800 = (-v_2470);
-                        float v_4801 = mad(v_4799, v_4793, v_4800);
-                        float v_4802 = (-v_2543);
-                        float v_4803 = (-v_2488);
-                        float v_4804 = mad(v_4802, v_4793, v_4803);
-                        float v_4805 = (v_2411 + v_4780);
-                        float v_4806 = (v_4805 - v_411);
-                        float v_4807 = (v_2410 + v_4783);
-                        float v_4808 = (v_2412 + v_4786);
-                        float v_4809 = (v_4807 - v_407);
-                        float v_4810 = (v_4806 * v_4806);
-                        float v_4811 = (v_4808 - v_415);
-                        float v_4812 = mad(v_4809, v_4809, v_4810);
-                        float v_4813 = (-v_4788);
-                        float v_4814 = (v_4789 ? v_4813 : v_4788);
-                        float v_4818 = (v_2536 * v_4806);
-                        float v_4819 = (v_411 - v_4805);
-                        float v_4820 = (v_407 - v_4807);
-                        float v_4821 = mad(v_4811, v_4811, v_4812);
-                        float v_4822 = mad(v_4814, 0.5f, 0.5f);
-                        float v_4823 = mad(v_2554, v_4809, v_4818);
-                        float v_4824 = (v_415 - v_4808);
-                        float v_4825 = (v_4795 * v_4795);
-                        float v_4826 = (v_2945 + v_4821);
-                        uint v_4827 = (v_2737 & 65535u);
-                        float v_4828 = f16tof32(v_4827);
-                        float v_4829 = mad(v_2543, v_4811, v_4823);
-                        float v_4830 = mad(v_4801, v_4801, v_4825);
-                        float v_4831 = (1.0f / v_4826);
-                        float v_4832 = (-v_2533);
-                        float v_4833 = (-v_4798);
-                        float v_4834 = mad(v_2554, v_4832, v_4833);
-                        uint v_4835 = (v_2366 & 65535u);
-                        float v_4836 = f16tof32(v_4835);
-                        float4 v_4857 = float4(asfloat(raw_load1_s(rv_A_140, v_4790)), 0, 0, 0);
-                        float v_4858 = v_4857.x;
-                        float v_4859 = mad(v_4804, v_4804, v_4830);
-                        uint v_4860 = (v_2366 >> 16u);
-                        float v_4861 = mad(v_4802, v_2577, v_4834);
-                        float v_4862 = saturate(v_4861);
-                        float v_4863 = f16tof32(v_4860);
-                        float v_4868 = (v_2945 * v_4831);
-                        float v_4869 = (v_4836 - v_4863);
-                        uint v_4870 = (v_2428 >> 16u);
-                        float v_4871 = f16tof32(v_4870);
-                        float v_4872 = rsqrt(v_4868);
-                        float v_4873 = sqrt(v_4859);
-                        bool v_4874 = (v_4793 <= v_4858);
-                        float v_4875 = mad(v_4872, 0.0101010101f, -0.0101010101f);
-                        float v_4876 = saturate(v_4875);
-                        float v_4877 = rsqrt(v_4821);
-                        float v_4878 = sqrt(v_4876);
-                        float4 v_4879 = tex2d_A_c80.SampleLevel(s0, float2(v_4822, v_4878), 0.0f);
-                        float v_4880 = v_4879.x;
-                        float v_4883 = (v_2536 * v_1012);
-                        float v_4884 = mad(v_2554, v_1007, v_4883);
-                        float v_4885 = mad(v_1014, v_2543, v_4884);
-                        float v_4886 = saturate(v_4885);
-                        float v_4887 = (0.00100000005f + v_4886);
-                        float v_4888 = (-v_4887);
-                        float v_4889 = mad(v_2536, v_4888, v_1012);
-                        float v_4890 = mad(v_2554, v_4888, v_1007);
-                        float v_4891 = mad(v_2543, v_4888, v_1014);
-                        float v_4895 = (v_2536 * v_4889);
-                        float v_4896 = mad(v_2554, v_4890, v_4895);
-                        float v_4897 = mad(v_2543, v_4891, v_4896);
-                        float v_4898 = (1.0f / v_4897);
-                        float v_4903 = (v_4829 * v_4898);
-                        float v_4904 = f16tof32(v_4791);
-                        float v_4905 = (v_4793 - v_4904);
-                        float v_4907 = (v_4793 - v_4776);
-                        float v_4908 = mad(v_4889, v_4903, v_4819);
-                        float v_4909 = mad(v_4890, v_4903, v_4820);
-                        float v_4910 = mad(v_4891, v_4903, v_4824);
-                        float v_4914 = max_zero(v_4905);
-                        float v_4919 = (v_3043 * v_2496);
-                        float v_4920 = (v_4908 * v_4908);
-                        uint v_4921 = (v_2428 & 65535u);
-                        float v_4922 = f16tof32(v_4921);
-                        float v_4927 = (v_4914 * v_4828);
-                        float v_4928 = saturate(v_4927);
-                        float v_4929 = (-v_4919);
-                        float v_4930 = mad(v_4929, v_4919, 1.0f);
-                        float v_4931 = saturate(v_4930);
-                        float v_4932 = mad(v_4909, v_4909, v_4920);
-                        float v_4933 = mad(v_4862, v_4922, v_4871);
-                        float v_4934 = saturate(v_4933);
-                        float v_4935 = (v_4928 * v_4928);
-                        float v_4936 = (v_4931 * v_4931);
-                        float v_4937 = mad(v_4910, v_4910, v_4932);
-                        float v_4938 = (v_4874 ? 1.0f : 0.0f);
-                        float v_4943 = (v_4938 * v_2921);
-                        float v_4944 = mad(v_4928, -2.0f, 3.0f);
-                        float v_4949 = (v_4869 * v_4935);
-                        float v_4950 = (-v_4934);
-                        float v_4951 = mad(v_4950, v_4934, 3.0f);
-                        float v_4952 = rsqrt(v_4937);
-                        float v_4957 = (v_4936 * v_4943);
-                        float v_4958 = mad(v_3038, v_2496, v_2956);
-                        float v_4959 = saturate(v_4958);
-                        float v_4960 = mad(v_4949, v_4944, v_4863);
-                        float v_4961 = (v_4934 * v_4934);
-                        float v_4962 = mad(v_4950, v_4934, v_4951);
-                        float v_4963 = mad(v_4934, v_4950, v_4934);
-                        float v_4968 = (v_4960 * v_4873);
-                        float v_4969 = saturate(v_4968);
-                        float v_4970 = (v_4961 * v_4961);
-                        float v_4975 = (v_2944 * v_4952);
-                        float v_4976 = saturate(v_4975);
-                        float v_4981 = (v_4957 * v_4959);
-                        float v_4982 = mad(v_4970, v_4962, v_4963);
-                        float v_4983 = mad(v_4976, v_4908, v_4806);
-                        float v_4984 = mad(v_4976, v_4909, v_4809);
-                        float v_4985 = mad(v_4976, v_4910, v_4811);
-                        float v_4990 = (v_4981 * v_4934);
-                        float v_4991 = mad(v_4969, -2.0f, 3.0f);
-                        float v_4992 = (v_4983 * v_4983);
-                        float v_4993 = (v_4969 * v_4969);
-                        float v_4998 = (v_4990 * v_4982);
-                        float v_4999 = mad(v_4984, v_4984, v_4992);
-                        float v_5000 = (-v_4993);
-                        float v_5001 = mad(v_5000, v_4991, 1.0f);
-                        float v_5005 = (v_4806 * v_4877);
-                        uint v_5006 = asuint(v_5005);
-                        float v_5007 = mad(v_4985, v_4985, v_4999);
-                        float v_5012 = (v_4998 * v_5001);
-                        float v_5017 = (v_2735 * v_4868);
-                        float v_5021 = (v_4811 * v_4877);
-                        uint v_5022 = asuint(v_5021);
-                        float v_5023 = (9.99999997e-07f + v_5007);
-                        float v_5028 = (v_5017 * v_5012);
-                        uint v_5029 = asuint(v_5028);
-                        float v_5033 = (v_4809 * v_4877);
-                        uint v_5034 = asuint(v_5033);
-                        float v_5035 = rsqrt(v_5023);
-                        uint v_5036 = asuint(v_5035);
-                        float v_5037 = (v_5035 * v_5035);
-                        float v_5042 = (v_4985 * v_5035);
-                        uint v_5043 = asuint(v_5042);
-                        float v_5047 = (v_4983 * v_5035);
-                        uint v_5048 = asuint(v_5047);
-                        float v_5052 = (v_4984 * v_5035);
-                        uint v_5053 = asuint(v_5052);
-                        float v_5057 = (v_5037 * v_5012);
-                        uint v_5058 = asuint(v_5057);
-                        float v_5063 = (v_5028 * v_4880);
-                        uint v_5064 = asuint(v_5063);
-                        if (v_2960) {
-                            float v_5067 = mad(v_2554, v_2533, v_4798);
-                            float v_5068 = asfloat(v_2573);
-                            float v_5072 = (v_5068 * v_2570);
-                            float v_5075 = (v_2542 * v_2570);
-                            uint v_5076 = (v_2439 >> 16u);
-                            float v_5077 = mad(v_2543, v_2577, v_5067);
-                            float v_5078 = f16tof32(v_5076);
-                            float v_5079 = asfloat(v_2566);
-                            float v_5080 = mad(v_5079, v_2533, v_5072);
-                            float v_5081 = mad(v_2549, v_2533, v_5075);
-                            float v_5086 = (v_5078 * v_5077);
-                            float v_5087 = asfloat(v_2580);
-                            float v_5088 = mad(v_5087, v_2577, v_5080);
-                            float v_5089 = mad(v_2535, v_2577, v_5081);
-                            uint v_5090 = (v_2439 & 65535u);
-                            float v_5091 = f16tof32(v_5090);
-                            float v_5092 = (1.0f / v_5086);
-                            float v_5097 = (v_5091 * v_5088);
-                            float v_5101 = (v_5091 * v_5089);
-                            uint v_5102 = (v_2970 >> 16u);
-                            uint v_5103 = (v_2970 & 65535u);
-                            float v_5104 = f16tof32(v_5103);
-                            float v_5105 = f16tof32(v_5102);
-                            float v_5106 = (0.5f * v_5104);
-                            float v_5111 = (v_5097 * v_5092);
-                            float v_5115 = (v_5101 * v_5092);
-                            float v_5116 = (0.5f * v_5105);
-                            float v_5117 = mad(v_5106, v_5111, 0.5f);
-                            float v_5118 = (-v_5116);
-                            float v_5119 = mad(v_5118, v_5115, 0.5f);
-                            float4 v_5120 = heap_tex2d_nu(v_2959).SampleLevel(s3, float2(v_5117, v_5119), 0.0f);
-                            float v_5121 = v_5120.x;
-                            uint v_5122 = asuint(v_5121);
-                            float v_5123 = v_5120.y;
-                            uint v_5124 = asuint(v_5123);
-                            float v_5125 = v_5120.z;
-                            uint v_5126 = asuint(v_5125);
-                            l_5222 = v_5120.xyz;
-                        }
-                        if (v_2962) {
-                            Texture2D<float4> spot_tex2 = heap_tex2d_nu(v_2961);
-                            float v_5133 = asfloat(v_2573);
-                            float v_5137 = (v_5133 * v_4806);
-                            float v_5140 = (v_2542 * v_4806);
-                            float v_5141 = (1.0f + v_4907);
-                            float v_5142 = (-v_4809);
-                            float v_5143 = asfloat(v_2566);
-                            float v_5144 = (-v_5137);
-                            float v_5145 = mad(v_5142, v_5143, v_5144);
-                            float v_5146 = (-v_5140);
-                            float v_5147 = mad(v_5142, v_2549, v_5146);
-                            float v_5148 = asfloat(v_2934);
-                            float v_5153 = (v_4907 * v_5148);
-                            float v_5154 = saturate(v_5153);
-                            float v_5155 = (1.0f / v_5141);
-                            float v_5156 = (-v_4811);
-                            float v_5157 = asfloat(v_2580);
-                            float v_5158 = mad(v_5156, v_5157, v_5145);
-                            float v_5159 = mad(v_5156, v_2535, v_5147);
-                            float v_5164 = (v_3034 * v_5154);
-                            float v_5165 = asfloat(v_2986);
-                            float v_5170 = (v_5165 * v_5158);
-                            float v_5171 = asfloat(v_2980);
-                            float v_5176 = (v_5171 * v_5159);
-                            float v_5177 = asfloat(v_2983);
-                            float v_5178 = mad(v_5170, v_5155, v_5177);
-                            float v_5179 = (-v_5176);
-                            float v_5180 = asfloat(v_2990);
-                            float v_5181 = mad(v_5179, v_5155, v_5180);
-                            float4 v_5182 = spot_tex2.SampleLevel(s1, float2(v_5178, v_5181), v_5164);
-                            float v_5183 = v_5182.x;
-                            uint v_5184 = asuint(v_5183);
-                            float v_5185 = v_5182.y;
-                            uint v_5186 = asuint(v_5185);
-                            float v_5187 = v_5182.z;
-                            uint v_5188 = asuint(v_5187);
-                            float v_5192 = (v_5133 * v_4908);
-                            float v_5195 = (v_2542 * v_4908);
-                            float v_5196 = mad(v_5143, v_4909, v_5192);
-                            float v_5197 = mad(v_2549, v_4909, v_5195);
-                            float v_5198 = mad(v_5157, v_4910, v_5196);
-                            float v_5199 = mad(v_2535, v_4910, v_5197);
-                            float v_5200 = mad(v_5198, v_5165, v_5177);
-                            float v_5201 = (-v_5199);
-                            float v_5202 = mad(v_5201, v_5171, v_5180);
-                            float4 v_5203 = spot_tex2.SampleLevel(s1, float2(v_5200, v_5202), v_3036);
-                            float v_5204 = v_5203.x;
-                            uint v_5205 = asuint(v_5204);
-                            float v_5206 = v_5203.y;
-                            uint v_5207 = asuint(v_5206);
-                            float v_5208 = v_5203.z;
-                            uint v_5209 = asuint(v_5208);
-                            l_5225 = v_5203.xyz;
-                            l_5228 = v_5182.xyz;
-                        }
-                        l_5211 = asfloat(v_2497); l_5212 = v_5033; l_5213 = v_5021; l_5214 = v_5005;
-                        l_5215 = v_5057; l_5216 = v_5063; l_5217 = v_5035;
-                        l_5218 = v_5042; l_5219 = v_5052; l_5220 = v_5047; l_5221 = v_5028;
-                    } else {
-                        bool v_3054 = (0u != v_2500);
-                        if (v_3054) {
-                            bool v_3429 = (2u != v_2500);
-                            if (v_3429) {
-                                bool v_3967 = (-0.0f > v_2946);
-                                if (!v_3967) continue;
-                                float v_3970 = mad(v_3038, v_2496, v_2956);
-                                float v_3971 = saturate(v_3970);
-                                float v_3974 = (v_2542 * v_2448);
-                                float v_3975 = asfloat(v_2573);
-                                float v_3979 = (v_3975 * v_2448);
-                                float v_3980 = (0.0f - v_2944);
-                                uint v_3981 = asuint(v_3980);
-                                float v_3982 = asfloat(v_2467);
-                                float v_3983 = (0.0f - v_3982);
-                                uint v_3984 = asuint(v_3983);
-                                float v_3989 = (v_3971 * v_2921);
-                                float v_3990 = (-v_2470);
-                                float v_3991 = (-v_3974);
-                                float v_3992 = mad(v_3990, v_2549, v_3991);
-                                float v_3993 = asfloat(v_2566);
-                                float v_3994 = (-v_3979);
-                                float v_3995 = mad(v_3990, v_3993, v_3994);
-                                float v_4000 = (v_3043 * v_2496);
-                                float v_4001 = (-v_2488);
-                                float v_4002 = mad(v_4001, v_2535, v_3992);
-                                float v_4003 = asfloat(v_2580);
-                                float v_4004 = mad(v_4001, v_4003, v_3995);
-                                uint v_4005 = (v_2439 >> 16u);
-                                uint v_4006 = (v_2439 & 65535u);
-                                float v_4007 = f16tof32(v_4006);
-                                float v_4008 = f16tof32(v_4005);
-                                bool v_4009 = (0.0f <= v_4002);
-                                bool v_4010 = (0.0f <= v_4004);
-                                float v_4011 = (-v_4004);
-                                float v_4012 = (-v_2448);
-                                float v_4013 = mad(v_4011, v_3975, v_4012);
-                                float v_4014 = (v_411 - v_2411);
-                                float v_4018 = (v_407 - v_2410);
-                                float v_4021 = (-v_4002);
-                                float v_4022 = mad(v_4021, v_2542, v_4012);
-                                float v_4023 = mad(v_4011, v_3993, v_3990);
-                                uint v_4024 = (v_4009 ? v_2465 : v_3981);
-                                float v_4025 = mad(v_4011, v_4003, v_4001);
-                                uint v_4026 = (v_4010 ? v_2467 : v_3984);
-                                float v_4027 = mad(v_4021, v_2549, v_3990);
-                                float v_4028 = mad(v_4021, v_2535, v_4001);
-                                float v_4029 = asfloat(v_4024);
-                                float v_4030 = (-v_4029);
-                                float v_4031 = mad(v_4030, v_2542, v_4013);
-                                float v_4032 = mad(v_4030, v_2549, v_4023);
-                                float v_4033 = asfloat(v_4026);
-                                float v_4034 = (-v_4033);
-                                float v_4035 = mad(v_4034, v_3975, v_4022);
-                                float v_4036 = mad(v_4030, v_2535, v_4025);
-                                float v_4037 = mad(v_4034, v_3993, v_4027);
-                                float v_4038 = (v_4031 * v_4031);
-                                float v_4039 = mad(v_4034, v_4003, v_4028);
-                                float v_4040 = (v_4035 * v_4035);
-                                uint v_4041 = (v_2428 & 65535u);
-                                float v_4042 = f16tof32(v_4041);
-                                uint v_4043 = (v_2428 >> 16u);
-                                float v_4044 = f16tof32(v_4043);
-                                float v_4045 = mad(v_4032, v_4032, v_4038);
-                                float v_4046 = mad(v_4037, v_4037, v_4040);
-                                float v_4047 = mad(v_4036, v_4036, v_4045);
-                                float v_4048 = mad(v_4039, v_4039, v_4046);
-                                float v_4049 = (-v_4000);
-                                float v_4050 = mad(v_4049, v_4000, 1.0f);
-                                float v_4051 = saturate(v_4050);
-                                float v_4056 = (v_4003 * v_3982);
-                                float v_4057 = rsqrt(v_4047);
-                                float v_4058 = (v_415 - v_2412);
-                                float v_4059 = rsqrt(v_4048);
-                                float v_4064 = (v_4057 * v_4031);
-                                float v_4068 = (v_4057 * v_4032);
-                                float v_4072 = (v_4057 * v_4036);
-                                float v_4076 = (v_2542 * v_4064);
-                                float v_4081 = (v_4059 * v_4035);
-                                float v_4085 = (v_4059 * v_4037);
-                                float v_4089 = (v_4059 * v_4039);
-                                float v_4090 = mad(v_2549, v_4068, v_4076);
-                                float v_4094 = (v_3975 * v_4081);
-                                float v_4098 = (v_2535 * v_2944);
-                                float v_4099 = (v_4098 - v_4056);
-                                float v_4100 = mad(v_2535, v_4072, v_4090);
-                                float v_4101 = mad(v_3993, v_4085, v_4094);
-                                float v_4104 = (v_2549 * v_2944);
-                                float v_4105 = mad(v_4003, v_4089, v_4101);
-                                float v_4106 = (-v_4100);
-                                float v_4107 = (v_4009 ? v_4106 : v_4100);
-                                float v_4111 = (v_3993 * v_3982);
-                                float v_4112 = (-v_4105);
-                                float v_4113 = (v_4010 ? v_4112 : v_4105);
-                                float v_4114 = mad(v_4107, v_4042, v_4044);
-                                float v_4115 = saturate(v_4114);
-                                float v_4116 = (v_4104 - v_4111);
-                                float v_4117 = mad(v_4113, v_4007, v_4008);
-                                float v_4118 = saturate(v_4117);
-                                float v_4119 = mad(-2.0f, v_4115, 3.0f);
-                                float v_4120 = (v_4051 * v_4115);
-                                float v_4121 = mad(v_4118, -2.0f, 3.0f);
-                                float v_4126 = (v_3989 * v_4119);
-                                float v_4127 = (v_4120 * v_4118);
-                                float v_4130 = (v_3975 * v_3982);
-                                float v_4135 = (v_4126 * v_4121);
-                                float v_4136 = (v_2470 - v_4104);
-                                float v_4137 = (v_4127 * v_4127);
-                                float v_4138 = (v_4136 - v_4111);
-                                float v_4139 = (v_4104 + v_2470);
-                                float v_4142 = (v_2542 * v_2944);
-                                float v_4143 = (v_2448 - v_4142);
-                                float v_4148 = (v_4135 * v_4137);
-                                float v_4149 = (v_4111 + v_4139);
-                                float v_4150 = (v_2488 - v_4098);
-                                float v_4151 = (v_4142 - v_4130);
-                                float v_4152 = (v_4143 - v_4130);
-                                float v_4153 = (v_4142 + v_2448);
-                                float v_4154 = (v_4151 + v_2448);
-                                float v_4155 = (v_2448 - v_4151);
-                                float v_4156 = (v_4130 + v_4153);
-                                float v_4157 = (v_4150 - v_4056);
-                                float v_4158 = (v_4098 + v_2488);
-                                float v_4159 = (v_4154 * v_4154);
-                                float v_4160 = (v_4099 + v_2488);
-                                float v_4161 = (v_4156 * v_4156);
-                                float v_4162 = (v_4155 * v_4155);
-                                float v_4163 = (v_4056 + v_4158);
-                                float v_4164 = (v_2488 - v_4099);
-                                float v_4165 = mad(v_4149, v_4149, v_4161);
-                                float v_4166 = mad(v_4163, v_4163, v_4165);
-                                float v_4167 = rsqrt(v_4166);
-                                float v_4172 = (v_4167 * v_4163);
-                                float v_4176 = (v_4167 * v_4149);
-                                float v_4180 = (v_4167 * v_4156);
-                                float v_4181 = (v_4116 + v_2470);
-                                float v_4182 = (v_2470 - v_4116);
-                                float v_4183 = mad(v_4181, v_4181, v_4159);
-                                float v_4184 = mad(v_4182, v_4182, v_4162);
-                                float v_4185 = mad(v_4160, v_4160, v_4183);
-                                float v_4186 = mad(v_4164, v_4164, v_4184);
-                                float v_4187 = rsqrt(v_4185);
-                                float v_4188 = rsqrt(v_4186);
-                                float v_4193 = (v_4187 * v_4154);
-                                float v_4197 = (v_4187 * v_4160);
-                                float v_4201 = (v_4187 * v_4181);
-                                float v_4206 = (v_4176 * v_4193);
-                                float v_4211 = (v_4188 * v_4155);
-                                float v_4215 = (v_4188 * v_4182);
-                                float v_4219 = (v_4188 * v_4164);
-                                float v_4224 = (v_4172 * v_4201);
-                                float v_4225 = (-v_4206);
-                                float v_4226 = mad(v_4180, v_4201, v_4225);
-                                float v_4230 = (v_4211 * v_4172);
-                                float v_4235 = (v_4215 * v_4180);
-                                float v_4239 = (v_4180 * v_4197);
-                                float v_4243 = (v_4219 * v_4176);
-                                float v_4244 = (-v_4224);
-                                float v_4245 = mad(v_4176, v_4197, v_4244);
-                                float v_4246 = (-v_4230);
-                                float v_4247 = mad(v_4219, v_4180, v_4246);
-                                float v_4250 = (v_297 * v_4180);
-                                float v_4251 = (-v_4235);
-                                float v_4252 = mad(v_4211, v_4176, v_4251);
-                                float v_4253 = (-v_4243);
-                                float v_4254 = mad(v_4215, v_4172, v_4253);
-                                float v_4255 = (-v_4239);
-                                float v_4256 = mad(v_4172, v_4193, v_4255);
-                                float v_4257 = mad(v_301, v_4176, v_4250);
-                                float v_4258 = (v_4152 * v_4152);
-                                float v_4259 = mad(v_293, v_4172, v_4257);
-                                float v_4260 = saturate(v_4259);
-                                float v_4261 = mad(v_4138, v_4138, v_4258);
-                                float v_4262 = mad(v_4157, v_4157, v_4261);
-                                float v_4263 = rsqrt(v_4262);
-                                float v_4268 = (v_4263 * v_4157);
-                                float v_4272 = (v_4263 * v_4138);
-                                float v_4276 = (v_4263 * v_4152);
-                                float v_4279 = (v_2536 * v_1012);
-                                float v_4283 = (v_4215 * v_4268);
-                                float v_4287 = (v_4211 * v_4272);
-                                float v_4290 = (v_4193 * v_4268);
-                                float v_4291 = mad(v_2554, v_1007, v_4279);
-                                float v_4292 = (-v_4283);
-                                float v_4293 = mad(v_4219, v_4272, v_4292);
-                                float v_4297 = (v_4219 * v_4276);
-                                float v_4298 = (-v_4287);
-                                float v_4299 = mad(v_4215, v_4276, v_4298);
-                                float v_4300 = mad(v_1014, v_2543, v_4291);
-                                float v_4301 = saturate(v_4300);
-                                float v_4302 = (-v_4290);
-                                float v_4303 = mad(v_4197, v_4276, v_4302);
-                                float v_4304 = (-v_4297);
-                                float v_4305 = mad(v_4211, v_4268, v_4304);
-                                float v_4308 = (v_297 * v_4211);
-                                float v_4309 = (0.00100000005f + v_4301);
-                                float v_4310 = mad(v_301, v_4215, v_4308);
-                                float v_4311 = (-v_4309);
-                                float v_4312 = mad(v_2536, v_4311, v_1012);
-                                float v_4313 = mad(v_293, v_4219, v_4310);
-                                float v_4314 = saturate(v_4313);
-                                float v_4315 = mad(v_2554, v_4311, v_1007);
-                                float v_4319 = (v_2536 * v_4312);
-                                float v_4320 = mad(v_2543, v_4311, v_1014);
-                                float v_4321 = mad(v_2554, v_4315, v_4319);
-                                float v_4322 = mad(v_2543, v_4320, v_4321);
-                                float v_4323 = (1.0f / v_4322);
-                                float v_4328 = (v_2946 * v_4323);
-                                float v_4329 = mad(v_4312, v_4328, v_4014);
-                                float v_4330 = mad(v_4315, v_4328, v_4018);
-                                float v_4331 = mad(v_4320, v_4328, v_4058);
-                                float v_4334 = (v_297 * v_4276);
-                                float v_4337 = (v_4201 * v_4276);
-                                float v_4341 = (v_2542 * v_4329);
-                                float v_4344 = (v_3975 * v_4329);
-                                float v_4345 = mad(v_301, v_4272, v_4334);
-                                float v_4346 = mad(v_2549, v_4330, v_4341);
-                                float v_4347 = mad(v_3993, v_4330, v_4344);
-                                float v_4348 = (-v_4337);
-                                float v_4349 = mad(v_4193, v_4272, v_4348);
-                                float v_4352 = (v_297 * v_4193);
-                                float v_4353 = mad(v_293, v_4268, v_4345);
-                                float v_4354 = saturate(v_4353);
-                                float v_4355 = mad(v_2535, v_4331, v_4346);
-                                float v_4357 = mad(v_4003, v_4331, v_4347);
-                                float v_4359 = mad(v_301, v_4201, v_4352);
-                                float v_4360 = asfloat(v_3981);
-                                float v_4374 = clamp(v_4355, min(v_4360, v_2944), max(v_4360, v_2944));
-                                float v_4375 = asfloat(v_3984);
-                                float v_4389 = clamp(v_4357, min(v_4375, v_3982), max(v_4375, v_3982));
-                                float v_4390 = mad(v_293, v_4197, v_4359);
-                                float v_4391 = saturate(v_4390);
-                                float v_4392 = mad(v_2542, v_4374, v_2448);
-                                float v_4393 = mad(v_2549, v_4374, v_2470);
-                                float v_4394 = mad(v_2535, v_4374, v_2488);
-                                float v_4395 = mad(v_3975, v_4389, v_4392);
-                                float v_4396 = mad(v_3993, v_4389, v_4393);
-                                float v_4397 = mad(v_4003, v_4389, v_4394);
-                                float v_4398 = (v_4395 * v_4395);
-                                float v_4399 = mad(v_4396, v_4396, v_4398);
-                                float v_4400 = mad(v_4397, v_4397, v_4399);
-                                float v_4401 = (9.99999997e-07f + v_4400);
-                                float v_4402 = rsqrt(v_4401);
-                                uint v_4403 = asuint(v_4402);
-                                float v_4408 = (v_4395 * v_4402);
-                                uint v_4409 = asuint(v_4408);
-                                float v_4413 = (v_4396 * v_4402);
-                                uint v_4414 = asuint(v_4413);
-                                float v_4418 = (v_4397 * v_4402);
-                                uint v_4419 = asuint(v_4418);
-                                float v_4420 = (v_4402 * v_4402);
-                                float v_4425 = (v_2735 * v_4148);
-                                float v_4429 = (v_2536 * v_4408);
-                                float v_4433 = (v_4420 * v_4148);
-                                float v_4434 = mad(v_2554, v_4413, v_4429);
-                                float v_4435 = (-v_4418);
-                                float v_4436 = (-v_4434);
-                                float v_4437 = mad(v_2543, v_4435, v_4436);
-                                float v_4438 = saturate(v_4437);
-                                float v_4443 = (v_4433 * v_4438);
-                                uint v_4444 = asuint(v_4443);
-                                float v_4447 = (v_4197 * v_4272);
-                                float v_4448 = (v_4254 * v_4254);
-                                float v_4449 = (v_4391 + v_4354);
-                                float v_4450 = (-v_4447);
-                                float v_4451 = mad(v_4201, v_4268, v_4450);
-                                float v_4452 = (v_4245 * v_4245);
-                                float v_4453 = mad(v_4247, v_4247, v_4448);
-                                float v_4454 = (v_4449 + v_4260);
-                                float v_4455 = (v_4451 * v_4451);
-                                float v_4456 = mad(v_4256, v_4256, v_4452);
-                                float v_4457 = mad(v_4252, v_4252, v_4453);
-                                float v_4458 = (v_4454 + v_4314);
-                                float v_4459 = mad(v_4303, v_4303, v_4455);
-                                float v_4460 = mad(v_4226, v_4226, v_4456);
-                                float v_4461 = rsqrt(v_4457);
-                                float v_4462 = mad(v_4349, v_4349, v_4459);
-                                float v_4463 = rsqrt(v_4460);
-                                float v_4464 = rsqrt(v_4462);
-                                float v_4469 = (v_4461 * v_4254);
-                                float v_4473 = (v_4461 * v_4247);
-                                float v_4477 = (v_4461 * v_4252);
-                                float v_4482 = (v_4463 * v_4245);
-                                float v_4487 = (v_4464 * v_4451);
-                                float v_4491 = (v_4464 * v_4303);
-                                float v_4495 = (v_4464 * v_4349);
-                                float v_4499 = (v_4463 * v_4256);
-                                float v_4503 = (v_4463 * v_4226);
-                                float v_4508 = (v_4487 * v_4482);
-                                float v_4512 = (v_4482 * v_4469);
-                                float v_4513 = mad(v_4491, v_4499, v_4508);
-                                float v_4514 = mad(v_4499, v_4473, v_4512);
-                                float v_4515 = (v_4293 * v_4293);
-                                float v_4516 = mad(v_4495, v_4503, v_4513);
-                                float v_4517 = mad(v_4503, v_4477, v_4514);
-                                float v_4518 = mad(v_4305, v_4305, v_4515);
-                                float v_4522 = mad(v_4299, v_4299, v_4518);
-                                float v_4529 = rsqrt(v_4522);
-                                float v_4537 = (v_4529 * v_4293);
-                                float v_4541 = (v_4529 * v_4305);
-                                float v_4545 = (v_4529 * v_4299);
-                                float v_4549 = (v_4469 * v_4537);
-                                float v_4552 = (v_4537 * v_4487);
-                                float v_4553 = mad(v_4473, v_4541, v_4549);
-                                float v_4554 = mad(v_4541, v_4491, v_4552);
-                                float v_4557 = mad(v_4477, v_4545, v_4553);
-                                float v_4563 = mad(v_4545, v_4495, v_4554);
-                                float v_4618 = v_3040;
-                                float v_4619 = saturate(v_4618);
-                                float v_4621 = (((-6.28318548f + rect_edge_angle(v_4516)) + rect_edge_angle(v_4517)) + rect_edge_angle(v_4557)) + rect_edge_angle(v_4563);
-                                float v_4623 = mad(4.0f, v_4619, v_4458);
-                                float v_4627 = max_zero(v_4621);
-                                float v_4632 = (v_4425 * v_4627);
-                                uint v_4633 = asuint(v_4632);
-                                float v_4634 = (0.0397887342f * v_4632);
-                                float v_4639 = (v_4634 * v_4623);
-                                uint v_4640 = asuint(v_4639);
-                                if (v_2960) {
-                                    uint v_4643 = (v_2970 >> 16u);
-                                    float v_4644 = (1.0f - v_2946);
-                                    float v_4645 = f16tof32(v_4643);
-                                    float v_4646 = asfloat(v_2936);
-                                    float v_4651 = (v_4646 * v_4004);
-                                    float v_4652 = asfloat(v_2934);
-                                    float v_4657 = (v_4652 * v_4002);
-                                    float v_4658 = (1.0f / v_4644);
-                                    float v_4659 = (v_4658 * 0.5f);
-                                    uint v_4660 = (v_2970 & 65535u);
-                                    float v_4661 = f16tof32(v_4660);
-                                    float v_4666 = (v_4661 * v_4651);
-                                    float v_4671 = (v_4645 * v_4657);
-                                    float v_4672 = mad(v_4666, v_4659, 0.5f);
-                                    float v_4673 = (-v_4671);
-                                    float v_4674 = mad(v_4673, v_4659, 0.5f);
-                                    float4 v_4675 = heap_tex2d_nu(v_2959).SampleLevel(s0, float2(v_4672, v_4674), 0.0f);
-                                    float v_4676 = v_4675.x;
-                                    uint v_4677 = asuint(v_4676);
-                                    float v_4678 = v_4675.y;
-                                    uint v_4679 = asuint(v_4678);
-                                    float v_4680 = v_4675.z;
-                                    uint v_4681 = asuint(v_4680);
-                                    l_5222 = v_4675.xyz;
-                                }
-                                if (v_2962) {
-                                    Texture2D<float4> rect_tex2 = heap_tex2d_nu(v_2961);
-                                    float v_4688 = (1.0f - v_2946);
-                                    float v_4689 = (-0.5f * v_2946);
-                                    float v_4690 = asfloat(v_2936);
-                                    float v_4691 = asfloat(v_2934);
-                                    float v_4692 = (v_4690 + v_4691);
-                                    float v_4693 = asfloat(v_2986);
-                                    float v_4698 = (v_4693 * v_4004);
-                                    float v_4699 = (1.0f / v_4688);
-                                    float v_4700 = asfloat(v_2980);
-                                    float v_4705 = (v_4700 * v_4002);
-                                    float v_4706 = asfloat(v_2983);
-                                    float v_4707 = mad(v_4357, v_4693, v_4706);
-                                    float v_4712 = (v_4689 * v_4692);
-                                    float v_4713 = saturate(v_4712);
-                                    float v_4714 = (-v_4355);
-                                    float v_4715 = asfloat(v_2990);
-                                    float v_4716 = mad(v_4714, v_4700, v_4715);
-                                    float v_4721 = (v_3034 * v_4713);
-                                    float v_4722 = mad(v_4698, v_4699, v_4706);
-                                    float v_4723 = (-v_4705);
-                                    float v_4724 = mad(v_4723, v_4699, v_4715);
-                                    float4 v_4725 = rect_tex2.SampleLevel(s1, float2(v_4722, v_4724), v_4721);
-                                    float v_4726 = v_4725.x;
-                                    uint v_4727 = asuint(v_4726);
-                                    float v_4728 = v_4725.y;
-                                    uint v_4729 = asuint(v_4728);
-                                    float v_4730 = v_4725.z;
-                                    uint v_4731 = asuint(v_4730);
-                                    float4 v_4732 = rect_tex2.SampleLevel(s1, float2(v_4707, v_4716), v_3036);
-                                    float v_4733 = v_4732.x;
-                                    uint v_4734 = asuint(v_4733);
-                                    float v_4735 = v_4732.y;
-                                    uint v_4736 = asuint(v_4735);
-                                    float v_4737 = v_4732.z;
-                                    uint v_4738 = asuint(v_4737);
-                                    l_5225 = v_4732.xyz;
-                                    l_5228 = v_4725.xyz;
-                                }
-                                l_5211 = asfloat(v_2497); l_5212 = asfloat(v_2534); l_5213 = asfloat(v_2578); l_5214 = asfloat(v_2571);
-                                l_5215 = v_4443; l_5216 = v_4639; l_5217 = v_4402;
-                                l_5218 = v_4418; l_5219 = v_4413; l_5220 = v_4408; l_5221 = v_4632;
-                            } else {
-                                float v_3431 = asfloat(v_2467);
-                                float v_3432 = (v_3431 * 0.5f);
-                                float v_3436 = (v_3431 * v_2554);
-                                float v_3439 = (v_3431 * v_2536);
-                                float v_3443 = (v_2536 * v_3432);
-                                float v_3446 = (v_2554 * v_3432);
-                                float v_3447 = (v_3436 * v_3436);
-                                float v_3450 = (v_3431 * v_2543);
-                                float v_3453 = (v_2543 * v_3432);
-                                float v_3454 = mad(v_3439, v_3439, v_3447);
-                                float v_3455 = (v_2411 - v_3443);
-                                float v_3456 = (v_2410 - v_3446);
-                                float v_3457 = (v_411 - v_3455);
-                                float v_3458 = (v_2412 - v_3453);
-                                float v_3459 = mad(v_3450, v_3450, v_3454);
-                                float v_3460 = (v_407 - v_3456);
-                                float v_3465 = (v_3439 * v_3457);
-                                float v_3466 = (v_415 - v_3458);
-                                float v_3467 = (v_3431 * v_3431);
-                                float v_3468 = mad(v_3436, v_3460, v_3465);
-                                float v_3469 = (1.0f / v_3459);
-                                float v_3470 = mad(v_3450, v_3466, v_3468);
-                                float v_3475 = (v_3470 * v_3469);
-                                float v_3476 = saturate(v_3475);
-                                float v_3477 = mad(v_3476, v_3439, v_3455);
-                                float v_3478 = mad(v_3476, v_3436, v_3456);
-                                float v_3479 = mad(v_3476, v_3450, v_3458);
-                                float v_3480 = (v_3477 - v_411);
-                                float v_3481 = (v_3478 - v_407);
-                                float v_3482 = (v_3479 - v_415);
-                                float v_3483 = (v_2411 - v_3477);
-                                float v_3484 = (v_2412 - v_3479);
-                                float v_3485 = (v_3480 * v_3480);
-                                float v_3486 = (v_2410 - v_3478);
-                                float v_3487 = mad(v_3481, v_3481, v_3485);
-                                float v_3488 = mad(v_3482, v_3482, v_3487);
-                                uint v_3489 = asuint(v_3488);
-                                float v_3490 = rsqrt(v_3488);
-                                float v_3491 = (1.0f / v_3488);
-                                float v_3496 = (v_3480 * v_3490);
-                                uint v_3497 = asuint(v_3496);
-                                float v_3501 = (v_3481 * v_3490);
-                                uint v_3502 = asuint(v_3501);
-                                float v_3506 = (v_3482 * v_3490);
-                                uint v_3507 = asuint(v_3506);
-                                float v_3508 = mad(v_3481, v_3490, v_2257);
-                                float v_3512 = (v_297 * v_3496);
-                                float v_3517 = (v_2945 * v_3491);
-                                float v_3518 = mad(v_301, v_3501, v_3512);
-                                float v_3519 = rsqrt(v_3517);
-                                float v_3520 = mad(v_293, v_3506, v_3518);
-                                float v_3521 = abs(v_3520);
-                                float v_3522 = sqrt(v_3521);
-                                float v_3523 = mad(v_3519, 0.0101010101f, -0.0101010101f);
-                                float v_3524 = saturate(v_3523);
-                                bool v_3525 = (0.0f > v_3520);
-                                float v_3526 = sqrt(v_3524);
-                                float v_3527 = (-v_3522);
-                                float v_3528 = (v_3525 ? v_3527 : v_3522);
-                                float v_3529 = mad(v_3528, 0.5f, 0.5f);
-                                float4 v_3530 = tex2d_A_c80.SampleLevel(s0, float2(v_3529, v_3526), 0.0f);
-                                float v_3531 = v_3530.x;
-                                float v_3532 = asfloat(v_2400);
-                                float v_3533 = (v_3532 * v_3532);
-                                float v_3534 = mad(v_3480, v_3490, v_2258);
-                                float v_3535 = mad(v_3508, v_3533, v_1007);
-                                float v_3536 = mad(v_3534, v_3533, v_1012);
-                                float v_3537 = mad(v_3482, v_3490, v_2259);
-                                float v_3538 = (v_3455 - v_411);
-                                float v_3542 = (v_3439 * v_3536);
-                                float v_3543 = mad(v_3537, v_3533, v_1014);
-                                float v_3544 = (v_3456 - v_407);
-                                float v_3548 = (v_3439 * v_3538);
-                                float v_3551 = (v_3536 * v_3538);
-                                float v_3552 = mad(v_3436, v_3535, v_3542);
-                                float v_3553 = (v_3458 - v_415);
-                                float v_3554 = mad(v_3436, v_3544, v_3548);
-                                float v_3555 = mad(v_3535, v_3544, v_3551);
-                                float v_3556 = mad(v_3450, v_3543, v_3552);
-                                float v_3557 = mad(v_3450, v_3553, v_3554);
-                                float v_3558 = mad(v_3543, v_3553, v_3555);
-                                float v_3559 = (-v_3556);
-                                float v_3560 = mad(v_3559, v_3556, v_3467);
-                                float v_3561 = (-v_3557);
-                                float v_3562 = mad(v_3556, v_3558, v_3561);
-                                float v_3563 = (1.0f / v_3560);
-                                float v_3568 = (v_3562 * v_3563);
-                                float v_3569 = saturate(v_3568);
-                                float v_3570 = mad(v_3439, v_3569, v_3538);
-                                float v_3571 = mad(v_3436, v_3569, v_3544);
-                                float v_3572 = mad(v_3450, v_3569, v_3553);
-                                float v_3573 = mad(v_3488, v_3038, v_2956);
-                                float v_3574 = saturate(v_3573);
-                                float v_3578 = (v_3570 * v_3536);
-                                float v_3579 = mad(v_3571, v_3535, v_3578);
-                                float v_3580 = mad(v_3572, v_3543, v_3579);
-                                float v_3581 = (-v_3570);
-                                float v_3582 = mad(v_3580, v_3536, v_3581);
-                                float v_3583 = (-v_3571);
-                                float v_3584 = mad(v_3580, v_3535, v_3583);
-                                float v_3585 = (-v_3572);
-                                float v_3586 = mad(v_3580, v_3543, v_3585);
-                                uint v_3587 = (v_2953 >> 24u);
-                                float v_3588 = float(v_3587);
-                                float v_3589 = (v_3582 * v_3582);
-                                float v_3590 = (0.00392156886f * v_3588);
-                                float v_3591 = mad(v_3590, v_3483, v_3480);
-                                float v_3592 = mad(v_3590, v_3484, v_3482);
-                                float v_3593 = mad(v_3584, v_3584, v_3589);
-                                float v_3594 = mad(v_3590, v_3486, v_3481);
-                                float v_3599 = (v_2735 * v_3517);
-                                float v_3603 = (v_2542 * v_3591);
-                                float v_3604 = mad(v_3586, v_3586, v_3593);
-                                float v_3605 = mad(v_2549, v_3594, v_3603);
-                                float v_3606 = (9.99999975e-05f + v_3604);
-                                float v_3607 = (-v_2535);
-                                float v_3608 = (-v_3605);
-                                float v_3609 = mad(v_3607, v_3592, v_3608);
-                                float v_3610 = rsqrt(v_3606);
-                                float v_3615 = (v_3610 * v_2944);
-                                float v_3616 = saturate(v_3615);
-                                float v_3621 = (v_3043 * v_3488);
-                                float v_3622 = mad(v_3616, v_3582, v_3570);
-                                float v_3623 = mad(v_3616, v_3584, v_3571);
-                                float v_3624 = mad(v_3616, v_3586, v_3572);
-                                float v_3625 = (-v_3621);
-                                float v_3626 = mad(v_3625, v_3621, 1.0f);
-                                float v_3627 = saturate(v_3626);
-                                float v_3632 = (v_3616 * v_3584);
-                                float v_3633 = (v_3622 * v_3622);
-                                float v_3637 = (v_3616 * v_3582);
-                                float v_3641 = (v_3616 * v_3586);
-                                float v_3642 = (v_3627 * v_3627);
-                                float v_3643 = mad(v_3623, v_3623, v_3633);
-                                float v_3648 = (v_3642 * v_2921);
-                                float v_3649 = asfloat(v_2573);
-                                float v_3653 = (v_3649 * v_3591);
-                                float v_3654 = mad(v_3624, v_3624, v_3643);
-                                float v_3659 = (v_3648 * v_3574);
-                                float v_3660 = asfloat(v_2566);
-                                float v_3661 = mad(v_3660, v_3594, v_3653);
-                                float v_3662 = (9.99999975e-05f + v_3654);
-                                float v_3665 = (v_2536 * v_3591);
-                                float v_3670 = (v_3599 * v_3659);
-                                uint v_3671 = asuint(v_3670);
-                                float v_3672 = asfloat(v_2580);
-                                float v_3673 = mad(v_3672, v_3592, v_3661);
-                                float v_3674 = rsqrt(v_3662);
-                                uint v_3675 = asuint(v_3674);
-                                float v_3676 = mad(v_2554, v_3594, v_3665);
-                                float v_3677 = mad(v_2543, v_3592, v_3676);
-                                float v_3678 = (v_3674 * v_3674);
-                                float v_3683 = (v_3623 * v_3674);
-                                uint v_3684 = asuint(v_3683);
-                                float v_3688 = (v_3622 * v_3674);
-                                uint v_3689 = asuint(v_3688);
-                                float v_3693 = (v_3624 * v_3674);
-                                uint v_3694 = asuint(v_3693);
-                                float v_3698 = (v_3678 * v_3659);
-                                uint v_3699 = asuint(v_3698);
-                                float v_3704 = (v_3670 * v_3531);
-                                uint v_3705 = asuint(v_3704);
-                                if (v_2960) {
-                                    float4 v_3766 = heap_texcube_nu(v_2959).SampleLevel(s0, float3(v_3673, v_3609, v_3677), 0.0f);
-                                    float v_3767 = v_3766.x;
-                                    uint v_3768 = asuint(v_3767);
-                                    float v_3769 = v_3766.y;
-                                    uint v_3770 = asuint(v_3769);
-                                    float v_3771 = v_3766.z;
-                                    uint v_3772 = asuint(v_3771);
-                                    l_5222 = v_3766.xyz;
-                                }
-                                if (v_2962) {
-                                    TextureCube<float4> cap_cube2 = heap_texcube_nu(v_2961);
-                                    float v_3807 = (-v_3637);
-                                    float v_3808 = asfloat(v_2403);
-                                    float v_3809 = mad(v_3807, v_3808, v_3622);
-                                    float v_3812 = (40.0f * v_2944);
-                                    float v_3813 = (-v_3632);
-                                    float v_3814 = mad(v_3813, v_3808, v_3623);
-                                    float v_3818 = (v_3809 * v_3674);
-                                    float v_3819 = (-v_3641);
-                                    float v_3820 = mad(v_3819, v_3808, v_3624);
-                                    float v_3826 = (v_3820 * v_3674);
-                                    float4 v_3853 = cap_cube2.SampleLevel(s2, float3(v_3673, v_3609, v_3677), v_3812);
-                                    float v_3854 = v_3853.x;
-                                    uint v_3855 = asuint(v_3854);
-                                    float v_3856 = v_3853.y;
-                                    uint v_3857 = asuint(v_3856);
-                                    float v_3858 = v_3853.z;
-                                    uint v_3859 = asuint(v_3858);
-                                    float v_3860 = (v_3570 * v_3570);
-                                    float v_3864 = (v_3814 * v_3674);
-                                    float v_3868 = (v_3818 * v_3570);
-                                    float v_3869 = mad(v_3571, v_3571, v_3860);
-                                    float v_3870 = mad(v_3864, v_3571, v_3868);
-                                    float v_3871 = mad(v_3572, v_3572, v_3869);
-                                    float v_3872 = mad(v_3826, v_3572, v_3870);
-                                    float v_3873 = (v_407 - v_2410);
-                                    float v_3874 = (v_2945 - v_3871);
-                                    float v_3875 = (v_415 - v_2412);
-                                    float v_3876 = mad(v_3872, v_3872, v_3874);
-                                    float v_3877 = sqrt(v_3876);
-                                    float v_3878 = (v_3872 - v_3877);
-                                    float v_3879 = (v_411 - v_2411);
-                                    float v_3880 = mad(v_3878, v_3864, v_3873);
-                                    float v_3881 = mad(v_3878, v_3818, v_3879);
-                                    float v_3882 = mad(v_3878, v_3826, v_3875);
-                                    float v_3886 = (v_3649 * v_3881);
-                                    float v_3889 = (v_2542 * v_3881);
-                                    float v_3892 = (v_2536 * v_3881);
-                                    float v_3893 = mad(v_3660, v_3880, v_3886);
-                                    float v_3894 = mad(v_2549, v_3880, v_3889);
-                                    float v_3895 = mad(v_2554, v_3880, v_3892);
-                                    float v_3896 = mad(v_3672, v_3882, v_3893);
-                                    float v_3897 = mad(v_2535, v_3882, v_3894);
-                                    float v_3898 = mad(v_2543, v_3882, v_3895);
-                                    float v_3899 = (-v_3896);
-                                    float v_3900 = (-v_3898);
-                                    float4 v_3959 = cap_cube2.SampleLevel(s2, float3(v_3899, v_3897, v_3900), v_3036);
-                                    float v_3960 = v_3959.x;
-                                    uint v_3961 = asuint(v_3960);
-                                    float v_3962 = v_3959.y;
-                                    uint v_3963 = asuint(v_3962);
-                                    float v_3964 = v_3959.z;
-                                    uint v_3965 = asuint(v_3964);
-                                    l_5225 = v_3959.xyz;
-                                    l_5228 = v_3853.xyz;
-                                }
-                                l_5211 = v_3488; l_5212 = v_3501; l_5213 = v_3506; l_5214 = v_3496;
-                                l_5215 = v_3698; l_5216 = v_3704; l_5217 = v_3674;
-                                l_5218 = v_3693; l_5219 = v_3683; l_5220 = v_3688; l_5221 = v_3670;
+
+                    float l_radius = f16tof32(l_32.w & 65535u);
+                    float l_radius2 = l_radius * l_radius;
+                    float dist2 = dot(delta, delta);
+                    float inv_dist = rsqrt(dist2);
+                    float3 L_center = delta * inv_dist;
+
+                    float l_intensity = asfloat(l_80.z);
+                    float l_fade_bias = asfloat(l_48.z);
+                    float l_fade_scale = f16tof32(l_48.w & 65535u);
+                    float l_range_inv = f16tof32(asuint(l_0.w) & 65535u);
+
+                    float l_5211 = dist2;
+                    float3 l_5212_v = L_center;
+                    float l_5215 = 0.0f, l_5216 = 0.0f, l_5217 = 0.0f, l_5221 = 0.0f;
+                    float3 l_5218_v = float3(0.0f, 0.0f, 0.0f);
+                    float3 l_5222 = float3(1.0f, 1.0f, 1.0f);
+                    float3 l_5225 = float3(1.0f, 1.0f, 1.0f);
+                    float3 l_5228 = float3(1.0f, 1.0f, 1.0f);
+
+                    if ((l_type & 1u) != 0u) {
+                        // 2D-textured lights: Type 1 (Spot/Disc) and Type 3 (Rect/Area)
+                        float3 B_raw = unpack_f16_vec3(l_32.x, l_32.y);
+                        float3 B = B_raw * rsqrt(dot(B_raw, B_raw));
+                        float3 C = cross(A, B);
+
+                        float2 t1_uv_xy = float2(0.0f, 0.0f);
+                        float2 t2_uv_a = float2(0.0f, 0.0f);
+                        float2 t2_uv_b = float2(0.0f, 0.0f);
+                        float mip1 = 0.0f, mip2 = 0.0f;
+
+                        if (l_type == 1u) {
+                            float h_plane = -ndotl_plane;
+                            float cone_cap = asfloat(raw_load1(rv_A_140, light_idx << 3u));
+                            if (!(h_plane <= cone_cap)) continue;
+
+                            float disc_off = 0.00392156886f * float(l_64.x >> 24u);
+                            float3 d_disc = delta + (disc_off * A);
+                            float disc_dist2 = dot(d_disc, d_disc);
+                            float disc_r2_sum = l_radius2 + disc_dist2;
+                            float r2_over_d2 = l_radius2 / disc_r2_sum;
+
+                            float3 cone_vec = (-h_plane * A) - delta;
+                            float cone_len = sqrt(dot(cone_vec, cone_vec));
+
+                            float cone_a = f16tof32(l_64.y & 65535u);
+                            float cone_b = f16tof32(l_64.y >> 16u);
+                            float cone_w = f16tof32(l_16.w & 65535u);
+                            float cone_k = f16tof32(l_16.w >> 16u);
+                            float cone_inner = f16tof32(l_80.w >> 16u);
+                            float cone_outer = f16tof32(l_80.w & 65535u);
+
+                            float edge_t = saturate(max_zero(h_plane - cone_inner) * cone_outer);
+                            float edge_s = (edge_t * edge_t) * mad(edge_t, -2.0f, 3.0f);
+                            float cone_prof = saturate(mad((cone_a - cone_b) * edge_s + cone_b, cone_len, 0.0f));
+
+                            float range_sat = saturate(mad(-(l_range_inv * dist2), l_range_inv * dist2, 1.0f));
+                            float fade_sat = saturate(mad(l_fade_scale, dist2, l_fade_bias));
+                            float dir_dot = saturate(mad(-A.z, L_center.z, mad(-A.x, L_center.x, -(A.y * L_center.y))));
+                            float beam_t = saturate(mad(dir_dot, cone_w, cone_k));
+                            float beam_t2 = beam_t * beam_t;
+                            float beam_f = mad(beam_t2 * beam_t2, mad(-beam_t, beam_t, mad(-beam_t, beam_t, 3.0f)), mad(beam_t, -beam_t, beam_t));
+                            float cone_atten = (range_sat * range_sat) * total_atten * fade_sat * beam_t * beam_f;
+                            float disc_fade = mad(-(cone_prof * cone_prof), mad(cone_prof, -2.0f, 3.0f), 1.0f);
+                            float w_main = cone_atten * disc_fade;
+
+                            l_5221 = (l_intensity * r2_over_d2) * w_main;
+                            if (!(0.0f < l_5221)) continue;
+
+                            l_5216 = l_5221 * ltc_sample(tex2d_A_c80, dot(N, L_center), r2_over_d2);
+
+                            float3 R_in = R;
+                            float r_dot_A = saturate(dot(A, R_in)) + 0.00100000005f;
+                            float3 R_proj = R_in - (r_dot_A * A);
+                            float proj_t = dot(A, d_disc) / dot(A, R_proj);
+                            float3 hit_p = mad(R_proj, proj_t, -d_disc);
+                            float hit_t = saturate(l_radius * rsqrt(dot(hit_p, hit_p)));
+                            float3 mrp = mad(hit_t, hit_p, d_disc);
+                            float mrp_inv = rsqrt(9.99999997e-07f + dot(mrp, mrp));
+
+                            l_5212_v = d_disc * rsqrt(disc_dist2);
+                            l_5215 = (mrp_inv * mrp_inv) * w_main;
+                            l_5217 = mrp_inv;
+                            l_5218_v = mrp * mrp_inv;
+
+                            if (has_tex1) {
+                                t1_uv_xy = float2(dot(C, L_center), dot(B, L_center)) / dot(A, L_center);
+                            }
+                            if (has_tex2) {
+                                float mip_k = float((l_16.x >> 18u) & 15u);
+                                float occ_r = saturate(1.0869565f * (-0.0799999982f + rt.r_eff));
+                                float occ_sqrt = sqrt(occ_r);
+                                float spot_r_eff = mad(saturate(u_spot_r_bias + (l_radius * u_spot_r_scale)), occ_r - occ_sqrt, occ_sqrt);
+                                mip2 = mip_k * spot_r_eff;
+                                mip1 = mip_k * saturate((h_plane - disc_off) * f16tof32(l_80.x & 65535u));
+                                float inv_z1 = 1.0f / (1.0f + (h_plane - disc_off));
+                                t2_uv_a = float2(dot(C, -d_disc), dot(B, -d_disc)) * inv_z1;
+                                t2_uv_b = float2(dot(C, hit_p), dot(B, hit_p));
                             }
                         } else {
-                            float v_3058 = (1.0f / v_2496);
-                            bool v_3059 = (0.0f > v_3040);
-                            float v_3060 = abs(v_3040);
-                            float v_3061 = sqrt(v_3060);
-                            float v_3064 = (v_2542 * v_2570);
-                            float v_3069 = (v_2945 * v_3058);
-                            float v_3070 = mad(v_2549, v_2533, v_3064);
-                            float v_3071 = rsqrt(v_3069);
-                            float v_3072 = (-v_3061);
-                            float v_3073 = (v_3059 ? v_3072 : v_3061);
-                            float v_3078 = (v_2735 * v_3069);
-                            float v_3079 = (-v_2535);
-                            float v_3080 = (-v_3070);
-                            float v_3081 = mad(v_3079, v_2577, v_3080);
-                            float v_3082 = mad(v_3073, 0.5f, 0.5f);
-                            float v_3083 = mad(v_3071, 0.0101010101f, -0.0101010101f);
-                            float v_3084 = saturate(v_3083);
-                            float v_3085 = sqrt(v_3084);
-                            float4 v_3086 = tex2d_A_c80.SampleLevel(s0, float2(v_3082, v_3085), 0.0f);
-                            float v_3087 = v_3086.x;
-                            float v_3090 = (v_2448 * v_1012);
-                            float v_3091 = mad(v_2470, v_1007, v_3090);
-                            float v_3092 = mad(v_2488, v_1014, v_3091);
-                            float v_3093 = (-v_2448);
-                            float v_3094 = mad(v_3092, v_1012, v_3093);
-                            float v_3095 = (-v_2470);
-                            float v_3096 = mad(v_3092, v_1007, v_3095);
-                            float v_3097 = (-v_2488);
-                            float v_3098 = mad(v_3092, v_1014, v_3097);
-                            float v_3099 = (v_3094 * v_3094);
-                            float v_3100 = mad(v_3096, v_3096, v_3099);
-                            float v_3101 = mad(v_3098, v_3098, v_3100);
-                            float v_3102 = rsqrt(v_3101);
-                            float v_3107 = (v_3102 * v_2944);
-                            float v_3108 = saturate(v_3107);
-                            float v_3109 = mad(v_3108, v_3094, v_2448);
-                            float v_3114 = (v_3043 * v_2496);
-                            float v_3115 = mad(v_3108, v_3096, v_2470);
-                            float v_3116 = mad(v_3108, v_3098, v_2488);
-                            float v_3117 = (v_3109 * v_3109);
-                            float v_3118 = (-v_3114);
-                            float v_3119 = mad(v_3118, v_3114, 1.0f);
-                            float v_3120 = saturate(v_3119);
-                            float v_3121 = mad(v_3115, v_3115, v_3117);
-                            float v_3122 = (v_3120 * v_3120);
-                            float v_3123 = mad(v_3038, v_2496, v_2956);
-                            float v_3124 = saturate(v_3123);
-                            float v_3125 = mad(v_3116, v_3116, v_3121);
-                            float v_3130 = (v_3122 * v_2921);
-                            float v_3131 = asfloat(v_2573);
-                            float v_3135 = (v_3131 * v_2570);
-                            float v_3136 = rsqrt(v_3125);
-                            uint v_3137 = asuint(v_3136);
-                            float v_3142 = (v_3130 * v_3124);
-                            float v_3145 = (v_2536 * v_2570);
-                            float v_3146 = asfloat(v_2566);
-                            float v_3147 = mad(v_3146, v_2533, v_3135);
-                            float v_3152 = (v_3078 * v_3142);
-                            uint v_3153 = asuint(v_3152);
-                            float v_3154 = mad(v_2554, v_2533, v_3145);
-                            float v_3155 = asfloat(v_2580);
-                            float v_3156 = mad(v_3155, v_2577, v_3147);
-                            float v_3157 = (v_3136 * v_3136);
-                            float v_3162 = (v_3116 * v_3136);
-                            uint v_3163 = asuint(v_3162);
-                            float v_3164 = mad(v_2543, v_2577, v_3154);
-                            float v_3168 = (v_3109 * v_3136);
-                            uint v_3169 = asuint(v_3168);
-                            float v_3173 = (v_3115 * v_3136);
-                            uint v_3174 = asuint(v_3173);
-                            float v_3178 = (v_3157 * v_3142);
-                            uint v_3179 = asuint(v_3178);
-                            float v_3184 = (v_3152 * v_3087);
-                            uint v_3185 = asuint(v_3184);
-                            if (v_2960) {
-                                float4 v_3246 = heap_texcube_nu(v_2959).SampleLevel(s0, float3(v_3156, v_3081, v_3164), 0.0f);
-                                float v_3247 = v_3246.x;
-                                uint v_3248 = asuint(v_3247);
-                                float v_3249 = v_3246.y;
-                                uint v_3250 = asuint(v_3249);
-                                float v_3251 = v_3246.z;
-                                uint v_3252 = asuint(v_3251);
-                                l_5222 = v_3246.xyz;
+                            // Type 3: Rect / Area light
+                            float hh = f16tof32(l_32.w >> 16u);
+                            float3 d_neg = -delta;
+                            float proj_b = dot(B, d_neg);
+                            float proj_c = dot(C, d_neg);
+
+                            float rect_c0 = saturate(mad(l_range_inv * dist2, -l_range_inv * dist2, 1.0f));
+                            float rect_c1 = saturate(mad(l_fade_scale, dist2, l_fade_bias));
+                            float w_main = (rect_c0 * rect_c0) * total_atten * rect_c1;
+
+                            float s_x = (0.0f <= proj_b) ? l_radius : -l_radius;
+                            float s_y = (0.0f <= proj_c) ? hh : -hh;
+                            float3 c_near = -(delta + (s_x * B) + (s_y * C));
+                            float3 c_near_n = c_near * rsqrt(dot(c_near, c_near));
+                            float dot_B = dot(B, c_near_n);
+                            float dot_C = dot(C, c_near_n);
+                            float d_b_s = (0.0f <= proj_b) ? -dot_B : dot_B;
+                            float d_c_s = (0.0f <= proj_c) ? -dot_C : dot_C;
+                            float f_b = saturate(mad(d_b_s, f16tof32(l_32.z & 65535u), f16tof32(l_32.z >> 16u)));
+                            float f_c = saturate(mad(d_c_s, f16tof32(l_64.z & 65535u), f16tof32(l_64.z >> 16u)));
+                            float edge_fade = (w_main * mad(-2.0f, f_b, 3.0f)) * mad(f_c, -2.0f, 3.0f);
+                            float w_rect_full = edge_fade * ((rect_c0 * f_b * f_c) * (rect_c0 * f_b * f_c));
+                            float w_lt_intensity = l_intensity * w_rect_full;
+                            if (!(0.0f < w_lt_intensity)) continue;
+
+                            float3 r_w = l_radius * B;
+                            float3 r_h = hh * C;
+                            float3 c0 = delta + r_w + r_h;
+                            float3 c1 = delta - r_w + r_h;
+                            float3 c2 = delta + r_w - r_h;
+                            float3 c3 = delta - r_w - r_h;
+
+                            float3 p0 = c0 * rsqrt(dot(c0, c0));
+                            float3 p1 = c1 * rsqrt(dot(c1, c1));
+                            float ndotc_sum = saturate(dot(N, p0)) + saturate(dot(N, p1));
+                            float3 e01 = norm_cross(p0, p1);
+
+                            float3 p2 = c2 * rsqrt(dot(c2, c2));
+                            ndotc_sum += saturate(dot(N, p2));
+                            float3 e20 = norm_cross(p2, p0);
+                            float angle_sum = -6.28318548f + rect_edge_angle(dot(e01, e20));
+
+                            float3 p3 = c3 * rsqrt(dot(c3, c3));
+                            ndotc_sum += saturate(dot(N, p3));
+                            float3 e13 = norm_cross(p1, p3);
+                            angle_sum += rect_edge_angle(dot(e13, e01));
+
+                            float3 e32 = norm_cross(p3, p2);
+                            angle_sum += rect_edge_angle(dot(e20, e32)) + rect_edge_angle(dot(e32, e13));
+
+                            l_5221 = w_lt_intensity * max_zero(angle_sum);
+                            if (!(0.0f < l_5221)) continue;
+
+                            l_5216 = (0.0397887342f * l_5221) * mad(4.0f, saturate(dot(N, L_center)), ndotc_sum);
+
+                            float3 R_in = R;
+                            float r_dot_A = saturate(dot(A, R_in)) + 0.00100000005f;
+                            float3 R_proj = R_in - (r_dot_A * A);
+                            float plane_t = ndotl_plane / dot(A, R_proj);
+                            float3 hit_p = mad(R_proj, plane_t, -delta);
+                            float hit_u = dot(B, hit_p);
+                            float hit_v = dot(C, hit_p);
+                            float hw = abs(l_radius);
+                            float hh_a = abs(hh);
+                            float3 mrp = delta + (clamp(hit_u, -hw, hw) * B) + (clamp(hit_v, -hh_a, hh_a) * C);
+                            float mrp_inv = rsqrt(9.99999997e-07f + dot(mrp, mrp));
+
+                            l_5215 = (mrp_inv * mrp_inv) * w_rect_full;
+                            l_5217 = mrp_inv;
+                            l_5218_v = mrp * mrp_inv;
+
+                            if (has_tex1) {
+                                float inv_1m = 0.5f / (1.0f - ndotl_plane);
+                                t1_uv_xy = float2(proj_c * f16tof32(l_80.x >> 16u), proj_b * f16tof32(l_80.x & 65535u)) * inv_1m;
                             }
-                            if (v_2962) {
-                                TextureCube<float4> pt_cube2 = heap_texcube_nu(v_2961);
-                                float v_3289 = (40.0f * v_2944);
-                                float v_3290 = (v_2577 - v_3162);
-                                float v_3291 = (v_2945 - v_2496);
-                                float4 v_3320 = pt_cube2.SampleLevel(s2, float3(v_3156, v_3081, v_3164), v_3289);
-                                float v_3321 = v_3320.x;
-                                uint v_3322 = asuint(v_3321);
-                                float v_3323 = v_3320.y;
-                                uint v_3324 = asuint(v_3323);
-                                float v_3325 = v_3320.z;
-                                uint v_3326 = asuint(v_3325);
-                                float v_3327 = (v_2570 - v_3168);
-                                float v_3328 = (v_2533 - v_3173);
-                                float v_3329 = asfloat(v_2403);
-                                float v_3330 = mad(v_3327, v_3329, v_3168);
-                                float v_3331 = mad(v_3328, v_3329, v_3173);
-                                float v_3332 = mad(v_3290, v_3329, v_3162);
-                                float v_3336 = (v_3330 * v_2448);
-                                float v_3337 = mad(v_3331, v_2470, v_3336);
-                                float v_3338 = mad(v_3332, v_2488, v_3337);
-                                float v_3339 = mad(v_3338, v_3338, v_3291);
-                                float v_3340 = sqrt(v_3339);
-                                float v_3341 = (v_3338 - v_3340);
-                                float v_3342 = mad(v_3341, v_3330, v_3093);
-                                float v_3343 = mad(v_3341, v_3332, v_3097);
-                                float v_3344 = mad(v_3341, v_3331, v_3095);
-                                float v_3348 = (v_2542 * v_3342);
-                                float v_3351 = (v_3131 * v_3342);
-                                float v_3354 = (v_2536 * v_3342);
-                                float v_3355 = mad(v_2549, v_3344, v_3348);
-                                float v_3356 = mad(v_3146, v_3344, v_3351);
-                                float v_3357 = mad(v_2554, v_3344, v_3354);
-                                float v_3358 = mad(v_2535, v_3343, v_3355);
-                                float v_3359 = mad(v_3155, v_3343, v_3356);
-                                float v_3360 = mad(v_2543, v_3343, v_3357);
-                                float v_3361 = (-v_3359);
-                                float v_3362 = (-v_3360);
-                                float4 v_3421 = pt_cube2.SampleLevel(s2, float3(v_3361, v_3358, v_3362), v_3036);
-                                float v_3422 = v_3421.x;
-                                uint v_3423 = asuint(v_3422);
-                                float v_3424 = v_3421.y;
-                                uint v_3425 = asuint(v_3424);
-                                float v_3426 = v_3421.z;
-                                uint v_3427 = asuint(v_3426);
-                                l_5225 = v_3421.xyz;
-                                l_5228 = v_3320.xyz;
+                            if (has_tex2) {
+                                float mip_k = float((l_16.x >> 18u) & 15u);
+                                float r1 = f16tof32(l_80.x & 65535u);
+                                float r2 = f16tof32(l_80.x >> 16u);
+                                mip1 = mip_k * saturate((-0.5f * ndotl_plane) * (r2 + r1));
+                                mip2 = mip_k * saturate(1.0869565f * (-0.0799999982f + rt.r_eff));
+                                t2_uv_a = float2(proj_c * r2, proj_b * r1) / (1.0f - ndotl_plane);
+                                t2_uv_b = float2(hit_v, hit_u);
                             }
-                            l_5211 = asfloat(v_2497); l_5212 = v_2533; l_5213 = v_2577; l_5214 = v_2570;
-                            l_5215 = v_3178; l_5216 = v_3184; l_5217 = v_3136;
-                            l_5218 = v_3162; l_5219 = v_3173; l_5220 = v_3168; l_5221 = v_3152;
                         }
-                    }
-                    if (!(0.0f < l_5221)) continue;
-                    uint v_5231 = (v_2734 >> 9u);
-                    uint v_5232 = (v_5231 & 255u);
-                    float v_5233 = float(v_5232);
-                    uint v_5234 = (v_2368 << 5u);
-                    float v_5235 = l_5228.x;
-                    float v_5236 = (-1.0f + v_5235);
-                    float v_5237 = (0.00392156886f * v_5233);
-                    float v_5238 = l_5228.y;
-                    float v_5239 = (-1.0f + v_5238);
-                    float v_5240 = l_5228.z;
-                    float v_5241 = (-1.0f + v_5240);
-                    uint v_5242 = (32736u & v_5234);
-                    float v_5243 = f16tof32(v_5242);
-                    uint v_5244 = asuint(v_5243);
-                    float v_5245 = mad(v_5237, v_5241, 1.0f);
-                    float v_5246 = mad(v_5237, v_5239, 1.0f);
-                    float v_5247 = mad(v_5237, v_5236, 1.0f);
-                    uint v_5248 = (511u & v_2422);
-                    uint v_5249 = (v_5248 << 4u);
-                    float4 v_5270 = asfloat(raw_load4_s(rv_A_3c0, v_5249));
-                    float v_5271 = v_5270.x;
-                    float v_5272 = v_5270.y;
-                    float v_5273 = v_5270.z;
-                    float v_5274 = v_5270.w;
-                    float v_5279 = (v_5271 * v_5274);
-                    uint v_5280 = asuint(v_5279);
-                    float v_5284 = (v_5272 * v_5274);
-                    uint v_5285 = asuint(v_5284);
-                    float v_5289 = (v_5273 * v_5274);
-                    uint v_5290 = asuint(v_5289);
-                    if (v_2960) {
-                        uint v_5293 = (v_2358 & 16777215u);
-                        bool v_5294 = (v_5293 == 0u);
-                        if (v_5294) {
-                            v_5330 = l_5222.x;
-                            v_5331 = l_5222.y;
-                            v_5332 = l_5222.z;
+
+                        if (has_tex1) {
+                            uint t_112x = raw_load1(rv_A_360, l_base + 112u);
+                            float2 uv_sc = 0.5f * float2(f16tof32(t_112x & 65535u), f16tof32(t_112x >> 16u));
+                            float2 uv1 = mad(float2(uv_sc.x, -uv_sc.y), t1_uv_xy, float2(0.5f, 0.5f));
+                            Texture2D<float4> t2d_1 = heap_tex2d_nu(v_2959);
+                            l_5222 = (l_type == 1u) ? t2d_1.SampleLevel(s3, uv1, 0.0f).xyz : t2d_1.SampleLevel(s0, uv1, 0.0f).xyz;
+                        }
+                        if (has_tex2) {
+                            uint2 t_112yz = raw_load2(rv_A_360, l_base + 116u);
+                            float tex_u_s = f16tof32(t_112yz.x & 65535u);
+                            float tex_u_o = f16tof32(t_112yz.y & 65535u);
+                            float tex_v_s = f16tof32(t_112yz.x >> 16u);
+                            float tex_v_o = f16tof32(t_112yz.y >> 16u);
+                            Texture2D<float4> t2d_2 = heap_tex2d_nu(v_2961);
+                            l_5228 = t2d_2.SampleLevel(s1, mad(float2(tex_u_s, -tex_v_s), t2_uv_a, float2(tex_u_o, tex_v_o)), mip1).xyz;
+                            l_5225 = t2d_2.SampleLevel(s1, mad(float2(tex_u_s, -tex_v_s), t2_uv_b, float2(tex_u_o, tex_v_o)), mip2).xyz;
+                        }
+                    } else {
+                        // Cube-textured lights: Type 0 (Point/Sphere) and Type 2 (Capsule/Tube)
+                        float half_len = 0.0f;
+                        float3 seg_vec = float3(0.0f, 0.0f, 0.0f);
+                        float3 p_start = float3(0.0f, 0.0f, 0.0f);
+                        float3 d_seg = delta;
+                        float d2_eff = dist2;
+                        float3 L_eff = L_center;
+
+                        if (l_type == 2u) {
+                            half_len = f16tof32(l_32.w >> 16u);
+                            seg_vec = half_len * A;
+                            p_start = l_0.xyz - (0.5f * seg_vec);
+                            float seg_t = saturate(dot(seg_vec, world_pos - p_start) / dot(seg_vec, seg_vec));
+                            float3 seg_pt = mad(seg_t, seg_vec, p_start);
+                            d_seg = seg_pt - world_pos;
+                            d2_eff = dot(d_seg, d_seg);
+                            L_eff = d_seg * rsqrt(d2_eff);
+                        }
+
+                        float range_sat = saturate(mad(-(l_range_inv * d2_eff), l_range_inv * d2_eff, 1.0f));
+                        float fade_sat = saturate(mad(l_fade_scale, d2_eff, l_fade_bias));
+                        float w_main = (range_sat * range_sat) * total_atten * fade_sat;
+                        float r2_over_d2 = l_radius2 / d2_eff;
+
+                        l_5221 = (l_intensity * r2_over_d2) * w_main;
+                        if (!(0.0f < l_5221)) continue;
+
+                        l_5212_v = L_eff;
+                        l_5216 = l_5221 * ltc_sample(tex2d_A_c80, dot(N, L_eff), r2_over_d2);
+
+                        float3 L_spec_dir = mad(L_eff - R, rt.r2 * rt.r2, R);
+                        float3 q_ray = delta;
+                        float q_ray_len2 = dist2;
+                        float3 d_tex = delta;
+                        float3 r_dir;
+
+                        if (l_type == 2u) {
+                            float3 d_start = p_start - world_pos;
+                            float sv_dot = dot(seg_vec, L_spec_dir);
+                            float t_mrp = saturate(mad(sv_dot, dot(L_spec_dir, d_start), -dot(seg_vec, d_start)) / mad(-sv_dot, sv_dot, half_len * half_len));
+                            float3 q_pt = mad(seg_vec, t_mrp, d_start);
+                            float q_dot_l = dot(q_pt, L_spec_dir);
+                            float3 perp = mad(q_dot_l, L_spec_dir, -q_pt);
+                            float p_t = saturate(l_radius * rsqrt(9.99999975e-05f + dot(perp, perp)));
+                            float3 mrp = mad(p_t, perp, q_pt);
+                            float mrp_inv = rsqrt(9.99999975e-05f + dot(mrp, mrp));
+
+                            l_5215 = (mrp_inv * mrp_inv) * w_main;
+                            l_5217 = mrp_inv;
+                            l_5218_v = mrp * mrp_inv;
+
+                            if (has_tex1 || has_tex2) {
+                                float mix_t = 0.00392156886f * float(l_48.x >> 24u);
+                                float3 seg_pt_w = d_seg + world_pos;
+                                d_tex = mad(mix_t, l_0.xyz - seg_pt_w, d_seg);
+                                q_ray = q_pt;
+                                q_ray_len2 = dot(q_pt, q_pt);
+                                r_dir = mad(-rt.r_eff, p_t * perp, mrp) * mrp_inv;
+                            }
                         } else {
-                            uint v_5296 = (v_5293 & 255u);
-                            float v_5297 = float(v_5296);
-                            uint v_5298 = (v_5293 >> 8u);
-                            uint v_5299 = (v_5298 & 255u);
-                            float v_5300 = float(v_5299);
-                            uint v_5301 = (v_5293 >> 16u);
-                            float v_5302 = float(v_5301);
-                            float v_5303 = l_5222.y;
-                            float v_5304 = (1.0f - v_5303);
-                            float v_5305 = mad(0.00392156886f, v_5297, v_5304);
-                            float v_5306 = saturate(v_5305);
-                            float v_5307 = mad(0.00392156886f, v_5300, v_5304);
-                            float v_5308 = saturate(v_5307);
-                            float v_5309 = mad(0.00392156886f, v_5302, v_5304);
-                            float v_5310 = saturate(v_5309);
-                            float v_5311 = l_5222.x;
-                            float v_5316 = (v_5306 * v_5311);
-                            uint v_5317 = asuint(v_5316);
-                            float v_5321 = (v_5308 * v_5311);
-                            uint v_5322 = asuint(v_5321);
-                            float v_5326 = (v_5310 * v_5311);
-                            uint v_5327 = asuint(v_5326);
-                            v_5330 = v_5317;
-                            v_5331 = v_5322;
-                            v_5332 = v_5327;
+                            float d_dot_l = dot(delta, L_spec_dir);
+                            float3 perp = mad(d_dot_l, L_spec_dir, -delta);
+                            float p_t = saturate(l_radius * rsqrt(dot(perp, perp)));
+                            float3 mrp = mad(p_t, perp, delta);
+                            float mrp_inv = rsqrt(dot(mrp, mrp));
+
+                            l_5215 = (mrp_inv * mrp_inv) * w_main;
+                            l_5217 = mrp_inv;
+                            l_5218_v = mrp * mrp_inv;
+                            if (has_tex2) {
+                                r_dir = mad(L_center - l_5218_v, rt.r_eff, l_5218_v);
+                            }
                         }
-                        uint v_5333 = (v_2955 & 65535u);
-                        float v_5334 = f16tof32(v_5333);
-                        float v_5335 = asfloat(v_5330);
-                        float v_5336 = (1.0f - v_5335);
-                        float v_5337 = asfloat(v_5332);
-                        float v_5338 = (1.0f - v_5337);
-                        float v_5339 = l_5211;
-                        float v_5340 = mad(v_5334, v_5339, v_2913);
-                        float v_5341 = saturate(v_5340);
-                        float v_5342 = asfloat(v_5331);
-                        float v_5343 = (1.0f - v_5342);
-                        float v_5344 = mad(v_5341, v_5336, v_5335);
-                        float v_5345 = mad(v_5341, v_5343, v_5342);
-                        float v_5346 = mad(v_5341, v_5338, v_5337);
-                        float v_5347 = (0.333333343f * v_5243);
-                        float v_5352 = (v_5279 * v_5344);
-                        uint v_5353 = asuint(v_5352);
-                        float v_5354 = (v_5344 + v_5345);
-                        float v_5359 = (v_5284 * v_5345);
-                        uint v_5360 = asuint(v_5359);
-                        float v_5365 = (v_5289 * v_5346);
-                        uint v_5366 = asuint(v_5365);
-                        float v_5367 = (v_5354 + v_5346);
-                        float v_5372 = (v_5347 * v_5367);
-                        uint v_5373 = asuint(v_5372);
-                        v_5375 = v_5373;
-                        v_5376 = v_5366;
-                        v_5377 = v_5360;
-                        v_5378 = v_5353;
-                    } else {
-                        v_5375 = v_5244;
-                        v_5376 = v_5290;
-                        v_5377 = v_5285;
-                        v_5378 = v_5280;
+
+                        if (has_tex1 || has_tex2) {
+                            float3 B_raw = unpack_f16_vec3(l_32.x, l_32.y);
+                            float3 B = B_raw * rsqrt(dot(B_raw, B_raw));
+                            float3 C = cross(A, B);
+                            float3 c_dir = float3(dot(C, d_tex), -dot(B, d_tex), dot(A, d_tex));
+                            if (has_tex1) {
+                                l_5222 = heap_texcube_nu(v_2959).SampleLevel(s0, c_dir, 0.0f).xyz;
+                            }
+                            if (has_tex2) {
+                                TextureCube<float4> cube2 = heap_texcube_nu(v_2961);
+                                l_5228 = cube2.SampleLevel(s2, c_dir, 40.0f * l_radius).xyz;
+                                float occ_r = saturate(1.0869565f * (-0.0799999982f + rt.r_eff));
+                                float mip2 = float((l_16.x >> 18u) & 15u) * occ_r;
+                                float r_dot_q = dot(r_dir, q_ray);
+                                float ray_t = r_dot_q - sqrt(mad(r_dot_q, r_dot_q, l_radius2 - q_ray_len2));
+                                float3 hit_c = mad(ray_t, r_dir, -delta);
+                                float3 c2_dir = float3(-dot(C, hit_c), dot(B, hit_c), -dot(A, hit_c));
+                                l_5225 = cube2.SampleLevel(s2, c2_dir, mip2).xyz;
+                            }
+                        }
                     }
-                    uint v_5379 = (v_2426 >> 18u);
-                    uint v_5380 = (262144u & v_2426);
-                    bool v_5381 = (v_5380 == 0u);
-                    uint v_5382 = (1u & v_5379);
-                    bool v_5383 = (1u == v_5382);
-                    if (v_5381) {
-                        v_5403 = 1065353216u;
-                        v_5404 = 1065353216u;
-                        v_5405 = 1065353216u;
-                    } else {
-                        float v_5388 = (v_2266 * v_2522);
-                        float v_5391 = (v_2267 * v_2522);
-                        float v_5394 = (v_2268 * v_2522);
-                        float v_5395 = exp2(v_5388);
-                        uint v_5396 = asuint(v_5395);
-                        float v_5397 = exp2(v_5391);
-                        uint v_5398 = asuint(v_5397);
-                        float v_5399 = exp2(v_5394);
-                        uint v_5400 = asuint(v_5399);
-                        v_5403 = v_5400;
-                        v_5404 = v_5396;
-                        v_5405 = v_5398;
+
+                    // Common BRDF evaluation (only reached when 0.0f < l_5221!)
+                    float4 mat_col = asfloat(raw_load4(rv_A_3c0, (511u & l_16.x) << 4u));
+                    float3 col_base = mat_col.xyz * mat_col.w;
+                    float3 col_diff = col_base;
+                    float col_amb = f16tof32((l_64.z << 5u) & 32736u);
+
+                    if (has_tex1) {
+                        float3 t1 = l_5222;
+                        uint mask_rgb = l_64.x & 16777215u;
+                        float3 t_mod;
+                        if (mask_rgb == 0u) {
+                            t_mod = float3(asfloat(uint(t1.x)), asfloat(uint(t1.y)), asfloat(uint(t1.z)));
+                        } else {
+                            float3 c_bytes = float3(float(mask_rgb & 255u), float((mask_rgb >> 8u) & 255u), float(mask_rgb >> 16u));
+                            t_mod = saturate(mad(0.00392156886f, c_bytes, 1.0f - t1.y)) * t1.x;
+                        }
+                        float t1_blend = saturate(mad(f16tof32(l_48.y & 65535u), l_5211, asfloat(l_96.y)));
+                        float3 t_fin = mad(t1_blend, 1.0f - t_mod, t_mod);
+                        col_diff = col_base * t_fin;
+                        col_amb = (0.333333343f * col_amb) * (t_fin.x + t_fin.y + t_fin.z);
                     }
-                    if (v_5383) {
-                        float v_5408 = (-v_2577);
-                        float v_5413 = max_zero(v_5408);
-                        float v_5414 = (v_5413 * v_5413);
-                        float v_5419 = (v_5414 * v_5413);
-                        float v_5420 = asfloat(v_5404);
-                        float v_5425 = (v_5419 * v_5420);
-                        uint v_5426 = asuint(v_5425);
-                        float v_5427 = asfloat(v_5405);
-                        float v_5431 = (v_5419 * v_5427);
-                        uint v_5432 = asuint(v_5431);
-                        float v_5433 = asfloat(v_5403);
-                        float v_5437 = (v_5419 * v_5433);
-                        uint v_5438 = asuint(v_5437);
-                        v_5440 = v_5438;
-                        v_5441 = v_5426;
-                        v_5442 = v_5432;
-                    } else {
-                        v_5440 = v_5403;
-                        v_5441 = v_5404;
-                        v_5442 = v_5405;
+
+                    float3 fog_atten = float3(1.0f, 1.0f, 1.0f);
+                    if ((262144u & l_flags) != 0u) {
+                        fog_atten = exp2(fog_k * sqrt(l_5211));
                     }
-                    float v_5443 = l_5214;
-                    float v_5444 = (v_5443 - v_948);
-                    float v_5445 = l_5220;
-                    float v_5446 = (v_5445 - v_948);
-                    float v_5447 = l_5219;
-                    float v_5448 = (v_5447 - v_951);
-                    float v_5449 = l_5212;
-                    float v_5450 = (v_5449 - v_951);
-                    float v_5451 = l_5218;
-                    float v_5452 = (v_5451 - v_956);
-                    float v_5453 = (v_5444 * v_5444);
-                    float v_5454 = (v_5446 * v_5446);
-                    float v_5455 = l_5213;
-                    float v_5456 = (v_5455 - v_956);
-                    float v_5457 = asfloat(v_5442);
-                    float v_5458 = asfloat(v_5377);
-                    float v_5463 = (v_5457 * v_5458);
-                    uint v_5464 = asuint(v_5463);
-                    float v_5468 = (v_297 * v_5443);
-                    float v_5469 = mad(v_5450, v_5450, v_5453);
-                    float v_5470 = mad(v_5448, v_5448, v_5454);
-                    float v_5471 = asfloat(v_5441);
-                    float v_5472 = asfloat(v_5378);
-                    float v_5477 = (v_5471 * v_5472);
-                    uint v_5478 = asuint(v_5477);
-                    float v_5482 = (v_297 * v_5445);
-                    float v_5483 = mad(v_301, v_5449, v_5468);
-                    float v_5484 = mad(v_5456, v_5456, v_5469);
-                    float v_5485 = mad(v_5452, v_5452, v_5470);
-                    uint v_5486 = (v_2368 >> 16u);
-                    float v_5487 = mad(v_301, v_5447, v_5482);
-                    float v_5488 = f16tof32(v_5486);
-                    float v_5489 = rsqrt(v_5484);
-                    float v_5490 = asfloat(v_5440);
-                    float v_5491 = asfloat(v_5376);
-                    float v_5496 = (v_5490 * v_5491);
-                    uint v_5497 = asuint(v_5496);
-                    float v_5498 = mad(v_293, v_5455, v_5483);
-                    float v_5499 = saturate(v_5498);
-                    uint v_5500 = asuint(v_5499);
-                    float v_5501 = mad(v_293, v_5451, v_5487);
-                    float v_5502 = saturate(v_5501);
-                    uint v_5503 = asuint(v_5502);
-                    float v_5504 = rsqrt(v_5485);
-                    float v_5505 = l_5216;
-                    float v_5509 = (v_5274 * v_5505);
-                    float v_5514 = (v_5489 * v_5444);
-                    float v_5515 = asfloat(v_5375);
-                    float v_5520 = (v_5509 * v_5515);
-                    uint v_5521 = asuint(v_5520);
-                    float v_5525 = (v_5489 * v_5450);
-                    float v_5526 = l_5217;
-                    float v_5531 = (v_5488 * v_5526);
-                    uint v_5532 = asuint(v_5531);
-                    float v_5536 = (v_5443 * v_5514);
-                    float v_5541 = (v_5504 * v_5446);
-                    float v_5545 = (v_5504 * v_5448);
-                    float v_5549 = (v_5504 * v_5452);
-                    float v_5550 = mad(v_5449, v_5525, v_5536);
-                    float v_5554 = (v_297 * v_5541);
-                    float v_5557 = (v_5445 * v_5541);
-                    float v_5561 = (v_5489 * v_5456);
-                    float v_5562 = mad(v_301, v_5545, v_5554);
-                    float v_5563 = mad(v_5447, v_5545, v_5557);
-                    float v_5564 = mad(v_5455, v_5561, v_5550);
-                    float v_5565 = saturate(v_5564);
-                    uint v_5566 = asuint(v_5565);
-                    float v_5567 = mad(v_293, v_5549, v_5562);
-                    float v_5568 = saturate(v_5567);
-                    uint v_5569 = asuint(v_5568);
-                    float v_5570 = mad(v_5451, v_5549, v_5563);
-                    float v_5571 = saturate(v_5570);
-                    uint v_5572 = asuint(v_5571);
-                    if (v_2962) {
-                        float v_5579 = (v_5477 * v_5247);
-                        uint v_5580 = asuint(v_5579);
-                        float v_5585 = (v_5463 * v_5246);
-                        uint v_5586 = asuint(v_5585);
-                        float v_5591 = (v_5496 * v_5245);
-                        uint v_5592 = asuint(v_5591);
-                        float v_5593 = l_5225.x;
-                        float v_5597 = (v_5477 * v_5593);
-                        uint v_5598 = asuint(v_5597);
-                        float v_5599 = l_5225.y;
-                        float v_5603 = (v_5463 * v_5599);
-                        uint v_5604 = asuint(v_5603);
-                        float v_5605 = l_5225.z;
-                        float v_5609 = (v_5496 * v_5605);
-                        uint v_5610 = asuint(v_5609);
-                        v_5612 = v_5580;
-                        v_5613 = v_5586;
-                        v_5614 = v_5598;
-                        v_5615 = v_5604;
-                        v_5616 = v_5610;
-                        v_5617 = v_5592;
-                    } else {
-                        v_5612 = v_5478;
-                        v_5613 = v_5464;
-                        v_5614 = v_5478;
-                        v_5615 = v_5464;
-                        v_5616 = v_5497;
-                        v_5617 = v_5497;
+                    if (1u == (1u & (l_flags >> 18u))) {
+                        float up_z = max_zero(-L_center.z);
+                        fog_atten *= ((up_z * up_z) * up_z);
                     }
-                    float v_5618 = asfloat(v_5615);
-                    float v_5619 = (0.715399981f * v_5618);
-                    float v_5620 = asfloat(v_5614);
-                    float v_5621 = mad(0.212500006f, v_5620, v_5619);
-                    float v_5622 = asfloat(v_5616);
-                    float v_5623 = mad(0.0720999986f, v_5622, v_5621);
-                    float v_5624 = (v_5623 - v_5620);
-                    float v_5625 = (v_5623 - v_5618);
-                    float v_5626 = (v_5623 - v_5622);
-                    float v_5627 = mad(v_5624, v_2272, v_5620);
-                    uint v_5628 = asuint(v_5627);
-                    float v_5629 = mad(v_5625, v_2272, v_5618);
-                    uint v_5630 = asuint(v_5629);
-                    float v_5631 = mad(v_5626, v_2272, v_5622);
-                    uint v_5632 = asuint(v_5631);
-                    float v_5654 = v_5499;
-                    float v_5655 = (1.0f - v_5654);
-                    float v_5656 = asfloat(v_2400);
-                    float v_5657 = (v_5656 + v_5656);
-                    float v_5658 = v_5565;
-                    float v_5659 = (v_5658 * v_5658);
-                    float v_5660 = v_5568;
-                    float v_5665 = (v_5660 * v_5656);
-                    float v_5666 = (v_5655 * v_5655);
-                    float v_5667 = (-v_5660);
-                    float v_5668 = mad(v_5667, v_5660, 1.0f);
-                    float v_5669 = mad(v_5656, 0.5f, -1.0f);
-                    float v_5670 = (v_5666 * v_5666);
-                    float v_5671 = mad(v_5665, v_5665, v_5668);
-                    float v_5672 = (v_5656 * v_5656);
-                    float v_5673 = (-v_5656);
-                    float v_5674 = mad(v_5673, v_5656, 1.0f);
-                    float v_5675 = mad(v_5659, v_5657, -1.0f);
-                    float v_5680 = (v_5670 * v_5655);
-                    float v_5681 = (1.0f / v_5671);
-                    float v_5686 = (v_5659 * v_5657);
-                    float v_5687 = mad(v_5670, v_5655, v_2280);
-                    float v_5691 = (v_5675 * v_2280);
-                    float v_5692 = mad(v_5680, v_5669, 1.0f);
-                    float v_5693 = mad(v_5669, v_2280, 1.0f);
-                    float v_5694 = v_5502;
-                    float v_5695 = (v_5694 * v_5694);
-                    float v_5696 = v_5571;
-                    float v_5697 = (0.00100000005f + v_5696);
-                    float v_5698 = mad(v_5691, v_5680, v_5687);
-                    float v_5699 = mad(v_5656, 0.733430028f, -2.61748004f);
-                    float v_5700 = mad(v_5695, v_5674, v_5672);
-                    float v_5705 = (v_5692 * v_5693);
-                    float v_5709 = (v_5656 * v_5681);
-                    float v_5710 = mad(v_5699, v_5656, 2.77203012f);
-                    float v_5711 = mad(v_5694, 4.51785994f, -13.7034302f);
-                    float v_5716 = (v_5697 * v_5672);
-                    float v_5717 = sqrt(v_5700);
-                    float v_5718 = (-1.45940006f * v_5656);
-                    float v_5719 = mad(v_5710, v_5656, -0.202759996f);
-                    float v_5720 = mad(v_5711, v_5694, 15.8884401f);
-                    float v_5721 = asfloat(v_2401);
-                    float v_5726 = (v_5694 * v_5721);
-                    float v_5727 = v_5531;
-                    float v_5728 = (0.25f * v_5727);
-                    float v_5729 = mad(3.0f, v_5656, v_5727);
-                    float v_5734 = (v_5718 * v_5719);
-                    float v_5735 = mad(v_5720, v_5694, -9.11367989f);
-                    float v_5736 = (0.318309873f * v_5694);
-                    float v_5737 = mad(v_5717, v_984, v_5726);
-                    float v_5738 = mad(v_5728, v_5729, v_5716);
-                    float v_5739 = (1.0f - v_5696);
-                    float v_5743 = (v_5734 * v_5694);
-                    float v_5744 = mad(v_5735, v_5694, 3.09506989f);
-                    float v_5745 = (1.0f / v_5737);
-                    float v_5746 = (v_5745 * 0.5f);
-                    float v_5747 = (v_5709 * v_5709);
-                    float v_5748 = (v_5739 * v_5739);
-                    float v_5749 = mad(v_5698, v_5686, v_5705);
-                    float v_5750 = mad(v_5743, v_5744, 1.0f);
-                    float v_5751 = (1.0f / v_5738);
-                    float v_5756 = (v_5747 * v_5736);
-                    float v_5757 = (v_5748 * v_5748);
-                    float v_5758 = mad(-0.337748349f, v_5656, 1.0f);
-                    float v_5759 = (1.0f / v_5750);
-                    float v_5764 = (v_5756 * v_5746);
-                    float v_5769 = (v_5757 * v_5739);
-                    float v_5774 = (v_5716 * v_5751);
-                    float v_5779 = (v_5758 * v_5749);
-                    float v_5780 = mad(v_5769, v_2283, v_2282);
-                    float v_5781 = mad(v_5769, v_2285, v_2284);
-                    float v_5782 = mad(v_5769, v_2287, v_2286);
-                    float v_5787 = (v_5764 * v_5774);
-                    float v_5788 = (-1.0f + v_5759);
-                    float v_5789 = (0.318309873f * v_5779);
-                    float v_5790 = asfloat(v_5613);
-                    float v_5791 = l_5216;
-                    float v_5796 = (v_5790 * v_5791);
-                    float v_5797 = asfloat(v_5617);
-                    float v_5801 = (v_5797 * v_5791);
-                    float v_5806 = (v_5780 * v_5787);
-                    float v_5810 = (v_5781 * v_5787);
-                    float v_5814 = (v_5782 * v_5787);
-                    float v_5815 = mad(v_5788, v_2282, 1.0f);
-                    float v_5816 = mad(v_5788, v_2286, 1.0f);
-                    float v_5817 = mad(v_5788, v_2284, 1.0f);
-                    float v_5818 = (1.0f - v_5780);
-                    float v_5819 = (1.0f - v_5782);
-                    float v_5824 = (v_5806 * v_5815);
-                    float v_5829 = (v_5814 * v_5816);
-                    float v_5834 = (v_5810 * v_5817);
-                    float v_5835 = (1.0f - v_5781);
-                    float v_5836 = (v_1029 * v_5819);
-                    float v_5837 = v_5627;
-                    float v_5838 = (v_5837 * v_5824);
-                    float v_5839 = v_5631;
-                    float v_5840 = (v_5839 * v_5829);
-                    float v_5841 = v_5629;
-                    float v_5842 = (v_5841 * v_5834);
-                    float v_5843 = (v_5789 * v_5835);
-                    float v_5844 = (v_5789 * v_5819);
-                    float v_5845 = (v_5789 * v_5818);
-                    float v_5846 = asfloat(v_5612);
-                    float v_5850 = (v_5846 * v_5791);
-                    float v_5851 = (v_1027 * v_5818);
-                    float v_5852 = (v_1028 * v_5835);
-                    v_5921_f += (v_5796 * v_5843);
-                    v_5920_f += (v_5801 * v_5844);
-                    v_5922_f += (v_5850 * v_5845);
-                    v_5919_f += (v_5851 * v_5520);
-                    v_5918_f += (v_5852 * v_5520);
-                    v_5917_f += (v_5836 * v_5520);
-                    v_5925_f += (v_5838 * l_5215);
-                    v_5924_f += (v_5842 * l_5215);
-                    v_5923_f += (v_5840 * l_5215);
+
+                    float3 col_d = fog_atten * col_diff;
+                    float3 col_s1 = col_d;
+                    float3 col_s2 = col_d;
+                    if (has_tex2) {
+                        float sh_opac_f = 0.00392156886f * float((l_80.y >> 9u) & 255u);
+                        float3 t2_d = mad(sh_opac_f, l_5228 - 1.0f, 1.0f);
+                        col_s1 = col_d * t2_d;
+                        col_s2 = col_d * l_5225;
+                    }
+
+                    float s2_luma = mad(0.0720999986f, col_s2.z, mad(0.212500006f, col_s2.x, 0.715399981f * col_s2.y));
+                    float3 col_spec = mad(s2_luma - col_s2, v_1136, col_s2);
+
+                    float3 h_diff_v = l_5212_v - V;
+                    float3 h_spec_v = l_5218_v - V;
+                    float h_diff_inv = rsqrt(dot(h_diff_v, h_diff_v));
+                    float h_spec_inv = rsqrt(dot(h_spec_v, h_spec_v));
+
+                    float ndotl_d = saturate(dot(N, l_5212_v));
+                    float ndotl_s = saturate(dot(N, l_5218_v));
+                    float ldoth_d = saturate(dot(l_5212_v, h_diff_v * h_diff_inv));
+                    float ndoth_s = saturate(dot(N, h_spec_v * h_spec_inv));
+                    float ldoth_s = saturate(dot(l_5218_v, h_spec_v * h_spec_inv));
+
+                    // Disney diffuse + GGX specular
+                    float one_minus_ndv = 1.0f - v_984;
+                    float om_ndv2 = one_minus_ndv * one_minus_ndv;
+                    float om_ndv5 = (om_ndv2 * om_ndv2) * one_minus_ndv;
+                    float one_minus_ndl = 1.0f - ndotl_d;
+                    float om_ndl2 = one_minus_ndl * one_minus_ndl;
+                    float om_ndl4 = om_ndl2 * om_ndl2;
+                    float om_ndl5 = om_ndl4 * one_minus_ndl;
+
+                    float r2 = rt.r2;
+                    float r4 = r2 * r2;
+                    float one_minus_r4 = 1.0f - r4;
+                    float two_r2 = r2 + r2;
+                    float fd90_m1 = mad(r2, 0.5f, -1.0f);
+                    float f_ss = mad(om_ndl5, fd90_m1, 1.0f) * mad(om_ndv5, fd90_m1, 1.0f);
+                    float ldh_r = (ldoth_d * ldoth_d) * two_r2;
+                    float f_retro = mad((ldh_r - 1.0f) * om_ndv5, om_ndl5, mad(om_ndl4, one_minus_ndl, om_ndv5));
+                    float diff_brdf = 0.318309873f * (mad(-0.337748349f, r2, 1.0f) * mad(f_retro, ldh_r, f_ss));
+
+                    float ndoth_s2 = ndoth_s * ndoth_s;
+                    float d_denom = mad(ndoth_s2, one_minus_r4, r4);
+                    float d_ggx = ((r2 / d_denom) * (r2 / d_denom)) * (0.318309873f * ndotl_s);
+
+                    float vis_l = sqrt(mad(ndotl_s * ndotl_s, one_minus_r4, r4));
+                    float vis_denom = mad(vis_l, v_984, ndotl_s * rt.vis_v);
+                    float vis_g = 0.5f / vis_denom;
+
+                    float3 f0_inv = v_944 - f0_eff;
+                    float om_ldh = 1.0f - ldoth_s;
+                    float om_ldh2 = om_ldh * om_ldh;
+                    float om_ldh5 = (om_ldh2 * om_ldh2) * om_ldh;
+                    float3 fresnel = mad(om_ldh5, f0_inv, f0_eff);
+
+                    float aniso_h = f16tof32(l_64.z >> 16u) * l_5217;
+                    float spec_norm_t = (0.00100000005f + ldoth_s) * r4;
+                    float spec_denom = mad(0.25f * aniso_h, mad(3.0f, r2, aniso_h), spec_norm_t);
+                    float spec_scale = (d_ggx * vis_g) * (spec_norm_t / spec_denom);
+
+                    float poly_a = mad(mad(mad(r2, 0.733430028f, -2.61748004f), r2, 2.77203012f), r2, -0.202759996f) * (-1.45940006f * r2);
+                    float poly_b = mad(mad(mad(mad(ndotl_s, 4.51785994f, -13.7034302f), ndotl_s, 15.8884401f), ndotl_s, -9.11367989f), ndotl_s, 3.09506989f);
+                    float energy_comp = (1.0f / mad(poly_a * ndotl_s, poly_b, 1.0f)) - 1.0f;
+                    float3 ms_comp = mad(energy_comp, f0_eff, 1.0f);
+
+                    float3 one_minus_f = 1.0f - fresnel;
+                    float amb_w = (mat_col.w * l_5216) * col_amb;
+
+                    diff_acc += (col_s1 * l_5216) * (diff_brdf * one_minus_f);
+                    amb_acc += (probe_diff * one_minus_f) * amb_w;
+                    spec_acc += (col_spec * ((fresnel * spec_scale) * ms_comp)) * l_5215;
                 }
             }
         }
     }
-    v_5917 = asuint(v_5917_f); v_5918 = asuint(v_5918_f); v_5919 = asuint(v_5919_f);
-    v_5920 = asuint(v_5920_f); v_5921 = asuint(v_5921_f); v_5922 = asuint(v_5922_f);
-    v_5923 = asuint(v_5923_f); v_5924 = asuint(v_5924_f); v_5925 = asuint(v_5925_f);
-    float v_5926 = asfloat(v_1071);
-    float v_5927 = (v_944 - v_5926);
-    float v_5928 = asfloat(v_1072);
-    float v_5929 = (v_944 - v_5928);
-    float v_5930 = asfloat(v_1073);
-    float v_5931 = (v_944 - v_5930);
-    RawView rv_A_2a0 = make_raw(table_entry(tbl_A, 0x2a0u));
-    float4 v_5951 = float4(asfloat(raw_load2_s(rv_A_2a0, 0u)), 0, 0);
-    float v_5952 = v_5951.x;
-    float v_5953 = v_5951.y;
-    float v_5957 = (v_64 * v_15);
-    float v_5961 = (v_65 * v_240);
-    Texture2D<float4> tex2d_A_1080 = heap_tex2d(table_entry(tbl_A, 0x1080u));
-    float4 v_5969 = tex2d_A_1080.SampleLevel(s1, float2(v_984, v_967), 0.0f);
-    float v_5970 = v_5969.x;
-    float v_5971 = v_5969.y;
-    float v_5972 = v_5969.z;
-    Texture2D<float4> tex2d_A_720 = heap_tex2d(table_entry(tbl_A, 0x720u));
-    float4 v_5982 = tex2d_A_720.SampleLevel(s4, float2(v_5957, v_5961), 0.0f);
-    float v_5983 = v_5982.x;
-    float v_5984 = v_5982.y;
-    float v_5985 = v_5982.z;
-    Texture2D<float4> tex2d_A_fc0 = heap_tex2d(table_entry(tbl_A, 0xfc0u));
-    float4 v_5995 = tex2d_A_fc0.SampleLevel(s0, float2(v_5957, v_5961), 0.0f);
-    float v_5996 = v_5995.x;
-    float v_5997 = v_5995.y;
-    float v_5998 = v_5995.z;
-    float v_5999 = (1.0f / v_5971);
-    float v_6000 = (-v_5971);
-    float v_6001 = mad(v_6000, v_5926, 1.0f);
-    float v_6002 = mad(v_6000, v_5928, 1.0f);
-    float v_6003 = mad(v_6000, v_5930, 1.0f);
-    float v_6008 = (v_5952 * v_5984);
-    float v_6012 = (v_5952 * v_5983);
-    float v_6016 = (v_5952 * v_5985);
-    float v_6021 = (v_5971 * v_5930);
-    float v_6025 = (v_5971 * v_5928);
-    float v_6026 = (0.715399981f * v_6008);
-    float v_6030 = (v_5971 * v_5926);
-    float v_6031 = (-1.0f + v_5999);
-    float v_6032 = (-v_5970);
-    float v_6033 = mad(v_6032, v_5931, v_6003);
-    float v_6034 = mad(v_6032, v_5929, v_6002);
-    float v_6035 = mad(0.212500006f, v_6012, v_6026);
-    float v_6036 = mad(v_6032, v_5927, v_6001);
-    float v_6037 = mad(v_5970, v_5929, v_6025);
-    float v_6038 = mad(v_6031, v_5928, 1.0f);
-    float v_6039 = mad(v_5970, v_5931, v_6021);
-    float v_6040 = mad(0.0720999986f, v_6016, v_6035);
-    float v_6045 = (v_6036 * v_5972);
-    float v_6049 = (v_6034 * v_5972);
-    float v_6050 = mad(v_5970, v_5927, v_6030);
-    float v_6051 = mad(v_6031, v_5926, 1.0f);
-    float v_6052 = (-v_5952);
-    float v_6053 = mad(v_5984, v_6052, v_6040);
-    float v_6054 = mad(v_5983, v_6052, v_6040);
-    float v_6055 = mad(v_6031, v_5930, 1.0f);
-    float v_6056 = mad(v_6052, v_5985, v_6040);
-    float v_6060 = (v_6033 * v_5972);
-    uint v_6061 = (3u & v_121);
-    float v_6066 = (v_6049 * v_5997);
-    float v_6071 = (v_6045 * v_5998);
-    float v_6072 = asfloat(v_1136);
-    float v_6073 = mad(v_6053, v_6072, v_6008);
-    float v_6078 = (v_6038 * v_6037);
-    float v_6083 = (v_6060 * v_5996);
-    float v_6088 = (v_6055 * v_6039);
-    float v_6089 = mad(v_6054, v_6072, v_6012);
-    bool v_6090 = (1u == v_6061);
-    float v_6095 = (v_6051 * v_6050);
-    float v_6096 = mad(v_6056, v_6072, v_6016);
-    float v_6100 = (v_5952 * v_6071);
-    uint v_6101 = asuint(v_6100);
-    float v_6105 = (v_5952 * v_6066);
-    uint v_6106 = asuint(v_6105);
-    float v_6110 = (v_5952 * v_6083);
-    uint v_6111 = asuint(v_6110);
-    uint v_6112 = (v_6090 ? 1u : 0u);
-    float v_6117 = (v_6095 * v_6096);
-    uint v_6118 = asuint(v_6117);
-    float v_6123 = (v_6078 * v_6073);
-    uint v_6124 = asuint(v_6123);
-    float v_6129 = (v_6088 * v_6089);
-    uint v_6130 = asuint(v_6129);
-    if (v_1074) {
-        v_6172 = v_6112;
-    } else {
-        uint v_6166 = g_mat_word;
-        uint v_6167 = (v_6166 >> 1u);
-        uint v_6168 = (v_6167 & 1u);
-        uint v_6169 = (v_6168 | v_6112);
-        v_6172 = v_6169;
+
+    // Post-light-loop IBL, reflection, subsurface, fog & output
+    float3 f0_inv_post = v_944 - f0_eff;
+    float2 u_2a0 = asfloat(u_load2(make_raw_u(tbl_A, 0x2a0u), 0u));
+    float3 brdf_lut = heap_tex2d_u(tbl_A, 0x1080u).SampleLevel(s1, float2(v_984, roughness), 0.0f).xyz;
+    float3 ibl_spec = heap_tex2d_u(tbl_A, 0x720u).SampleLevel(s4, screen_uv, 0.0f).xyz;
+    float3 ibl_diff = heap_tex2d_u(tbl_A, 0xfc0u).SampleLevel(s0, screen_uv, 0.0f).xyz;
+
+    float3 ibl_diff_scaled = ibl_diff * (mad(-brdf_lut.x, f0_inv_post, mad(-brdf_lut.y, f0_eff, 1.0f)) * brdf_lut.z);
+    float3 col_630 = u_2a0.x * ibl_diff_scaled;
+
+    float3 ibl_spec_base = u_2a0.x * ibl_spec;
+    float ibl_spec_luma = mad(0.0720999986f, ibl_spec_base.z, mad(0.212500006f, ibl_spec_base.x, 0.715399981f * ibl_spec_base.y));
+    float3 ibl_spec_desat = mad(ibl_spec_luma - ibl_spec_base, v_1136, ibl_spec_base);
+    float3 spec_f = mad((-1.0f + (1.0f / brdf_lut.y)), f0_eff, 1.0f) * mad(brdf_lut.x, f0_inv_post, brdf_lut.y * f0_eff);
+    float3 ibl_spec_lit = spec_f * ibl_spec_desat;
+
+    uint mat_low3 = 7u & v_121;
+    uint sub_flag = (1u == (3u & v_121)) ? 1u : 0u;
+    if (!v_1074) {
+        sub_flag |= ((g_mat_word >> 1u) & 1u);
     }
-    bool v_6173 = (0u != v_6172);
-    if (v_6173) {
-        float v_6176 = (1.0f - v_984);
-        float v_6177 = saturate(v_6176);
-        float v_6178 = log2(v_6177);
-        RawView rv_A_580 = make_raw(table_entry(tbl_A, 0x580u));
-        float4 v_6201 = asfloat(raw_load4(rv_A_580, 144u));
-        float v_6202 = v_6201.x;
-        float v_6203 = v_6201.y;
-        float v_6204 = v_6201.z;
-        float v_6205 = v_6201.w;
-        float4 v_6210 = float4(asfloat(raw_load3(rv_A_580, 164u)), 0);
-        float v_6211 = v_6210.x;
-        float v_6212 = v_6210.y;
-        float v_6213 = v_6210.z;
-        float v_6214 = (1.0f / v_6202);
-        float v_6219 = (v_6205 * v_6178);
-        float4 v_6224 = float4(asfloat(raw_load1(rv_A_580, 24u)), 0, 0, 0);
-        float v_6225 = v_6224.x;
-        float v_6226 = (v_6204 - v_6203);
-        float v_6227 = (v_6212 - v_6211);
-        float4 v_6229 = float4(asfloat(raw_load3(rv_A_580, 0u)), 0);
-        float v_6230 = v_6229.x;
-        float v_6231 = v_6229.y;
-        float v_6232 = v_6229.z;
-        float v_6233 = exp2(v_6219);
-        float v_6237 = (v_401 * v_6214);
-        float v_6238 = saturate(v_6237);
-        float v_6239 = (v_6213 + v_293);
-        float v_6240 = saturate(v_6239);
-        float v_6241 = mad(v_6226, v_6238, v_6203);
-        float v_6242 = mad(v_6227, v_6233, v_6211);
-        float v_6247 = (v_6240 * v_6241);
-        float v_6252 = (v_6247 * v_6242);
-        float v_6257 = (v_6225 * v_6252);
-        float v_6262 = (v_6230 * v_6257);
-        float v_6266 = (v_6231 * v_6257);
-        float v_6270 = (v_6232 * v_6257);
-        float v_6271 = mad(v_6262, v_6110, v_6110);
-        uint v_6272 = asuint(v_6271);
-        float v_6273 = mad(v_6266, v_6105, v_6105);
-        uint v_6274 = asuint(v_6273);
-        float v_6275 = mad(v_6270, v_6100, v_6100);
-        uint v_6276 = asuint(v_6275);
-        float v_6277 = mad(v_6262, v_6129, v_6129);
-        uint v_6278 = asuint(v_6277);
-        float v_6279 = mad(v_6266, v_6123, v_6123);
-        uint v_6280 = asuint(v_6279);
-        float v_6281 = mad(v_6270, v_6117, v_6117);
-        uint v_6282 = asuint(v_6281);
-        v_6284 = v_6280;
-        v_6285 = v_6278;
-        v_6286 = v_6272;
-        v_6287 = v_6276;
-        v_6288 = v_6274;
-        v_6289 = v_6282;
-    } else {
-        v_6284 = v_6124;
-        v_6285 = v_6130;
-        v_6286 = v_6111;
-        v_6287 = v_6101;
-        v_6288 = v_6106;
-        v_6289 = v_6118;
+
+    if (0u != sub_flag) {
+        RawView rv_A_580 = make_raw_u(tbl_A, 0x580u);
+        float4 s580_144 = asfloat(u_load4(rv_A_580, 144u));
+        float3 s580_164 = asfloat(u_load3(rv_A_580, 164u));
+        float s580_24 = asfloat(u_load1(rv_A_580, 24u));
+        float3 s580_0 = asfloat(u_load3(rv_A_580, 0u));
+
+        float rim_t = exp2(s580_144.w * log2(saturate(1.0f - v_984)));
+        float d_t = saturate(lin_depth / s580_144.x);
+        float nz_t = saturate(s580_164.z + N.z);
+        float3 rim_col = s580_0 * (s580_24 * ((nz_t * mad(s580_144.z - s580_144.y, d_t, s580_144.y)) * mad(s580_164.y - s580_164.x, rim_t, s580_164.x)));
+        col_630 = mad(rim_col, col_630, col_630);
+        ibl_spec_lit = mad(rim_col, ibl_spec_lit, ibl_spec_lit);
     }
-    uint v_6290 = (7u & v_121);
-    float v_6291 = asfloat(v_6286);
-    float v_6292 = asfloat(v_5922);
-    float v_6293 = (v_6291 + v_6292);
-    float v_6294 = asfloat(v_6288);
-    float v_6295 = asfloat(v_5921);
-    float v_6296 = (v_6294 + v_6295);
-    float v_6297 = asfloat(v_6287);
-    float v_6298 = asfloat(v_5920);
-    float v_6299 = (v_6297 + v_6298);
-    float v_6300 = asfloat(v_6285);
-    float v_6301 = asfloat(v_5925);
-    float v_6302 = (v_6300 + v_6301);
-    uint v_6303 = asuint(v_6302);
-    bool v_6304 = (6u == v_6290);
-    float v_6305 = asfloat(v_2029);
-    float v_6306 = mad(v_6291, v_6305, v_6293);
-    float v_6307 = mad(v_6294, v_6305, v_6296);
-    float v_6308 = mad(v_6297, v_6305, v_6299);
-    float v_6309 = asfloat(v_6284);
-    float v_6310 = asfloat(v_5924);
-    float v_6311 = (v_6309 + v_6310);
-    uint v_6312 = asuint(v_6311);
-    float v_6313 = asfloat(v_6289);
-    float v_6314 = asfloat(v_5923);
-    float v_6315 = (v_6313 + v_6314);
-    uint v_6316 = asuint(v_6315);
-    RawView rv_A_2c0 = make_raw(table_entry(tbl_A, 0x2c0u));
-    float4 v_6339 = float4(asfloat(raw_load1_s(rv_A_2c0, 552u)), 0, 0, 0);
-    float v_6340 = v_6339.x;
-    bool v_6341 = (v_6340 <= 0.0f);
-    float4 v_6797 = asfloat(cbv_load4(rv_A_1640, 64u));
-    bool v_6342 = (v_6341 || v_6304);
-    if (v_6342) {
-        v_6540 = v_6316;
-        v_6541 = v_6312;
-        v_6542 = v_6303;
-    } else {
-        float4 v_6346 = asfloat(cbv_load4(rv_A_1640, 528u));
-        float v_6347 = v_6346.x;
-        uint v_6348 = asuint(v_6347);
-        float v_6349 = v_6346.y;
-        uint v_6350 = asuint(v_6349);
-        float v_6351 = float(v_6348);
-        float v_6352 = float(v_6350);
-        float v_6357 = (v_6351 * v_5957);
-        float v_6362 = (v_6352 * v_5961);
-        uint v_6363 = uint(v_6357);
-        uint v_6364 = uint(v_6362);
-        Texture2D<float4> tex2d_A_10c0 = heap_tex2d(table_entry(tbl_A, 0x10c0u));
-        float4 v_6372 = tex2d_A_10c0.Load(int3(int(v_6363), int(v_6364), 0));
-        float v_6373 = v_6372.x;
-        float v_6374 = v_6372.y;
-        float v_6375 = v_6372.z;
-        float v_6376 = mad(v_6374, 2.0f, -1.0f);
-        float v_6377 = mad(v_6373, 2.0f, -1.0f);
-        float v_6378 = mad(v_6375, 2.0f, -1.0f);
-        float v_6379 = (v_6376 * v_6376);
-        float v_6380 = mad(v_6377, v_6377, v_6379);
-        float v_6381 = mad(v_6378, v_6378, v_6380);
-        float v_6382 = sqrt(v_6381);
-        float v_6383 = saturate(v_6382);
-        bool v_6385 = (1.0f > v_6383);
-        if (v_6385) {
-            float v_6394 = max(9.99999975e-05f, v_6383);
-            float v_6395 = rsqrt(v_6381);
-            float v_6396 = (1.0f / v_6394);
-            float v_6401 = (v_6395 * v_6376);
-            float v_6402 = (-v_6395);
-            float v_6403 = mad(v_6402, v_6376, v_297);
-            float v_6407 = (v_6395 * v_6377);
-            float v_6408 = mad(v_6402, v_6377, v_301);
-            float v_6409 = mad(v_6402, v_6378, v_293);
-            float v_6410 = mad(v_6403, v_6383, v_6401);
-            float v_6414 = (v_6395 * v_6378);
-            float v_6415 = mad(v_6408, v_6383, v_6407);
-            float4 v_6418 = v_6797;
-            float v_6419 = v_6418.y;
-            float v_6420 = v_6418.z;
-            float v_6421 = v_6418.w;
-            float v_6422 = (v_6410 * v_6410);
-            float v_6423 = mad(v_6409, v_6383, v_6414);
-            float v_6424 = mad(v_6415, v_6415, v_6422);
-            float v_6425 = mad(v_6423, v_6423, v_6424);
-            float v_6426 = rsqrt(v_6425);
-            float v_6431 = (v_6410 * v_6426);
-            float v_6435 = (v_6415 * v_6426);
-            float v_6442 = max(0.100000001f, v_967);
-            float v_6447 = (v_6431 * v_1012);
-            float v_6451 = (v_6423 * v_6426);
-            float v_6452 = (v_6421 - v_6420);
-            float v_6453 = (v_6442 - v_6383);
-            float v_6454 = mad(v_6435, v_1007, v_6447);
-            float v_6455 = (v_6442 + v_6383);
-            float v_6456 = (1.0f / v_6452);
-            float v_6458 = abs(v_6453);
-            float v_6459 = (3.14159274f * v_6458);
-            float v_6460 = mad(v_6451, v_1014, v_6454);
-            float v_6461 = (-v_6459);
-            float v_6462 = mad(3.14159274f, v_6455, v_6461);
-            float v_6467 = (v_6460 * v_6396);
-            float v_6468 = mad(v_6458, -3.14159274f, 1.57079637f);
-            float v_6469 = (1.0f / v_6462);
-            float v_6470 = (v_6467 * v_6467);
-            float v_6493 = mad(v_6470, -0.698131025f, -0.872663975f);
-            float v_6495 = mad(v_6493, v_6467, v_6468);
-            float v_6497 = (-v_6495);
-            float v_6502 = (v_6497 * v_6469);
-            float v_6503 = (v_6502 + 1.0f);
-            float v_6504 = saturate(v_6503);
-            float v_6505 = (-v_6419);
-            float v_6506 = mad(v_6505, v_967, v_6340);
-            float v_6508 = (v_6504 - v_6420);
-            float v_6509 = fix_inf_sign(v_6456);
-            float v_6514 = (v_6509 * v_6508);
-            float v_6515 = saturate(v_6514);
-            float v_6519 = max_zero(v_6506);
-            float v_6520 = (-1.0f + v_6515);
-            float v_6521 = mad(v_6519, v_6520, 1.0f);
-            float v_6526 = (v_6521 * v_6302);
-            uint v_6527 = asuint(v_6526);
-            float v_6531 = (v_6521 * v_6311);
-            uint v_6532 = asuint(v_6531);
-            float v_6536 = (v_6521 * v_6315);
-            uint v_6537 = asuint(v_6536);
-            v_6540 = v_6537;
-            v_6541 = v_6532;
-            v_6542 = v_6527;
-        } else {
-            v_6540 = v_6316;
-            v_6541 = v_6312;
-            v_6542 = v_6303;
+
+    float3 v_630 = mad(col_630, v_2029, col_630 + diff_acc);
+    float3 total_spec = ibl_spec_lit + spec_acc;
+    float3 total_amb = col_630 + amb_acc;
+
+    float v_6340 = asfloat(u_load1(make_raw_u(tbl_A, 0x2c0u), 552u));
+    float4 u_1640_64 = asfloat(u_load4(rv_A_1640, 64u));
+    if (!(v_6340 <= 0.0f) && !(6u == mat_low3)) {
+        float4 u_1640_528 = asfloat(u_load4(rv_A_1640, 528u));
+        uint2 wet_xy = uint2(float(asuint(u_1640_528.x)) * screen_uv.x, float(asuint(u_1640_528.y)) * screen_uv.y);
+        float3 wet_n_raw = heap_tex2d_u(tbl_A, 0x10c0u).Load(int3(int(wet_xy.x), int(wet_xy.y), 0)).xyz;
+        float3 wet_n_s = mad(wet_n_raw, 2.0f, -1.0f);
+        float wet_len2 = dot(wet_n_s, wet_n_s);
+        float wet_len = saturate(sqrt(wet_len2));
+        if (1.0f > wet_len) {
+            float wet_inv = rsqrt(wet_len2);
+            float3 wet_dir = wet_inv * wet_n_s;
+            float3 wet_blend = normalize(mad(N - wet_dir, wet_len, wet_dir));
+            float r_clamped = max(0.100000001f, roughness);
+            float r_diff = abs(r_clamped - wet_len);
+            float denom = mad(3.14159274f, r_clamped + wet_len, -(3.14159274f * r_diff));
+            float k = dot(wet_blend, R) / max(9.99999975e-05f, wet_len);
+            float ang = mad(mad(k * k, -0.698131025f, -0.872663975f), k, mad(r_diff, -3.14159274f, 1.57079637f));
+            float occ = saturate((-ang / denom) + 1.0f);
+            float inv_range = WaveReadLaneFirst(fix_inf_sign(1.0f / (u_1640_64.w - u_1640_64.z)));
+            float occ_ramp = saturate(inv_range * (occ - u_1640_64.z));
+            float wet_atten = mad(max_zero(mad(-u_1640_64.y, roughness, v_6340)), occ_ramp - 1.0f, 1.0f);
+            total_amb *= wet_atten;
+            total_spec *= wet_atten;
         }
     }
-    float v_6543 = asfloat(v_6542);
-    float v_6544 = asfloat(v_5919);
-    float v_6545 = (v_6543 + v_6544);
-    uint v_6546 = asuint(v_6545);
-    float v_6547 = asfloat(v_6541);
-    float v_6548 = asfloat(v_5918);
-    float v_6549 = (v_6547 + v_6548);
-    uint v_6550 = asuint(v_6549);
-    float v_6551 = asfloat(v_6540);
-    float v_6552 = asfloat(v_5917);
-    float v_6553 = (v_6551 + v_6552);
-    uint v_6554 = asuint(v_6553);
-    if (v_1074) {
-        v_6770 = v_6550;
-        v_6771 = v_6554;
-        v_6772 = v_6546;
-    } else {
-        uint v_6572 = g_obj_word;
-        float v_6576 = g_cbv_480.w;
-        float v_6577 = (1.0f - v_6576);
-        uint v_6578 = (v_6572 >> 16u);
-        uint v_6579 = (v_6578 * 32u);
-        uint v_6595 = g_mat_word;
-        uint v_6596 = (v_6595 >> 24u);
-        float v_6597 = float(v_6596);
-        float v_6598 = (0.00392156886f * v_6597);
-        float v_6603 = (v_6577 * v_6598);
-        uint v_6604 = asuint(v_6603);
-        bool v_6605 = (0u != v_6604);
-        if (v_6605) {
-            uint v_6608 = (v_6579 + 20u);
-            float4 v_6613 = float4(asfloat(raw_load1(rv_A_e0, v_6608)), 0, 0, 0);
-            float v_6614 = v_6613.x;
-            uint v_6615 = (v_6595 >> 2u);
-            uint v_6616 = (14u & v_6615);
-            uint v_6617 = (14u + v_6616);
-            uint v_6618 = (v_6617 * 16u);
-            float4 v_6622 = float4(asfloat(cbv_load3(rv_A_1640, v_6618)), 0.0f);
-            float v_6623 = v_6622.x;
-            float4 v_6628 = float4(v_6622.y, 0.0f, 0.0f, 0.0f);
-            float v_6629 = v_6628.x;
-            float4 v_6634 = float4(v_6622.z, 0.0f, 0.0f, 0.0f);
-            float v_6635 = v_6634.x;
-            float4 v_6640 = float4(asfloat(raw_load1_s(rv_A_300, 1544u)), 0, 0, 0);
-            float v_6641 = v_6640.x;
-            float4 v_6644 = asfloat(cbv_load4(rv_A_1640, 176u));
-            float v_6645 = v_6644.x;
-            float v_6646 = v_6644.w;
-            float4 v_6649 = asfloat(cbv_load4(rv_A_1640, 208u));
-            float v_6650 = v_6649.x;
-            float v_6651 = v_6649.y;
-            float v_6652 = v_6649.z;
-            float v_6653 = mad(v_6650, v_401, v_6651);
-            float v_6654 = (v_6614 + v_567);
-            float v_6659 = (v_6645 * v_6641);
-            float v_6660 = (v_6659 + v_6654);
-            float v_6661 = (0.159154937f * v_6660);
-            float v_6662 = trunc(v_6661);
-            float v_6667 = (v_6623 * v_6603);
-            float v_6671 = (v_6629 * v_6603);
-            float v_6675 = (v_6635 * v_6603);
-            float v_6676 = (-v_6662);
-            float v_6677 = mad(v_6660, 0.159154937f, v_6676);
-            float v_6678 = (1.0f - v_6652);
-            float v_6679 = round(v_6677);
-            float v_6680 = (v_6677 - v_6679);
-            bool v_6681 = (v_6677 == 0.0f);
-            float v_6682 = (v_6681 ? v_6677 : v_6680);
-            float v_6683 = (v_6682 * 6.28318548f);
-            float v_6684 = sin(v_6683);
-            float v_6685 = abs(v_6682);
-            bool v_6686 = (v_6685 == 0.5f);
-            float v_6687 = (v_6686 ? 0.0f : v_6684);
-            float v_6688 = abs(v_6687);
-            float v_6689 = mad(v_6688, v_6678, v_6652);
-            float v_6697 = max(0.00999999978f, v_6689);
-            float v_6698 = (1.0f / v_6697);
-            float v_6703 = (v_6688 * v_6698);
-            float v_6704 = (0.715399981f * v_6307);
-            float v_6705 = (v_6653 * v_6653);
-            float v_6706 = mad(-2.0f, v_6653, 3.0f);
-            float v_6711 = (v_6667 * v_6703);
-            float v_6712 = mad(0.212500006f, v_6306, v_6704);
-            float v_6716 = (v_6671 * v_6703);
-            float v_6721 = (v_6705 * v_6706);
-            float v_6722 = saturate(v_6721);
-            float v_6726 = (v_6675 * v_6703);
-            float v_6727 = mad(0.0720999986f, v_6308, v_6712);
-            float v_6733 = (v_6711 * v_6722);
-            float v_6737 = (v_6716 * v_6722);
-            float v_6741 = (v_6726 * v_6722);
-            float v_6748 = max(0.200000003f, v_6727);
-            float v_6753 = (v_6646 * v_6733);
-            float v_6757 = (v_6646 * v_6737);
-            float v_6761 = (v_6646 * v_6741);
-            float v_6762 = mad(v_6753, v_6748, v_6545);
-            uint v_6763 = asuint(v_6762);
-            float v_6764 = mad(v_6757, v_6748, v_6549);
-            uint v_6765 = asuint(v_6764);
-            float v_6766 = mad(v_6761, v_6748, v_6553);
-            uint v_6767 = asuint(v_6766);
-            v_6770 = v_6765;
-            v_6771 = v_6767;
-            v_6772 = v_6763;
-        } else {
-            v_6770 = v_6550;
-            v_6771 = v_6554;
-            v_6772 = v_6546;
+
+    float3 total_lit = total_amb + total_spec;
+    float luma_630 = mad(0.0720999986f, v_630.z, mad(0.212500006f, v_630.x, 0.715399981f * v_630.y));
+
+    if (!v_1074) {
+        float alpha_f = (1.0f - g_cbv_480.w) * (0.00392156886f * float(g_mat_word >> 24u));
+        if (0u != asuint(alpha_f)) {
+            float obj_phase = asfloat(raw_load1(rv_A_e0, ((g_obj_word >> 16u) * 32u) + 20u));
+            uint cb_idx = (14u + (14u & (g_mat_word >> 2u))) * 16u;
+            float3 mat_c = asfloat(rv_A_1640.buf.Load3(rv_A_1640.base + cb_idx));
+            float4 u_176 = asfloat(u_load4(rv_A_1640, 176u));
+            float3 u_208 = asfloat(u_load3(rv_A_1640, 208u));
+
+            float pulse_t = mad(u_208.x, lin_depth, u_208.y);
+            float pulse_s = saturate((pulse_t * pulse_t) * mad(-2.0f, pulse_t, 3.0f));
+            float arg_p = mad(u_176.x, u_300_1544, obj_phase + (world_pos.x - cam_pos.x));
+            float cyc = mad(arg_p, 0.159154937f, -trunc(0.159154937f * arg_p));
+            float cyc_r = (cyc == 0.0f) ? cyc : (cyc - round(cyc));
+            float s_v = (abs(cyc_r) == 0.5f) ? 0.0f : sin(cyc_r * 6.28318548f);
+            float s_abs = abs(s_v);
+            float glow = (s_abs / max(0.00999999978f, mad(s_abs, 1.0f - u_208.z, u_208.z))) * pulse_s * u_176.w;
+            float luma_scale = max(0.200000003f, luma_630) * glow;
+            total_lit = mad(mat_c * alpha_f, luma_scale, total_lit);
         }
     }
-    float v_6773 = (0.715399981f * v_6307);
-    float v_6774 = asfloat(v_6771);
-    float v_6779 = (v_5953 * v_6774);
-    float v_6780 = asfloat(v_6770);
-    float v_6784 = (v_5953 * v_6780);
-    float v_6785 = asfloat(v_6772);
-    float v_6789 = (v_5953 * v_6785);
-    float v_6790 = mad(0.212500006f, v_6306, v_6773);
-    float v_6791 = mad(0.0720999986f, v_6308, v_6790);
-    float v_6792 = (v_6791 - v_6306);
-    float v_6793 = (v_6791 - v_6307);
-    float v_6794 = (v_6791 - v_6308);
-    float v_6798 = v_6797.x;
-    float v_6799 = mad(v_6792, v_6072, v_6306);
-    float v_6800 = mad(v_6793, v_6072, v_6307);
-    float v_6801 = mad(v_6794, v_6072, v_6308);
-    float v_6805 = (v_5953 * v_6799);
-    float v_6810 = (v_5953 * v_6800);
-    float v_6815 = (v_5953 * v_6801);
-    float v_6830 = mad(v_6815, v_168, v_6779);
-    float v_6831 = mad(v_6805, v_166, v_6789);
-    float v_6837 = mad(v_6810, v_167, v_6784);
-    float v_6850 = mad(v_6798, v_6810, v_6784);
-    float v_6851 = mad(v_6798, v_6805, v_6789);
-    float v_6859 = (0.715399981f * v_6850);
-    float v_6860 = mad(v_6798, v_6815, v_6779);
-    float v_6867 = mad(0.212500006f, v_6851, v_6859);
-    float v_6869 = mad(0.0720999986f, v_6860, v_6867);
-    uint r10 = (f32tof16(min(65504.0f, v_6805)) << 17u) & 0xffc00000u;
-    uint g10 = (f32tof16(min(65504.0f, v_6810)) << 7u) & 4190208u;
-    uint b10 = (f32tof16(min(65504.0f, v_6815)) >> 3u) & 4092u;
-    uint v_6871 = (r10 | g10 | b10);
-    stage_output.target0.x = v_6831;
-    stage_output.target0.y = v_6837;
-    stage_output.target0.z = v_6830;
-    stage_output.target0.w = v_6869;
-    stage_output.target1 = v_6871;
+
+    float3 out_lit = u_2a0.y * total_lit;
+    float3 out_630 = u_2a0.y * mad(luma_630 - v_630, v_1136, v_630);
+    float3 out_rgb = mad(out_630, gb_920.xyz, out_lit);
+    float3 out_a_rgb = mad(u_1640_64.x, out_630, out_lit);
+    float out_a = mad(0.0720999986f, out_a_rgb.z, mad(0.212500006f, out_a_rgb.x, 0.715399981f * out_a_rgb.y));
+
+    uint r10 = (f32tof16(min(65504.0f, out_630.x)) << 17u) & 0xffc00000u;
+    uint g10 = (f32tof16(min(65504.0f, out_630.y)) << 7u) & 4190208u;
+    uint b10 = (f32tof16(min(65504.0f, out_630.z)) >> 3u) & 4092u;
+
+    stage_output.target0 = float4(out_rgb, out_a);
+    stage_output.target1 = (r10 | g10 | b10);
     return stage_output;
 }

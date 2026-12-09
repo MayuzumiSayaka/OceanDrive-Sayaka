@@ -23,7 +23,12 @@ static const uint MAX_ELEMENT = 134217727u;
 
 uint table_slot(uint base, uint off)
 {
-    return table_lists.Load(base + off);
+    return WaveReadLaneFirst(table_lists.Load(base + off));
+}
+
+uint2 table_slot2(uint base, uint off)
+{
+    return WaveReadLaneFirst(table_lists.Load2(base + off));
 }
 
 ByteAddressBuffer cbv_view(uint e)
@@ -38,7 +43,7 @@ uint cbv_base(uint e)
 
 uint cbv_shifted_base(uint e)
 {
-    return (e >> 31u) != 0u ? (e << 4u) : view_shifts.Load(min(e, SHIFT_MASK) << 2u);
+    return WaveReadLaneFirst((e >> 31u) != 0u ? (e << 4u) : view_shifts.Load(min(e, SHIFT_MASK) << 2u));
 }
 
 uint shifted_load(ByteAddressBuffer v, uint base, uint off)
@@ -143,8 +148,8 @@ struct ReservoirState
 void sample_reservoir_cell(
     int cell_base,
     int num_layers,
-    uint dim0,
-    uint dim1,
+    int layer_stride,
+    float2 grid_dims_f,
     ByteAddressBuffer cb_t0_140,
     uint cb_t0_140_base,
     float4 c12_68,
@@ -156,79 +161,77 @@ void sample_reservoir_cell(
     float neg_ndotv,
     float lin_z_ds,
     float inv_lin_z_ds,
-    float safe_lin_z_ds,
+    float inv_safe_lin_z_ds,
     float2 grid_pos_f,
     inout ReservoirState st)
 {
-    for (int layer = 0; layer < num_layers; ++layer)
+    int cell_idx = cell_base;
+    for (int layer = 0; layer < num_layers; ++layer, cell_idx += layer_stride)
     {
-        int cell_idx = (int(dim0) * layer) * int(dim1) + cell_base;
         uint3 elem = shifted_load3(cb_t0_140, cb_t0_140_base, uint(cell_idx) * 12u);
         float elem_z = asfloat(elem.y);
         if (elem_z < 0.0f)
             break;
 
-        uint ex = elem.x & 8191u;
-        uint ey = (elem.x >> 13u) & 8191u;
         float3 s_norm = unpack_snorm8_dir(elem.z);
-
-        float2 s_coord = float2(c12_68.z * (float(ex) + 0.5f), c12_68.w * (float(ey) + 0.5f));
-        float2 s_ndc = float2(
-            mad(2.0f * c12_68.z, float(ex) + 0.5f, -1.0f),
-            mad(-2.0f * c12_68.w, float(ey) + 0.5f, 1.0f));
-        float3 s_pos = decode_ray(s_ndc, c12_8, c12_24, c12_40) * elem_z;
-
-        float2 dg = float2(
-            mad(float(dim0), s_coord.x, -grid_pos_f.x),
-            mad(float(dim1), s_coord.y, -grid_pos_f.y));
-        float spatial_w = exp2(asfloat(0xC038AA3Bu) * dot(dg, dg));
-
-        float plane_dist = mad(s_pos.x, normal.x, mad(s_pos.y, normal.y, mad(s_pos.z, normal.z, neg_ndotv)));
-        float rel_plane = abs(plane_dist) * inv_lin_z_ds;
-        float plane_w = exp2(-500000.0f * (rel_plane * rel_plane));
-
         float ndot_p = max(0.0f, dot(s_norm, normal));
         float ndot_w = max(0.5f, ndot_p);
         float dz = abs(elem_z - lin_z_ds);
-        float z_w = saturate(mad(asfloat(0x3FAAAAABu), -(dz / safe_lin_z_ds), 1.0f));
+        float z_w = saturate(mad(asfloat(0x3FAAAAABu), -(dz * inv_safe_lin_z_ds), 1.0f));
 
         float target_w = ndot_w * (1.0f / (dz + 1.0f));
-        float ris_sample_w = ((ndot_p * ndot_p) * spatial_w * plane_w) * z_w;
-
         if (target_w > st.max_target)
         {
             st.max_target = target_w;
             st.max_cell = cell_idx;
         }
 
-        if (ris_sample_w > 0.0f)
+        if (ndot_p > 0.0f && z_w > 0.0f)
         {
-            float new_w_sum = ris_sample_w + st.w_sum;
+            uint ex = elem.x & 8191u;
+            uint ey = (elem.x >> 13u) & 8191u;
 
-            uint h = ((uint(cell_idx) + rng_seed_bias) & 0x00ffffffu) * 12616645u + 1013904223u;
-            h ^= (h >> 12u);
-            h = (h & 0x00ffffffu) * 12616645u + 1289706101u;
-            h ^= (h >> 12u);
-            h = (h & 0x00ffffffu) * 12616645u + 1640531513u;
-            uint rng_i = (h & 0x00ffffffu) ^ (h >> 12u);
-            float rng_u = float(rng_i) * asfloat(0x33800000u);
+            float2 s_coord = c12_68.zw * (float2(ex, ey) + 0.5f);
+            float2 s_ndc = float2(mad(2.0f, s_coord.x, -1.0f), mad(-2.0f, s_coord.y, 1.0f));
+            float3 s_pos = decode_ray(s_ndc, c12_8, c12_24, c12_40) * elem_z;
 
-            uint min_slot = (st.ris_w.y < st.ris_w.x) ? 1u : 0u;
-            float min_w = (min_slot == 1u) ? st.ris_w.y : st.ris_w.x;
-            if (st.ris_w.z < min_w) { min_slot = 2u; min_w = st.ris_w.z; }
-            if (st.ris_w.w < min_w) { min_slot = 3u; min_w = st.ris_w.w; }
+            float2 dg = mad(grid_dims_f, s_coord, -grid_pos_f);
+            float spatial_w = exp2(asfloat(0xC038AA3Bu) * dot(dg, dg));
 
-            float key = exp2(log2(rng_u) * (1.0f / ris_sample_w));
-            if (rng_u < ris_sample_w * (1.0f / new_w_sum))
-                st.chosen_cell = cell_idx;
-            st.w_sum = new_w_sum;
+            float plane_dist = mad(s_pos.x, normal.x, mad(s_pos.y, normal.y, mad(s_pos.z, normal.z, neg_ndotv)));
+            float rel_plane = abs(plane_dist) * inv_lin_z_ds;
+            float plane_w = exp2(-500000.0f * (rel_plane * rel_plane));
 
-            if (key > min_w)
+            float ris_sample_w = ((ndot_p * ndot_p) * spatial_w * plane_w) * z_w;
+            if (ris_sample_w > 0.0f)
             {
-                if (min_slot == 0u)      { st.best_idx.x = cell_idx; st.ris_w.x = key; }
-                else if (min_slot == 1u) { st.best_idx.y = cell_idx; st.ris_w.y = key; }
-                else if (min_slot == 2u) { st.best_idx.z = cell_idx; st.ris_w.z = key; }
-                else                     { st.best_idx.w = cell_idx; st.ris_w.w = key; }
+                float new_w_sum = ris_sample_w + st.w_sum;
+
+                uint h = ((uint(cell_idx) + rng_seed_bias) & 0x00ffffffu) * 12616645u + 1013904223u;
+                h ^= (h >> 12u);
+                h = (h & 0x00ffffffu) * 12616645u + 1289706101u;
+                h ^= (h >> 12u);
+                h = (h & 0x00ffffffu) * 12616645u + 1640531513u;
+                uint rng_i = (h & 0x00ffffffu) ^ (h >> 12u);
+                float rng_u = float(rng_i) * asfloat(0x33800000u);
+
+                uint min_slot = (st.ris_w.y < st.ris_w.x) ? 1u : 0u;
+                float min_w = (min_slot == 1u) ? st.ris_w.y : st.ris_w.x;
+                if (st.ris_w.z < min_w) { min_slot = 2u; min_w = st.ris_w.z; }
+                if (st.ris_w.w < min_w) { min_slot = 3u; min_w = st.ris_w.w; }
+
+                float key = exp2(log2(rng_u) * (1.0f / ris_sample_w));
+                if (rng_u < ris_sample_w * (1.0f / new_w_sum))
+                    st.chosen_cell = cell_idx;
+                st.w_sum = new_w_sum;
+
+                if (key > min_w)
+                {
+                    if (min_slot == 0u)      { st.best_idx.x = cell_idx; st.ris_w.x = key; }
+                    else if (min_slot == 1u) { st.best_idx.y = cell_idx; st.ris_w.y = key; }
+                    else if (min_slot == 2u) { st.best_idx.z = cell_idx; st.ris_w.z = key; }
+                    else                     { st.best_idx.w = cell_idx; st.ris_w.w = key; }
+                }
             }
         }
 
@@ -342,7 +345,9 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint t0_base = (ud[1].x >> 5u) << 2u;
     uint t1_base = (ud[1].y >> 5u) << 2u;
 
-    uint e_t1_72 = table_slot(t1_base, 72u);
+    uint2 cb_t1_68_72 = table_slot2(t1_base, 68u);
+    uint e_t1_68 = cb_t1_68_72.x;
+    uint e_t1_72 = cb_t1_68_72.y;
     ByteAddressBuffer cb_t1_72 = cbv_view(e_t1_72);
     uint cb_t1_72_base = cbv_base(e_t1_72);
     uint4 c72_496 = cb_t1_72.Load4(min(cb_t1_72_base + 496u, MAX_BYTE));
@@ -353,7 +358,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
 
     uint tile_idx = gx >> (flag_496_z ? 2u : 3u);
     Buffer<float4> buf_t1_4 = ResourceDescriptorHeap[min(table_slot(t1_base, 4u), NULL_SLOT)];
-    uint tile_word = asuint(buf_t1_4[min(tile_idx, MAX_ELEMENT)].x);
+    uint tile_word = WaveReadLaneFirst(asuint(buf_t1_4[min(tile_idx, MAX_ELEMENT)].x));
 
     uint sub_x = ((gx << 3u) & 8u) + tid.x;
     uint sub_y = ((gx & (flag_496_z ? 2u : 6u)) << 1u) + tid.y;
@@ -371,7 +376,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     Texture2D<float4> tex_depth = ResourceDescriptorHeap[min(table_slot(t0_base, 344u), NULL_SLOT)];
     float depth_f = tex_depth.Load(int3(px, 0)).x;
 
-    uint2 out_slots = table_lists.Load2(t1_base + 56u);
+    uint2 out_slots = table_slot2(t1_base, 56u);
     RWTexture2D<float4> uav_t1_56 = ResourceDescriptorHeap[min(out_slots.x, NULL_SLOT)];
     RWTexture2D<float4> uav_t1_60 = ResourceDescriptorHeap[min(out_slots.y, NULL_SLOT)];
 
@@ -389,8 +394,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint e_t0_492 = table_slot(t0_base, 492u);
     ByteAddressBuffer cb_t0_492 = cbv_view(e_t0_492);
     uint cb_t0_492_base = cbv_base(e_t0_492);
-    uint4 c492_2512 = cb_t0_492.Load4(min(cb_t0_492_base + 2512u, MAX_BYTE));
-    if (c492_2512.z != 0u && c492_2512.w != 0u)
+    uint2 c492_2520 = cb_t0_492.Load2(min(cb_t0_492_base + 2520u, MAX_BYTE));
+    if (c492_2520.x != 0u && c492_2520.y != 0u)
     {
         Texture2D<float4> tex_t0_224 = ResourceDescriptorHeap[min(table_slot(t0_base, 224u), NULL_SLOT)];
         if (asuint(tex_t0_224.Load(int3(px >> 4u, 0)).x) != 0u)
@@ -400,8 +405,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         }
     }
 
-    uint4 c72_320 = cb_t1_72.Load4(min(cb_t1_72_base + 320u, MAX_BYTE));
-    bool use_alt_depth = (c72_320.y & 1u) != 0u;
+    bool use_alt_depth = (cb_t1_72.Load(min(cb_t1_72_base + 324u, MAX_BYTE)) & 1u) != 0u;
 
     uint e_t1_12 = table_slot(t1_base, 12u);
     ByteAddressBuffer cb_t1_12 = cbv_view(e_t1_12);
@@ -418,34 +422,31 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         mad(-2.0f * c12_68.w, float(ds_px.y) + 0.5f, 1.0f));
     float3 ray_ds = decode_ray(ds_ndc, c12_8, c12_24, c12_40);
 
-    Texture2D<float4> tex_t0_376 = ResourceDescriptorHeap[min(table_slot(t0_base, 376u), NULL_SLOT)];
-    float depth_ds = use_alt_depth
-        ? asfloat(asuint(tex_t0_376.Load(int3(ds_px, 0)).x) & 0x7fffffffu)
-        : tex_depth.Load(int3(ds_px, 0)).x;
+    float depth_ds;
+    if (use_alt_depth)
+    {
+        Texture2D<float4> tex_t0_376 = ResourceDescriptorHeap[min(table_slot(t0_base, 376u), NULL_SLOT)];
+        depth_ds = asfloat(asuint(tex_t0_376.Load(int3(ds_px, 0)).x) & 0x7fffffffu);
+    }
+    else
+    {
+        depth_ds = tex_depth.Load(int3(ds_px, 0)).x;
+    }
     float lin_z_ds = c12_8.x * (1.0f / ((c12_8.y + 1.0f) - depth_ds));
     float3 view_pos_ds = ray_ds * lin_z_ds;
-
-    float c72_96_z = asfloat(cb_t1_72.Load4(min(cb_t1_72_base + 96u, MAX_BYTE)).z);
+    float view_pos_ds_z = view_pos_ds.z;
 
     Texture2D<float4> tex_t1_20 = ResourceDescriptorHeap[min(table_slot(t1_base, 20u), NULL_SLOT)];
     float4 gbuf_20 = tex_t1_20.Load(int3(px, 0));
 
-    uint e_t1_68 = table_slot(t1_base, 68u);
     ByteAddressBuffer cb_t1_68 = cbv_view(e_t1_68);
     uint cb_t1_68_base = cbv_base(e_t1_68);
-    float3 cam_pos = asfloat(cb_t1_68.Load4(min(cb_t1_68_base + 192u, MAX_BYTE)).xyz);
+    float3 cam_pos = asfloat(cb_t1_68.Load3(min(cb_t1_68_base + 192u, MAX_BYTE)));
     float3 world_pos_ds = mad(lin_z_ds, ray_ds, -cam_pos);
 
-    uint e_t0_124 = table_slot(t0_base, 124u);
-    ByteAddressBuffer cb_t0_124 = cbv_view(e_t0_124);
-    uint cb_t0_124_base = cbv_shifted_base(e_t0_124);
-    float2 c124_1772 = asfloat(shifted_load2(cb_t0_124, cb_t0_124_base, 1772u));
-    float c124_1744 = asfloat(shifted_load(cb_t0_124, cb_t0_124_base, 1744u));
-    float3 c124_1756 = asfloat(shifted_load3(cb_t0_124, cb_t0_124_base, 1756u));
-
-    uint idx_192 = ((c72_32.z << 14u) & 114688u) | ((px.y << 7u) & 16256u) | ((tile_word + sub_x) & 127u);
-    Buffer<float4> buf_t0_192 = ResourceDescriptorHeap[min(table_slot(t0_base, 192u), NULL_SLOT)];
-    uint buf192_val = asuint(buf_t0_192[min(idx_192, MAX_ELEMENT)].x);
+    float3 normal = unpack_oct12_dir(gbuf_20.xyz);
+    float3 view_dir = normalize(ray_ds);
+    float gbuf20_w = gbuf_20.w;
 
     Texture2D<float4> tex_t0_232 = ResourceDescriptorHeap[min(table_slot(t0_base, 232u), NULL_SLOT)];
     uint gbuf2_y = asuint(tex_t0_232.Load(int3(px, 0)).y);
@@ -454,45 +455,13 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint e_t0_112 = table_slot(t0_base, 112u);
     ByteAddressBuffer cb_t0_112 = cbv_view(e_t0_112);
     uint cb_t0_112_base = cbv_shifted_base(e_t0_112);
-    float c112_1988 = asfloat(shifted_load(cb_t0_112, cb_t0_112_base, 1988u));
     uint3 grid_dims = shifted_load3(cb_t0_112, cb_t0_112_base, 1796u);
-    float4 c112_1944 = asfloat(shifted_load4(cb_t0_112, cb_t0_112_base, 1944u));
-    float4 c112_1960 = asfloat(shifted_load4(cb_t0_112, cb_t0_112_base, 1960u));
-    float c112_1976 = asfloat(shifted_load(cb_t0_112, cb_t0_112_base, 1976u));
-    float c112_1980 = asfloat(shifted_load(cb_t0_112, cb_t0_112_base, 1980u));
 
-    float2 atm_uv = float2(
-        mad(c124_1756.y, world_pos_ds.x, c124_1772.x),
-        mad(c124_1756.z, world_pos_ds.y, c124_1772.y));
-    Texture2D<float4> tex_t0_208 = ResourceDescriptorHeap[min(table_slot(t0_base, 208u), NULL_SLOT)];
-    Texture2D<float4> tex_t0_428 = ResourceDescriptorHeap[min(table_slot(t0_base, 428u), NULL_SLOT)];
-    float s208 = tex_t0_208.SampleLevel(s0, atm_uv, 0.0f).x;
-    float s428 = tex_t0_428.SampleLevel(s0, atm_uv, 0.0f).x;
+    uint idx_192 = ((c72_32.z << 14u) & 114688u) | ((px.y << 7u) & 16256u) | ((tile_word + sub_x) & 127u);
+    Buffer<float4> buf_t0_192 = ResourceDescriptorHeap[min(table_slot(t0_base, 192u), NULL_SLOT)];
+    uint buf192_val = asuint(buf_t0_192[min(idx_192, MAX_ELEMENT)].x);
 
-    float fog_t = saturate(mad(lin_z_ds, c112_1944.x, c112_1944.y));
-    float fog_w = max(0.0f, (bit_t0_232 ? 0.0f : 1.0f) - fog_t);
-    float3 fog_col = float3(
-        mad(c112_1960.w - c112_1960.x, fog_w, c112_1960.x),
-        mad(c112_1976 - c112_1960.y, fog_w, c112_1960.y),
-        mad(c112_1980 - c112_1960.z, fog_w, c112_1960.z));
-    float inv_472 = 1.0f / c112_1944.z;
-    if (isinf(inv_472))
-        inv_472 = abs(inv_472);
-    float h_diff = mad(-c112_1944.z, s428,
-        mad(-(c124_1756.x - c124_1744), s208, world_pos_ds.z - c124_1744) - c112_1988);
-    float h_fade = saturate(inv_472 * h_diff);
-    float s428_fade = saturate(s428 * c112_1944.w);
-    float3 trans_scale = mad(float3(
-        mad(1.0f - fog_col.x, h_fade, fog_col.x - 1.0f),
-        mad(1.0f - fog_col.y, h_fade, fog_col.y - 1.0f),
-        mad(1.0f - fog_col.z, h_fade, fog_col.z - 1.0f)), s428_fade, 1.0f);
-
-    float r_lin = float(uint(gbuf_20.w * 255.0f) & 127u) * asfloat(0x3C010204u);
-    float r_sq_clamp = max(asfloat(0x3A83126Fu), r_lin * r_lin);
-
-    float3 normal = unpack_oct12_dir(gbuf_20.xyz);
-    float3 view_dir = normalize(ray_ds);
-
+    float c72_96_z = asfloat(cb_t1_72.Load(min(cb_t1_72_base + 104u, MAX_BYTE)));
     float2 dither_xy = float2(
         (float(buf192_val & 255u) + 0.5f) * 3.90625e-3f,
         (float((buf192_val >> 8u) & 255u) + 0.5f) * 3.90625e-3f);
@@ -507,9 +476,16 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         mad(-2.0f * c12_68.w, float(jit_px.y) + 0.5f, 1.0f));
     float3 ray_jit = decode_ray(jit_ndc, c12_8, c12_24, c12_40);
 
-    float depth_jit = use_alt_depth
-        ? asfloat(asuint(tex_t0_376.Load(int3(jit_px, 0)).x) & 0x7fffffffu)
-        : tex_depth.Load(int3(jit_px, 0)).x;
+    float depth_jit;
+    if (use_alt_depth)
+    {
+        Texture2D<float4> tex_t0_376 = ResourceDescriptorHeap[min(table_slot(t0_base, 376u), NULL_SLOT)];
+        depth_jit = asfloat(asuint(tex_t0_376.Load(int3(jit_px, 0)).x) & 0x7fffffffu);
+    }
+    else
+    {
+        depth_jit = tex_depth.Load(int3(jit_px, 0)).x;
+    }
     float lin_z_jit = c12_8.x * (1.0f / ((c12_8.y + 1.0f) - depth_jit));
 
     float neg_ndotv = -dot(view_pos_ds, normal);
@@ -524,7 +500,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         mad(jit_scale, dither.x, ds_coord_f.x * inv_dim2),
         mad(jit_scale, dither.y, ds_coord_f.y * inv_dim2));
     int2 grid_pos_i = int2(int(grid_pos_f.x - 0.5f), int(grid_pos_f.y - 0.5f));
-    float safe_lin_z_ds = max(asfloat(0x3727C5ACu), lin_z_ds);
+    float inv_safe_lin_z_ds = 1.0f / max(asfloat(0x3727C5ACu), lin_z_ds);
 
     uint e_t0_140 = table_slot(t0_base, 140u);
     ByteAddressBuffer cb_t0_140 = cbv_view(e_t0_140);
@@ -538,48 +514,49 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     st.chosen_cell = -1;
     st.w_sum = 0.0f;
 
-    int max_gx = int(grid_dims.x) - 1;
-    int max_gy = int(grid_dims.y) - 1;
-
-    for (int dy = 0; dy < 2; ++dy)
+    if (num_layers > 0)
     {
-        int cy = clamp(grid_pos_i.y + dy, 0, max_gx);
-        for (int dx = 0; dx < 2; ++dx)
-        {
-            if (num_layers < 1)
-                continue;
-            int cx = clamp(grid_pos_i.x + dx, 0, max_gy);
-            int cell_base = int(grid_dims.x) * cx + cy;
-            sample_reservoir_cell(cell_base, num_layers, grid_dims.x, grid_dims.y,
-                cb_t0_140, cb_t0_140_base, c12_68, c12_8, c12_24, c12_40,
-                rng_seed_bias, normal, neg_ndotv, lin_z_ds, inv_lin_z_ds, safe_lin_z_ds,
-                grid_pos_f, st);
-        }
-    }
+        int max_gx = int(grid_dims.x) - 1;
+        int max_gy = int(grid_dims.y) - 1;
+        int layer_stride = int(grid_dims.x) * int(grid_dims.y);
+        float2 grid_dims_f = float2(grid_dims.xy);
 
-    if (st.w_sum == 0.0f && num_layers > 0)
-    {
         float frac_x = floor(grid_pos_f.x) + (0.5f - grid_pos_f.x);
         float frac_y = floor(grid_pos_f.y) + (0.5f - grid_pos_f.y);
         int gx_i = int(grid_pos_f.x);
         int gy_i = int(grid_pos_f.y);
-
         int step_y = (frac_y < 0.0f) ? -1 : ((frac_y > 0.0f) ? 1 : 0);
-        int cx_a = clamp(gx_i, 0, max_gy);
-        int cy_a = clamp(gy_i + step_y, 0, max_gx);
-        sample_reservoir_cell(int(grid_dims.x) * cx_a + cy_a, num_layers, grid_dims.x, grid_dims.y,
-            cb_t0_140, cb_t0_140_base, c12_68, c12_8, c12_24, c12_40,
-            rng_seed_bias, normal, neg_ndotv, lin_z_ds, inv_lin_z_ds, safe_lin_z_ds,
-            grid_pos_f, st);
+        int step_x = (frac_x < 0.0f) ? -1 : ((frac_x > 0.0f) ? 1 : 0);
 
-        if (st.w_sum == 0.0f)
+        [loop]
+        for (int step = 0; step < 6; ++step)
         {
-            int step_x = (frac_x < 0.0f) ? -1 : ((frac_x > 0.0f) ? 1 : 0);
-            int cx_b = clamp(gx_i + step_x, 0, max_gy);
-            int cy_b = clamp(gy_i, 0, max_gx);
-            sample_reservoir_cell(int(grid_dims.x) * cx_b + cy_b, num_layers, grid_dims.x, grid_dims.y,
+            int cx;
+            int cy;
+            if (step < 4)
+            {
+                cx = clamp(grid_pos_i.x + (step & 1), 0, max_gy);
+                cy = clamp(grid_pos_i.y + (step >> 1), 0, max_gx);
+            }
+            else
+            {
+                if (st.w_sum != 0.0f)
+                    break;
+                if (step == 4)
+                {
+                    cx = clamp(gx_i, 0, max_gy);
+                    cy = clamp(gy_i + step_y, 0, max_gx);
+                }
+                else
+                {
+                    cx = clamp(gx_i + step_x, 0, max_gy);
+                    cy = clamp(gy_i, 0, max_gx);
+                }
+            }
+            int cell_base = int(grid_dims.x) * cx + cy;
+            sample_reservoir_cell(cell_base, num_layers, layer_stride, grid_dims_f,
                 cb_t0_140, cb_t0_140_base, c12_68, c12_8, c12_24, c12_40,
-                rng_seed_bias, normal, neg_ndotv, lin_z_ds, inv_lin_z_ds, safe_lin_z_ds,
+                rng_seed_bias, normal, neg_ndotv, lin_z_ds, inv_lin_z_ds, inv_safe_lin_z_ds,
                 grid_pos_f, st);
         }
     }
@@ -594,15 +571,11 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     float3 n_u = mad(tex_t0_400.Load(int3(px.x, px.y - 1u, 0)).xyz, 2.0f, -1.0f);
     float3 n_c = mad(tex_t0_400.Load(int3(px.x, px.y, 0)).xyz, 2.0f, -1.0f);
 
-    float fr = (dot(n_r, normal) > 0.0f) ? 1.0f : 0.0f;
-    float fl = (dot(n_l, normal) > 0.0f) ? 1.0f : 0.0f;
-    float fd = (dot(n_d, normal) > 0.0f) ? 1.0f : 0.0f;
-    float fu = (dot(n_u, normal) > 0.0f) ? 1.0f : 0.0f;
-    float wr = 0.8f * fr;
-    float wl = 0.8f * fl;
-    float wd = 0.8f * fd;
-    float wu = 0.8f * fu;
-    float inv_wtot = 1.0f / mad(0.8f, fu, mad(0.8f, fd, mad(0.8f, fl, mad(0.8f, fr, 1.0f))));
+    float wr = (dot(n_r, normal) > 0.0f) ? 0.8f : 0.0f;
+    float wl = (dot(n_l, normal) > 0.0f) ? 0.8f : 0.0f;
+    float wd = (dot(n_d, normal) > 0.0f) ? 0.8f : 0.0f;
+    float wu = (dot(n_u, normal) > 0.0f) ? 0.8f : 0.0f;
+    float inv_wtot = 1.0f / (1.0f + wr + wl + wd + wu);
 
     float3 avg_n_raw = (n_c + wr * n_r + wl * n_l + wd * n_d + wu * n_u) * inv_wtot;
     float avg_len = (length(n_c) + wr * length(n_r) + wl * length(n_l) + wd * length(n_d) + wu * length(n_u)) * inv_wtot;
@@ -614,11 +587,11 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     float ao_vis = -1.0f;
     if (ao_len < 1.0f)
     {
-        float c68_80_y = asfloat(cb_t1_68.Load4(min(cb_t1_68_base + 80u, MAX_BYTE)).y);
+        float c68_80_y = asfloat(cb_t1_68.Load(min(cb_t1_68_base + 84u, MAX_BYTE)));
         float t_ao = saturate(((0.05f * c68_80_y) * c12_68.y) * inv_lin_z_ds);
-        float2 c72_224_xy = asfloat(cb_t1_72.Load4(min(cb_t1_72_base + 224u, MAX_BYTE)).xy);
+        float2 c72_224_xy = asfloat(cb_t1_72.Load2(min(cb_t1_72_base + 224u, MAX_BYTE)));
         float p_hi = bit_t0_232 ? c72_224_xy.y : c72_496_w;
-        float c72_208_w = asfloat(cb_t1_72.Load4(min(cb_t1_72_base + 208u, MAX_BYTE)).w);
+        float c72_208_w = asfloat(cb_t1_72.Load(min(cb_t1_72_base + 220u, MAX_BYTE)));
 
         ao_exp = exp2(mad(p_hi - c72_224_xy.x, t_ao, c72_224_xy.x) * log2(ao_len));
         float ao_blend = mad(c72_208_w, ao_exp - 1.0f, 1.0f);
@@ -651,15 +624,14 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     ByteAddressBuffer cb_t0_132 = cbv_view(e_t0_132);
     uint cb_t0_132_base = cbv_shifted_base(e_t0_132);
 
-    int slot_ids[4] = { st.best_idx.x, st.best_idx.y, st.best_idx.z, st.best_idx.w };
-    float slot_ws[4] = { st.ris_w.x, st.ris_w.y, st.ris_w.z, st.ris_w.w };
     float3 accum_rgb = 0.0f;
     float sum_ris_w = 0.0f;
 
+    [loop]
     for (uint s = 0u; s < 4u; ++s)
     {
-        float rw = slot_ws[s];
-        int cid = slot_ids[s];
+        float rw = (s == 0u) ? st.ris_w.x : (s == 1u) ? st.ris_w.y : (s == 2u) ? st.ris_w.z : st.ris_w.w;
+        int cid  = (s == 0u) ? st.best_idx.x : (s == 1u) ? st.best_idx.y : (s == 2u) ? st.best_idx.z : st.best_idx.w;
         if (rw > 0.0f && cid != -1)
         {
             sum_ris_w += rw;
@@ -697,10 +669,47 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         diff_rgb = (rad * asfloat(0x3EA2F983u)) * exp_scale;
     }
 
+    uint e_t0_124 = table_slot(t0_base, 124u);
+    ByteAddressBuffer cb_t0_124 = cbv_view(e_t0_124);
+    uint cb_t0_124_base = cbv_shifted_base(e_t0_124);
+    float2 c124_1772 = asfloat(shifted_load2(cb_t0_124, cb_t0_124_base, 1772u));
+    float c124_1744 = asfloat(shifted_load(cb_t0_124, cb_t0_124_base, 1744u));
+    float3 c124_1756 = asfloat(shifted_load3(cb_t0_124, cb_t0_124_base, 1756u));
+
+    float2 atm_uv = float2(
+        mad(c124_1756.y, world_pos_ds.x, c124_1772.x),
+        mad(c124_1756.z, world_pos_ds.y, c124_1772.y));
+    Texture2D<float4> tex_t0_208 = ResourceDescriptorHeap[min(table_slot(t0_base, 208u), NULL_SLOT)];
+    Texture2D<float4> tex_t0_428 = ResourceDescriptorHeap[min(table_slot(t0_base, 428u), NULL_SLOT)];
+    float s208 = tex_t0_208.SampleLevel(s0, atm_uv, 0.0f).x;
+    float s428 = tex_t0_428.SampleLevel(s0, atm_uv, 0.0f).x;
+
     float c112_1860 = asfloat(shifted_load(cb_t0_112, cb_t0_112_base, 1860u));
-    float4 c72_416 = asfloat(cb_t1_72.Load4(min(cb_t1_72_base + 416u, MAX_BYTE)));
-    float c72_464_z = asfloat(cb_t1_72.Load4(min(cb_t1_72_base + 464u, MAX_BYTE)).z);
+    float4 c112_1944 = asfloat(shifted_load4(cb_t0_112, cb_t0_112_base, 1944u));
+    float4 c112_1960 = asfloat(shifted_load4(cb_t0_112, cb_t0_112_base, 1960u));
+    float4 c112_1976_88 = asfloat(shifted_load4(cb_t0_112, cb_t0_112_base, 1976u));
     float3 c112_2016 = asfloat(shifted_load3(cb_t0_112, cb_t0_112_base, 2016u));
+
+    float4 c72_416 = asfloat(cb_t1_72.Load4(min(cb_t1_72_base + 416u, MAX_BYTE)));
+    float c72_464_z = asfloat(cb_t1_72.Load(min(cb_t1_72_base + 472u, MAX_BYTE)));
+
+    float fog_t = saturate(mad(lin_z_ds, c112_1944.x, c112_1944.y));
+    float fog_w = max(0.0f, (bit_t0_232 ? 0.0f : 1.0f) - fog_t);
+    float3 fog_col = float3(
+        mad(c112_1960.w - c112_1960.x, fog_w, c112_1960.x),
+        mad(c112_1976_88.x - c112_1960.y, fog_w, c112_1960.y),
+        mad(c112_1976_88.y - c112_1960.z, fog_w, c112_1960.z));
+    float inv_472 = 1.0f / c112_1944.z;
+    if (isinf(inv_472))
+        inv_472 = abs(inv_472);
+    float h_diff = mad(-c112_1944.z, s428,
+        mad(-(c124_1756.x - c124_1744), s208, world_pos_ds.z - c124_1744) - c112_1976_88.w);
+    float h_fade = saturate(inv_472 * h_diff);
+    float s428_fade = saturate(s428 * c112_1944.w);
+    float3 trans_scale = mad(float3(
+        mad(1.0f - fog_col.x, h_fade, fog_col.x - 1.0f),
+        mad(1.0f - fog_col.y, h_fade, fog_col.y - 1.0f),
+        mad(1.0f - fog_col.z, h_fade, fog_col.z - 1.0f)), s428_fade, 1.0f);
 
     float amb_lo = saturate(mad(lin_z_ds, c72_416.x, c72_416.y));
     float amb_hi = saturate(mad(lin_z_ds, c72_416.z, c72_416.w));
@@ -709,9 +718,9 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
 
     if (c112_1860 > 0.0f)
     {
-        float2 c72_432 = asfloat(cb_t1_72.Load4(min(cb_t1_72_base + 432u, MAX_BYTE)).xy);
+        float2 c72_432 = asfloat(cb_t1_72.Load2(min(cb_t1_72_base + 432u, MAX_BYTE)));
         float c112_1868 = asfloat(shifted_load(cb_t0_112, cb_t0_112_base, 1868u));
-        float c492_2208_w = asfloat(cb_t0_492.Load4(min(cb_t0_492_base + 2208u, MAX_BYTE)).w);
+        float c492_2208_w = asfloat(cb_t0_492.Load(min(cb_t0_492_base + 2220u, MAX_BYTE)));
         float4 c492_2224 = asfloat(cb_t0_492.Load4(min(cb_t0_492_base + 2224u, MAX_BYTE)));
         float3 c124_1276 = asfloat(shifted_load3(cb_t0_124, cb_t0_124_base, 1276u));
 
@@ -726,7 +735,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         float3 sky_sample = tex_t0_368.SampleLevel(s1, sky_uv, mip_sky).xyz;
 
         float4 c492_2256 = asfloat(cb_t0_492.Load4(min(cb_t0_492_base + 2256u, MAX_BYTE)));
-        float3 c492_2880 = asfloat(cb_t0_492.Load4(min(cb_t0_492_base + 2880u, MAX_BYTE)).yzw);
+        float3 c492_2880 = asfloat(cb_t0_492.Load3(min(cb_t0_492_base + 2884u, MAX_BYTE)));
 
         float sky_scale = c112_1860 * (amb_w * ao_exp);
         float sh_z_lo = saturate(0.1f - normal.z);
@@ -749,7 +758,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     else
         uav_t1_56[px] = float4(out_diff, 0.0f);
 
-    float c72_128_x = asfloat(cb_t1_72.Load4(min(cb_t1_72_base + 128u, MAX_BYTE)).x);
+    float c72_128_x = asfloat(cb_t1_72.Load(min(cb_t1_72_base + 128u, MAX_BYTE)));
     Buffer<float4> buf_t0_184 = ResourceDescriptorHeap[min(table_slot(t0_base, 184u), NULL_SLOT)];
     uint b184_y = asuint(buf_t0_184[min(uint(active_cell), MAX_ELEMENT)].y);
 
@@ -761,23 +770,23 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     float rough_q = exp2(c72_128_x * log2(mad(asfloat(0xBB808081u), float(b184_y), 1.0f)));
     uint packed_spec_info = (no_reservoir ? 128u : 0u) | (uint(7.0f * bent_q) << 4u) | uint(15.0f * rough_q);
 
-    RWTexture2D<float4> uav_t1_44 = ResourceDescriptorHeap[min(table_slot(t1_base, 44u), NULL_SLOT)];
+    uint2 uav_44_48 = table_slot2(t1_base, 44u);
+    RWTexture2D<float4> uav_t1_44 = ResourceDescriptorHeap[min(uav_44_48.x, NULL_SLOT)];
     uav_t1_44[px] = asfloat(packed_spec_info).xxxx;
 
     bool has_spec1 = (gbuf_32_y & 4u) != 0u;
     bool has_spec2 = ((gbuf_32_y >> 3u) & 1u) != 0u;
 
-    RWTexture2D<float4> uav_t1_48 = ResourceDescriptorHeap[min(table_slot(t1_base, 48u), NULL_SLOT)];
-    Texture2D<float4> tex_t0_316 = ResourceDescriptorHeap[min(table_slot(t0_base, 316u), NULL_SLOT)];
-
+    RWTexture2D<float4> uav_t1_48 = ResourceDescriptorHeap[min(uav_44_48.y, NULL_SLOT)];
     if (!has_spec1)
         uav_t1_48[px] = 0.0f;
 
     if (has_spec1 || has_spec2)
     {
+        Texture2D<float4> tex_t0_316 = ResourceDescriptorHeap[min(table_slot(t0_base, 316u), NULL_SLOT)];
         uint elem_z_u = shifted_load(cb_t0_140, cb_t0_140_base, uint(active_cell) * 12u + 8u);
         float3 n_cell = unpack_snorm8_dir(elem_z_u);
-        float c72_256_y = asfloat(cb_t1_72.Load4(min(cb_t1_72_base + 256u, MAX_BYTE)).y);
+        float c72_256_y = asfloat(cb_t1_72.Load(min(cb_t1_72_base + 260u, MAX_BYTE)));
         float2 c112_1812 = asfloat(shifted_load2(cb_t0_112, cb_t0_112_base, 1812u));
         float tile_x = float((uint(active_cell) << 3u) & 2040u);
         float tile_y = float((uint(active_cell) >> 5u) & 134217720u);
@@ -789,11 +798,10 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             float3 n_g40 = unpack_oct12_dir(g40.xyz);
             float r_g40 = max(asfloat(0x3A83126Fu), g40.w * g40.w);
 
-            float2 c72_224_zw = asfloat(cb_t1_72.Load4(min(cb_t1_72_base + 224u, MAX_BYTE)).zw);
+            float2 c72_224_zw = asfloat(cb_t1_72.Load2(min(cb_t1_72_base + 232u, MAX_BYTE)));
             float rough_arg = min(10.0f, asfloat(0x3CA3D70Au) * lin_z_ds);
-            float exp_p = exp2(asfloat(0x3FB8AA3Bu) * rough_arg);
-            float exp_m = exp2(asfloat(0xBFB8AA3Bu) * rough_arg);
-            float tanh_v = saturate((exp_p - exp_m) * (1.0f / (exp_p + exp_m)));
+            float exp_2x = exp2(asfloat(0x4038AA3Bu) * rough_arg);
+            float tanh_v = saturate((exp_2x - 1.0f) / (exp_2x + 1.0f));
             float rough_term = log2(bent_q) * max(c72_224_zw.x, c72_224_zw.y * (tanh_v * tanh_v));
 
             float mip = min(2.0f, log2(mad(8.0f, max(0.0f, mad(c72_256_y, r_g40, -0.125f)), 1.0f)));
@@ -818,6 +826,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
 
         if (has_spec2)
         {
+            float r_lin = float(uint(gbuf20_w * 255.0f) & 127u) * asfloat(0x3C010204u);
+            float r_sq_clamp = max(asfloat(0x3A83126Fu), r_lin * r_lin);
             float mip = min(2.0f, log2(mad(8.0f, max(0.0f, mad(c72_256_y, r_sq_clamp, -0.125f)), 1.0f)));
             float mip0 = min(3.0f, floor(mip));
             float mip1 = min(3.0f, mip0 + 1.0f);
@@ -841,7 +851,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     if (((px.x | px.y) & 1u) == 0u)
     {
         uint2 cell_xy = shifted_load2(cb_t0_140, cb_t0_140_base, uint(active_cell) * 12u);
-        float c492_2752_w = asfloat(cb_t0_492.Load4(min(cb_t0_492_base + 2752u, MAX_BYTE)).w);
+        float c492_2752_w = asfloat(cb_t0_492.Load(min(cb_t0_492_base + 2764u, MAX_BYTE)));
 
         Buffer<float4> buf_t1_0 = ResourceDescriptorHeap[min(table_slot(t1_base, 0u), NULL_SLOT)];
         uint packed_in = asuint(buf_t1_0[min(uint(active_cell), MAX_ELEMENT)].x);
@@ -851,7 +861,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             mad(2.0f * c12_68.z, float(cell_xy.x & 8191u) + 0.5f, -1.0f),
             mad(-2.0f * c12_68.w, float((cell_xy.x >> 13u) & 8191u) + 0.5f, 1.0f));
         float c_ray_z = mad(c12_40.x, c_ndc.x, mad(c12_40.y, c_ndc.y, c12_40.z));
-        float val = mad(c492_2752_w, rgb655.r, mad(-c_ray_z, asfloat(cell_xy.y), view_pos_ds.z));
+        float val = mad(c492_2752_w, rgb655.r, mad(-c_ray_z, asfloat(cell_xy.y), view_pos_ds_z));
         float r_new = saturate(val * (1.0f / c492_2752_w));
 
         uint packed_out16 = (uint(31.0f * rgb655.b) << 11u) | (uint(31.0f * rgb655.g) << 6u) | uint(63.0f * r_new);

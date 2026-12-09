@@ -155,7 +155,8 @@ def cmd_launch_session(args: argparse.Namespace) -> int:
                 f"  frame={st['frame']} draws={st['draws']} in_world={st['in_world']} "
                 f"replacements={st['loaded_replacements']} used_pipelines={st['used_pipelines']}"
             )
-            if st.get("in_world"):
+            if st.get("in_world") and st.get("used_pipelines", 0) >= 1500:
+                time.sleep(3.0)
                 print("Session ready in world!", flush=True)
                 if args.keep_alive:
                     while True:
@@ -350,6 +351,13 @@ def verify_live_ab(
     ab_mask = out_dir / "ab_mask.png"
 
     for attempt in range(retries + 1):
+        st = api_call(port, "GET", "/status", timeout=5.0)
+        if not st.get("in_world") or st.get("used_pipelines", 0) < 1500:
+            raise RuntimeError(
+                f"Session not rendered in-world yet (in_world={st.get('in_world')}, "
+                f"used_pipelines={st.get('used_pipelines', 0)} < 1500)"
+            )
+
         api_call(port, "POST", "/capture", {"path": str(before0)})
         time.sleep(0.5)
         api_call(port, "POST", "/capture", {"path": str(before1)})
@@ -369,12 +377,13 @@ def verify_live_ab(
             mask_to_use = explicit_mask
             mask_arr = np.asarray(Image.open(mask_to_use).convert("L"), dtype=np.uint8)
         else:
-            moving = (np.abs(b1 - b0).max(axis=2) > 12.0) | (np.abs(a1 - a0).max(axis=2) > 12.0)
+            # Never mask using after0/after1 diff: flickering/NaN candidate corruption would hide itself!
+            moving = np.abs(b1 - b0).max(axis=2) > 12.0
             moving_u8 = np.where(moving, 255, 0).astype(np.uint8)
             dilated = (
                 Image.fromarray(moving_u8, mode="L")
                 .filter(ImageFilter.MinFilter(3))
-                .filter(ImageFilter.MaxFilter(33))
+                .filter(ImageFilter.MaxFilter(41))
             )
             mask_arr = 255 - np.asarray(dilated, dtype=np.uint8)
             Image.fromarray(mask_arr, mode="L").save(ab_mask)
@@ -388,15 +397,61 @@ def verify_live_ab(
             mask_path=mask_to_use,
             ignore_hud=ignore_hud,
         )
+        v1 = verify_frame.verify_frames(
+            golden_path=before1,
+            candidate_path=after1,
+            diff_out=None,
+            mask_path=mask_to_use,
+            ignore_hud=ignore_hud,
+        )
+        if v1["verdict"] != "PASS" and v["verdict"] == "PASS":
+            v = v1
+        elif v1["verdict"] != "PASS":
+            v["reasons"].extend(r for r in v1["reasons"] if r not in v["reasons"])
+            v["failing_tile_count"] = max(v["failing_tile_count"], v1["failing_tile_count"])
         v["mask_kept_pct"] = round(mask_pct, 1)
 
-        # Whole-frame unmasked sanity guard against NaN blackouts on animated subjects
+        if v["global"]["mae"] == 0.0 and v1["global"]["mae"] == 0.0:
+            v["reasons"].append("identical frames (MAE=0.0; frozen or loading screen)")
+            v["verdict"] = "FAIL"
+            v["failing_tile_count"] = max(v["failing_tile_count"], 100)
+
+        # Reject candidate-introduced screen flicker and whole-frame near-black NaN/dropouts
+        static_keep = mask_arr > 0
+        if static_keep.any():
+            after_flicker_pct = float(
+                ((np.abs(a1 - a0).max(axis=2) > 24.0) & static_keep).sum() / static_keep.sum() * 100.0
+            )
+            if after_flicker_pct > 2.0:
+                v["reasons"].append(f"candidate flicker {after_flicker_pct:.2f}% > 2.00%")
+                v["verdict"] = "FAIL"
+                v["failing_tile_count"] = max(v["failing_tile_count"], 100)
+
+        b0_lum = 0.2126 * b0[:, :, 0] + 0.7152 * b0[:, :, 1] + 0.0722 * b0[:, :, 2]
         b1_lum = 0.2126 * b1[:, :, 0] + 0.7152 * b1[:, :, 1] + 0.0722 * b1[:, :, 2]
         a0_lum = 0.2126 * a0[:, :, 0] + 0.7152 * a0[:, :, 1] + 0.0722 * a0[:, :, 2]
-        black_jump_pct = float(((a0_lum <= 5.0).mean() - (b1_lum <= 5.0).mean()) * 100.0)
+        a1_lum = 0.2126 * a1[:, :, 0] + 0.7152 * a1[:, :, 1] + 0.0722 * a1[:, :, 2]
+        black_jump_pct = float(
+            (max((a0_lum <= 5.0).mean(), (a1_lum <= 5.0).mean())
+             - min((b0_lum <= 5.0).mean(), (b1_lum <= 5.0).mean())) * 100.0
+        )
         if black_jump_pct > 1.5:
             v["reasons"].append(f"whole-frame near-black jump {black_jump_pct:.2f}% > 1.50%")
             v["verdict"] = "FAIL"
+            v["failing_tile_count"] = max(v["failing_tile_count"], 100)
+
+        golden_png = out_dir / "golden.png"
+        if golden_png.is_file():
+            g = verify_frame.load_rgb(golden_png)
+            g_lum = 0.2126 * g[:, :, 0] + 0.7152 * g[:, :, 1] + 0.0722 * g[:, :, 2]
+            golden_black_pct = float((g_lum <= 5.0).mean() * 100.0)
+            after_black_pct = float(max((a0_lum <= 5.0).mean(), (a1_lum <= 5.0).mean()) * 100.0)
+            if after_black_pct - golden_black_pct > 4.0:
+                v["reasons"].append(
+                    f"absolute near-black {after_black_pct:.2f}% vs golden {golden_black_pct:.2f}%"
+                )
+                v["verdict"] = "FAIL"
+                v["failing_tile_count"] = max(v["failing_tile_count"], 100)
 
         ok = v["verdict"] == "PASS"
         if ok:

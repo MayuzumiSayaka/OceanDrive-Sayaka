@@ -359,13 +359,13 @@ def verify_live_ab(
             )
 
         api_call(port, "POST", "/capture", {"path": str(before0)})
-        time.sleep(0.5)
+        time.sleep(0.6)
         api_call(port, "POST", "/capture", {"path": str(before1)})
 
         backups, reload_res = deploy_compiled(work_dir, port, items)
         time.sleep(0.25)
         api_call(port, "POST", "/capture", {"path": str(after0)})
-        time.sleep(0.5)
+        time.sleep(0.25)
         api_call(port, "POST", "/capture", {"path": str(after1)})
 
         b0 = verify_frame.load_rgb(before0)

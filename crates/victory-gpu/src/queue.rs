@@ -2,6 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -36,14 +37,14 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: std::sync::Mutex<VecDeque<Held>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -53,7 +54,7 @@ enum Held {
     /// it ([`value_met`]; 0: none).
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses). A queue is taken off
@@ -155,7 +156,7 @@ fn watch_values() {
             waiting.iter().any(|&q| {
                 // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
                 let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
             })
         });
         if met {
@@ -229,7 +230,8 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    let held = lock(&queue(this).held);
+    let first = if held.is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -252,13 +254,18 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    if first > 0 && crate::host::late() {
+    let late = first > 0 && crate::host::late();
+    // A concurrent signal or wait on this title queue goes after every
+    // group of the immediate submission.
+    let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+    drop(held);
+    if late && !sent {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
         host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
-    } else if first > 0 {
+    } else if first > 0 && !late {
         let now: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
@@ -292,7 +299,7 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -315,7 +322,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if held.is_empty() {
         return false;
     }
-    held.push(what());
+    held.push_back(what());
     true
 }
 
@@ -345,10 +352,10 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                let met = match held.first() {
+                let met = match held.front() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::value(fence.as_this()) < *value =>
                     {
                         break;
                     }
@@ -361,7 +368,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     },
                     Some(_) => None,
                 };
-                match held.remove(0) {
+                match held.pop_front().expect("the queue holds the entry just checked") {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
@@ -407,7 +414,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                             let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
                             if waits > 0
                                 && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+                                && held.iter().take(waits).all(|h| matches!(h, Held::Value(w) if w.met()))
                             {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
@@ -452,8 +459,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.addr(), value) {
+                            crate::fence::set(fence.as_this(), value);
                         }
                     }
                 }
@@ -488,21 +495,21 @@ pub(crate) fn held_report() -> Vec<String> {
             lines.push(format!("queue {q:#x} kind {}: what it holds is locked", queue.kind));
             continue;
         };
-        let stands = match held.first() {
+        let stands = match held.front() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
+            Some(Held::Wait(fence, value)) => {
+                format!("a wait for the fence {:#x} to reach {value} (now {})", fence.addr(), crate::fence::value(fence.as_this()))
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
         let signals: Vec<String> = held
             .iter()
             .filter_map(|h| match h {
-                &Held::Signal(fence, value) => {
-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
+                Held::Signal(fence, value) => {
+                    Some(format!("{:#x} to {value} (now {})", fence.addr(), crate::fence::value(fence.as_this())))
                 }
                 _ => None,
             })
@@ -724,7 +731,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -763,7 +770,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push(Held::Wait(fence as usize, value));
+                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };

@@ -382,13 +382,22 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
-    /// Diagnostics: `colour` and `plane` were handed out for an unordered
-    /// access view or an unordered access barrier ([`twin_resource`],
+    /// Whether `colour` and `plane` were handed out for an unordered access
+    /// view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
-    /// twin through. For the memory line ([`census`]): twins made with
-    /// their depth texture that nothing ever asked for.
-    #[cfg(feature = "diagnostics")]
+    /// twin through.
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+impl Twin {
+    /// Returns whether the colour (`[0]`) and depth-plane (`[1]`) twins have
+    /// been bound as unordered access resources.
+    pub(crate) fn asked(&self) -> (bool, bool) {
+        (
+            self.asked[0].load(std::sync::atomic::Ordering::Relaxed),
+            self.asked[1].load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
 }
 
 impl Drop for Twin {
@@ -417,7 +426,6 @@ pub(crate) fn twin_resource<'a>(
         return None;
     }
     let (_, twin) = hosted(this, true)?;
-    #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -436,7 +444,6 @@ pub(crate) fn twin_plane_resource<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
-    #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -582,7 +589,6 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
-        #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
 }

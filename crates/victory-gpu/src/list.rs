@@ -239,6 +239,7 @@ pub(crate) fn with_recording<R>(
     let host = list.host.as_ref()?;
     host.mark_gpu_work();
     host.note_bind_change();
+    host.bump_indirect_epoch();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
 }
@@ -1040,6 +1041,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             list.mark_gpu_work();
+            list.bump_indirect_epoch();
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
@@ -1140,6 +1142,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     list.mark_gpu_work();
+    list.bump_indirect_epoch();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1227,6 +1230,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
         list.mark_gpu_work();
+        list.bump_indirect_epoch();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
@@ -1389,6 +1393,7 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     list.mark_gpu_work();
+    list.bump_indirect_epoch();
     unsafe {
         list.list.CopyTextureRegion(
             (&raw const to_location).cast(),
@@ -1548,6 +1553,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     list.mark_gpu_work();
+    list.bump_indirect_epoch();
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
@@ -1579,6 +1585,7 @@ pub(crate) fn copy_into_block(
     }
     uses(list, resource, COPY_SOURCE);
     list.mark_gpu_work();
+    list.bump_indirect_epoch();
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     // SAFETY: an open list; a live texture and our buffer, which the list
@@ -1644,6 +1651,7 @@ extern "system" fn resolve(
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         list.mark_gpu_work();
+        list.bump_indirect_epoch();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
@@ -1729,6 +1737,7 @@ extern "system" fn clear_rtv(
         unsafe {
             uses(list, record.resource, RENDER_TARGET);
             list.mark_gpu_work();
+            list.bump_indirect_epoch();
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
 }
@@ -1783,6 +1792,7 @@ extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.mark_gpu_work();
+        list.bump_indirect_epoch();
         list.list
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
     };

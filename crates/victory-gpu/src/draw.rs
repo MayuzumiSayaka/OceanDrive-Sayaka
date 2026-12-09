@@ -2625,7 +2625,6 @@ impl State {
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
-        crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
             block.copy = None;
@@ -3024,6 +3023,7 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        list.set_gpu_work();
         let reusable = cfg!(not(feature = "diagnostics")) && !compute && p.can_reuse_bind();
         if reusable && self.last_bound == Some(self.bound_key(list, p.pso.as_raw() as usize)) {
             let dirty = self.dirty_roots[0];

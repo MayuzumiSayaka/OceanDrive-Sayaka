@@ -969,6 +969,7 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    list.mark_gpu_work();
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -1048,10 +1049,31 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+        let raw_twins: Vec<(usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])> =
+            read.twins.iter().filter(|t| !t.0).map(|t| (t.1, t.2.clone(), t.3)).collect();
+        for (at, twin, sub) in raw_twins {
+            let depth = &read.copies[at];
+            let raw = depth.texture.as_raw();
+            let single = sub == WHOLE
+                && read
+                    .textures
+                    .iter()
+                    .filter(|t| t.resource == raw && t.sub == WHOLE && t.layout[0] == LAYOUT_COMMON)
+                    .count()
+                    == 1;
+            if list.twin_out(depth, &twin, sub, single)
+                && let Some(t) = read
+                    .textures
+                    .iter_mut()
+                    .find(|t| t.resource == raw && t.sub == WHOLE && t.layout[0] == LAYOUT_COMMON)
+            {
+                t.sync[0] = SYNC_DEPTH_STENCIL;
+                t.access[0] = ACCESS_DEPTH_STENCIL_WRITE;
+                t.layout[0] = LAYOUT_DEPTH_STENCIL_WRITE;
+            }
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
+            list.mark_gpu_work();
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
@@ -1092,6 +1114,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    list.mark_gpu_work();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);

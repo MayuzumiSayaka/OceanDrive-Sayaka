@@ -1776,6 +1776,9 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// True once at least one GPU command (draw, dispatch, clear, copy,
+    /// query, or barrier) has been recorded into this list since reset.
+    gpu_work: std::sync::atomic::AtomicBool,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -6041,6 +6044,7 @@ impl Host {
                 away: Mutex::default(),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                gpu_work: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -8223,9 +8227,11 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            if end > start {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -8900,7 +8906,9 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                if own || list.has_gpu_work() {
+                    lists.push(list.list.cast().ok());
+                }
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -9034,29 +9042,21 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut backs = Vec::new();
+            let mut writes = Vec::new();
+            for (l, &group) in runs.iter().zip(&groups_of) {
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                let deferred = l.deferred();
+                for &(_, at, [row, rows, pitch]) in &deferred.backs {
+                    if row > 0 && rows > 0 {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+                for &(at, what, bytes) in &deferred.writes {
+                    writes.push((at, what, bytes, mark));
+                }
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -9596,16 +9596,18 @@ impl HostList {
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
         self.deferred().at_close.run(true);
-        // After everything else the list records.
-        self.own_back();
-        crate::cardzones::close(self);
-        #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
-            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
-            // SAFETY: an open list, our heap and read-back buffer.
-            unsafe {
-                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+        if self.has_gpu_work() {
+            // After everything else the list records.
+            self.own_back();
+            crate::cardzones::close(self);
+            #[cfg(feature = "diagnostics")]
+            if let Some((heap, back)) = self.stamps() {
+                let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+                // SAFETY: an open list, our heap and read-back buffer.
+                unsafe {
+                    self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
+                    self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+                }
             }
         }
         // SAFETY: our list.
@@ -9615,6 +9617,25 @@ impl HostList {
             ));
         }
         self.closed_side(LEASE_LIST);
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_gpu_work(&self) {
+        if !self.gpu_work.load(Ordering::Relaxed) {
+            self.gpu_work.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_gpu_work(&self) {
+        if !self.gpu_work.swap(true, Ordering::Relaxed) {
+            crate::cardzones::own(self, crate::cardzones::START);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_gpu_work(&self) -> bool {
+        self.gpu_work.load(Ordering::Relaxed)
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -9696,6 +9717,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.gpu_work.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -9834,6 +9856,7 @@ impl HostList {
     /// state where that holds the use. [`HostList::own_back`] brings it
     /// back before the list closes, so every list finds it resting.
     fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        self.mark_gpu_work();
         let Some(rest) = copy.rest() else { return };
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
@@ -9946,33 +9969,39 @@ impl HostList {
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
-    ) {
+        merge_exit: bool,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let (colour_asked, plane_asked) = twin.asked();
         if colour_asked {
             if !self.twin_copy(depth, twin, sub, false) {
-                return;
+                return false;
             }
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         }
-        let Some(plane) = plane_asked.then_some(twin.plane.as_ref()).flatten() else { return };
+        let Some(plane) = plane_asked.then_some(twin.plane.as_ref()).flatten() else { return false };
         if !colour_asked {
             self.holds_twin(twin);
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            self.set_gpu_work();
             crate::cardzones::own(self, "layer: depth textures and their twins");
         }
+        self.mark_gpu_work();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             record_plane_pass(&self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            if !merge_exit {
+                crate::barriers::record_textures(&self.list, &[back]);
+            }
         });
         self.pass_state.store(true, Ordering::Relaxed);
+        merge_exit
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -12620,6 +12649,7 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            copy.set_gpu_work();
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).

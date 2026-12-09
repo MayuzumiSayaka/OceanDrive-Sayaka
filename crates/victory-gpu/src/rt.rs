@@ -2325,6 +2325,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             // the list holds them.
             unsafe {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
+                l.mark_gpu_work();
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
                 l.list.Dispatch(groups, 1, 1);
@@ -3021,26 +3022,45 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
-    let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let mut tables: Vec<(usize, u64, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
     #[cfg(feature = "diagnostics")]
     let mut live_diag: Option<(Vec<u64>, Vec<u32>)> = None;
     let mut live_upload: Option<(u32, u64, u64, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = None;
     let mut instance_dests: Vec<u64> = Vec::new();
-    for (k, job) in jobs.iter_mut().enumerate() {
+    for job in jobs.iter_mut() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
         if job.top {
             job.array = instance_array(job);
         }
+    }
+    let total_instances: u64 = jobs
+        .iter()
+        .filter_map(|job| {
+            job.instances?;
+            job.array.as_ref()?;
+            Some((u64::from(job.count) * 64).next_multiple_of(256))
+        })
+        .sum();
+    let packed_instances = (total_instances > 0)
+        .then(|| take_transient(l, total_instances, "ray tracing instances"))
+        .flatten();
+    // SAFETY: live transient buffer when allocated.
+    let packed_instances_gpu = packed_instances.as_ref().map(|(out, _)| unsafe { out.GetGPUVirtualAddress() });
+    let mut instance_offset = 0u64;
+    for (k, job) in jobs.iter_mut().enumerate() {
         let Some((source, bias)) = job.instances else { continue };
         let Some(array) = job.array.clone() else {
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some((out, out_uav)) = take_transient(l, u64::from(job.count) * 64, "ray tracing instances")
-        else {
+        let (Some((out, _)), Some(out_base)) = (&packed_instances, packed_instances_gpu) else {
             continue;
         };
+        let stride = (u64::from(job.count) * 64).next_multiple_of(256);
+        let out_gpu = out_base + instance_offset;
+        instance_offset += stride;
+        let _ = out;
         if live_upload.is_none() {
             let live = live();
             let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
@@ -3054,6 +3074,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
             unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
             ready.copies.instances.bind(l);
+            l.set_gpu_work();
             if had_work {
                 // The array may be written again in place: wait once for any earlier dispatch on this list.
                 // SAFETY: an open list.
@@ -3088,7 +3109,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            l.list.SetComputeRootUnorderedAccessView(4, out_gpu);
             l.list.SetComputeRootUnorderedAccessView(
                 5,
                 ready.counts.GetGPUVirtualAddress() + u64::from(victory_shader::emit::sites::RT_COUNTS) * 4,
@@ -3099,8 +3120,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, out.clone(), holds.clone(), ranges.clone()));
-        written.push((out, out_uav));
+        tables.push((k, out_gpu, holds.clone(), ranges.clone()));
+    }
+    if !tables.is_empty()
+        && let Some((out, out_uav)) = &packed_instances
+    {
+        written.push((out.clone(), out_uav.clone()));
     }
     if !written.is_empty() {
         let barriers: Vec<_> = written
@@ -3159,8 +3184,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
+            let instance_descs = instances.map_or(0, |t| t.1);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
@@ -3397,6 +3421,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
+    l.set_gpu_work();
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
@@ -3585,6 +3610,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
+    l.set_gpu_work();
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);

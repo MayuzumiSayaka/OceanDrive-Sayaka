@@ -444,6 +444,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         cut: false,
         lost: false,
     });
+    list.mark_gpu_work();
     q.begin_segment(list);
     list.queries().open.store(true, Ordering::Relaxed);
 }
@@ -464,6 +465,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
             list.defer_write(heap.answers.answer(index) as *mut u8, crate::queue::Written::Own(OLD), 8);
         }
         Some(at) => {
+            list.mark_gpu_work();
             q.end_segment(list);
             let mut o = q.open.remove(at);
             q.flush(list, &mut o);
@@ -542,6 +544,7 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
         q.hold(&o.answers);
     }
     q.open = open;
+    list.mark_gpu_work();
     q.begin_segment(list);
     list.queries().open.store(true, Ordering::Relaxed);
 }

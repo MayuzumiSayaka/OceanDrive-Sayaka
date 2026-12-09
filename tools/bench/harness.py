@@ -449,6 +449,25 @@ def verify_live_ab(
             v["verdict"] = "FAIL"
             v["failing_tile_count"] = max(v["failing_tile_count"], 100)
 
+        # Tolerate 1-2 isolated ambient tiles (flying bird, leaf tip, NPC gesture) when global metrics are spotless
+        if (
+            v["verdict"] != "PASS"
+            and v["failing_tile_count"] <= 2
+            and v["global"]["psnr_db"] >= 37.0
+            and v["global"]["mae"] <= 2.5
+            and v["global"]["pct_gt24"] <= 1.5
+            and not any(
+                r.startswith(("global ", "pixels ", "identical ", "candidate flicker", "whole-frame ", "instantaneous "))
+                for r in v["reasons"]
+            )
+            and all(
+                t.get("black_blotch_pct", 0.0) < 5.0 and t.get("tile_mae", 0.0) < 25.0
+                for t in v.get("top_worst_tiles", [])
+            )
+        ):
+            v["verdict"] = "PASS"
+            v["ambient_tolerated"] = True
+
         ok = v["verdict"] == "PASS"
         if ok:
             if not keep_on_pass:

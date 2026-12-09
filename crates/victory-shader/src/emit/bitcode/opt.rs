@@ -779,6 +779,36 @@ impl Module {
                     u32::MAX
                 }
             }
+            Op::Bin(Bin::Shl, a, b) => {
+                if let Some((32, sh)) = self.int_k(*b)
+                    && sh < 32
+                {
+                    let ua = self.u32_upper_bound(*a, depth - 1);
+                    if ua <= (u32::MAX >> sh) {
+                        ua << sh
+                    } else {
+                        u32::MAX
+                    }
+                } else {
+                    u32::MAX
+                }
+            }
+            Op::Bin(Bin::URem, _, b) => {
+                let ub = self.u32_upper_bound(*b, depth - 1);
+                if ub == 0 {
+                    u32::MAX
+                } else {
+                    ub - 1
+                }
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                let m = self.u32_upper_bound(*a, depth - 1) | self.u32_upper_bound(*b, depth - 1);
+                if m == 0 {
+                    0
+                } else {
+                    u32::MAX >> m.leading_zeros()
+                }
+            }
             Op::Bin(Bin::Add, a, b) => self
                 .u32_upper_bound(*a, depth - 1)
                 .saturating_add(self.u32_upper_bound(*b, depth - 1)),
@@ -858,8 +888,49 @@ impl Module {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
-                // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
-                // every `x` (a negative zero, a signalling NaN).
+                // Floats: constant-fold finite binary results, fold `-(-x) -> x`
+                // and `x ± 0.0 -> x` / `x * 0.0` only under `NO_SIGNED_ZEROS`.
+                let nsz = self.insts[i as usize].flags & crate::emit::bitcode::NO_SIGNED_ZEROS != 0;
+                if matches!(self.types[ty.0 as usize], TypeDef::Float) {
+                    if let (Some(ka), Some(kb)) = (self.float_k(a), self.float_k(b))
+                        && ka.is_finite()
+                        && kb.is_finite()
+                    {
+                        let r = match op {
+                            Bin::Add => Some(ka + kb),
+                            Bin::Sub => Some(ka - kb),
+                            Bin::Mul => Some(ka * kb),
+                            _ => None,
+                        };
+                        if let Some(res) = r
+                            && res.is_finite()
+                            && (res != 0.0 || nsz)
+                        {
+                            return Some(self.f32(res.to_bits()));
+                        }
+                    }
+                    if op == Bin::Sub
+                        && self.float_bits(a) == Some(0x8000_0000)
+                        && let V::Inst(bi) = b
+                        && let Op::Bin(Bin::Sub, ba, bb) = self.insts[bi as usize].op
+                        && self.float_bits(ba) == Some(0x8000_0000)
+                    {
+                        return Some(bb);
+                    }
+                    if nsz {
+                        if op == Bin::Add {
+                            if self.float_k(b) == Some(0.0) {
+                                return Some(a);
+                            }
+                            if self.float_k(a) == Some(0.0) {
+                                return Some(b);
+                            }
+                        } else if op == Bin::Sub && self.float_k(b) == Some(0.0) {
+                            return Some(a);
+                        }
+                    }
+                    return None;
+                }
                 let bits = self.int_bits(ty)?;
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
                 let all = mask(bits);
@@ -1521,18 +1592,78 @@ impl Module {
                 }
                 if name == "dx.op.binary.i32"
                     && let [op_v, a, b] = args.as_slice()
-                    && let Some((32, op_code)) = self.int_k(*op_v)
-                    && let (Some((32, ka)), Some((32, kb))) = (self.int_k(*a), self.int_k(*b))
+                    && let Some((32, op_code @ (37 | 38 | 39 | 40))) = self.int_k(*op_v)
                 {
-                    let res = match op_code {
-                        37 => Some(signed(32, ka).max(signed(32, kb)) as u32 as u64),
-                        38 => Some(signed(32, ka).min(signed(32, kb)) as u32 as u64),
-                        39 => Some((ka as u32).max(kb as u32) as u64),
-                        40 => Some((ka as u32).min(kb as u32) as u64),
-                        _ => None,
-                    };
-                    if let Some(res) = res {
+                    let (a, b) = (*a, *b);
+                    if let (Some((32, ka)), Some((32, kb))) = (self.int_k(a), self.int_k(b)) {
+                        let res = match op_code {
+                            37 => signed(32, ka).max(signed(32, kb)) as u32 as u64,
+                            38 => signed(32, ka).min(signed(32, kb)) as u32 as u64,
+                            39 => (ka as u32).max(kb as u32) as u64,
+                            40 => (ka as u32).min(kb as u32) as u64,
+                            _ => unreachable!(),
+                        };
                         return Some(self.k(ty, 32, res));
+                    }
+                    if a == b {
+                        return Some(a);
+                    }
+                    let same_op = |v: V| -> Option<(V, V)> {
+                        let V::Inst(vi) = v else { return None };
+                        let Op::Call(vf, vargs) = &self.insts[vi as usize].op else {
+                            return None;
+                        };
+                        if self.funcs[*vf as usize].name == "dx.op.binary.i32"
+                            && let [vop, va, vb] = vargs.as_slice()
+                            && self.int_k(*vop) == Some((32, op_code))
+                        {
+                            Some((*va, *vb))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((ia, ib)) = same_op(a)
+                        && (ia == b || ib == b)
+                    {
+                        return Some(a);
+                    }
+                    if let Some((ia, ib)) = same_op(b)
+                        && (ia == a || ib == a)
+                    {
+                        return Some(b);
+                    }
+                    if matches!(op_code, 39 | 40) {
+                        for (val, bound_v) in [(a, b), (b, a)] {
+                            if let Some((32, k)) = self.int_k(bound_v)
+                                && self.u32_upper_bound(val, 6) <= k as u32
+                            {
+                                return Some(if op_code == 40 { val } else { bound_v });
+                            }
+                        }
+                        for (nested, outer_k_v) in [(a, b), (b, a)] {
+                            if let Some((32, k2)) = self.int_k(outer_k_v)
+                                && let Some((ia, ib)) = same_op(nested)
+                            {
+                                for (inner_x, inner_k_v) in [(ia, ib), (ib, ia)] {
+                                    if let Some((32, k1)) = self.int_k(inner_k_v) {
+                                        let merged = if op_code == 39 {
+                                            (k1 as u32).max(k2 as u32)
+                                        } else {
+                                            (k1 as u32).min(k2 as u32)
+                                        };
+                                        let kv = self.k(ty, 32, u64::from(merged));
+                                        if let Op::Call(_, ref mut mut_args) =
+                                            self.insts[i as usize].op
+                                        {
+                                            mut_args[1] = inner_x;
+                                            mut_args[2] = kv;
+                                            *changed = true;
+                                        }
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if name == "dx.op.unaryBits.i32"

@@ -102,6 +102,7 @@ pub(crate) enum Cast {
 }
 
 /// LLVM 3.7 float fast-math option bits written on `FUNC_CODE_INST_BINOP`.
+pub(crate) const NO_SIGNED_ZEROS: u8 = 1 << 3;
 pub(crate) const ALLOW_RECIPROCAL: u8 = 1 << 4;
 
 /// Compare predicates: floats 0-15, integers 32-41.
@@ -325,19 +326,6 @@ impl Module {
         }
     }
 
-    /// Whether instruction `id` produces a finite `f32` value (integers converted
-    /// to float, or `saturate` which clamps Inf to `[0, 1]`).
-    pub fn is_finite_float_op(&self, id: u32) -> bool {
-        match &self.insts[id as usize].op {
-            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => true,
-            Op::Call(f, args) => {
-                self.funcs[*f as usize].name == "dx.op.unary.f32"
-                    && args.first().is_some_and(|&op| self.int_value(op) == Some(7))
-            }
-            _ => false,
-        }
-    }
-
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
@@ -347,6 +335,12 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// Whether `v` is the result of `And(x, 31)` (bounded to `0..=31`).
+    pub fn is_masked_31(&self, v: V) -> bool {
+        let V::Inst(id) = v else { return false };
+        matches!(self.insts[id as usize].op, Op::Bin(Bin::And, _, k) if self.int_value(k) == Some(31))
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).

@@ -4716,6 +4716,23 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// Whether [`Self::fsrc`] reads sources `j` and `k` of `inst` as one value: the
+    /// same operand with the same selection and modifiers, neither replaced by
+    /// another lane's value ([`Self::src0`]).
+    fn same_fsrc(&self, inst: &Inst, j: usize, k: usize) -> bool {
+        let Fields::Valu(v) = &inst.fields else {
+            return false;
+        };
+        let replaced = |i: usize| i == 0 && self.src0.is_some();
+        let modifiers = |i: usize| (v.abs >> i & 1, v.neg >> i & 1);
+        v.src.get(j).is_some()
+            && v.src.get(j) == v.src.get(k)
+            && !replaced(j)
+            && !replaced(k)
+            && Self::sdwa_src(inst, j) == Self::sdwa_src(inst, k)
+            && modifiers(j) == modifiers(k)
+    }
+
     fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -4762,7 +4779,22 @@ impl<'a> Lower<'a> {
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        self.binary(if max { 35 } else { 36 }, a, b)
+        let c = self.cur;
+        let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if self.is_nonzero_f32_const(a) || self.is_nonzero_f32_const(b) {
+            return r;
+        }
+        let (ia, ib) = (self.as_int(a), self.as_int(b));
+        let either = self.s.m.bin(c, Bin::Or, ia, ib);
+        let magnitude = self.s.m.i32(0x7FFF_FFFF);
+        let either = self.s.m.bin(c, Bin::And, either, magnitude);
+        let zero = self.s.m.i32(0);
+        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
+        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
+        let op = if max { Bin::And } else { Bin::Or };
+        let sign = self.s.m.bin(c, op, ia, ib);
+        let signed = self.as_float(sign);
+        self.s.m.select(c, zeros, signed, r)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -4893,10 +4925,18 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
-        self.binary(35, lo, t)
+        let median = self.binary(35, lo, t);
+        let least = self.binary(36, lo, third);
+        let nan_a = self.is_nan_f32(a);
+        let nan_b = self.is_nan_f32(b);
+        let nan_3 = self.is_nan_f32(third);
+        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
+        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
+        self.s.m.select(c, nan, least, median)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -4962,6 +5002,21 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
+    fn is_nonzero_f32_const(&self, v: V) -> bool {
+        // Require non-zero exponent so FTZ subnormals are not treated as nonzero.
+        self.s
+            .m
+            .float_bits(v)
+            .is_some_and(|bits| bits & 0x7F80_0000 != 0)
+    }
+
+    fn is_nonzero_finite_f32_const(&self, v: V) -> bool {
+        self.s.m.float_bits(v).is_some_and(|bits| {
+            let exp = bits & 0x7F80_0000;
+            exp != 0 && exp != 0x7F80_0000
+        })
+    }
+
     fn is_zero_f32_const(&self, v: V) -> bool {
         self.s
             .m
@@ -4969,11 +5024,34 @@ impl<'a> Lower<'a> {
             .is_some_and(|bits| bits & 0x7FFF_FFFF == 0)
     }
 
-    fn legacy_mul(&mut self, _inst: &Inst, a: V, b: V) -> V {
+    fn is_finite_f32(&self, v: V) -> bool {
+        if self.is_nonzero_finite_f32_const(v) || self.is_zero_f32_const(v) {
+            return true;
+        }
+        let V::Inst(id) = v else {
+            return false;
+        };
+        self.s.m.is_finite_float_op(id)
+    }
+
+    fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
+        let c = self.cur;
         if self.is_zero_f32_const(a) || self.is_zero_f32_const(b) {
             return self.s.m.f32(0);
         }
-        self.s.m.bin(self.cur, Bin::Mul, a, b)
+        if self.same_fsrc(inst, 0, 1)
+            || self.is_nonzero_finite_f32_const(a)
+            || self.is_nonzero_finite_f32_const(b)
+            || (self.is_finite_f32(a) && self.is_finite_f32(b))
+        {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let zero = self.s.m.f32(0);
+        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let either = self.s.m.bin(c, Bin::Or, az, bz);
+        self.s.m.select(c, either, zero, m)
     }
 
     // ---- lane booleans ----
@@ -9100,58 +9178,17 @@ impl<'a> Lower<'a> {
     /// by the heap slot the handle is made from, in the current block. None
     /// for root views (their bias is [`Self::root_bias`]) and constant
     /// descriptors.
-    fn propagate_block_caches(&mut self, from: usize, to: usize) {
-        let extra_handles: Vec<_> = self
-            .handles
-            .iter()
-            .filter(|(k, _)| k.0 == from)
-            .map(|(k, &v)| ((to, k.1, k.2, k.3, k.4), v))
-            .collect();
-        self.handles.extend(extra_handles);
-        let extra_hi: Vec<_> = self
-            .heap_indices
-            .iter()
-            .filter(|(k, _)| k.0 == from)
-            .map(|(k, &v)| ((to, k.1, k.2, k.3), v))
-            .collect();
-        self.heap_indices.extend(extra_hi);
-        let extra_strides: Vec<_> = self
-            .strides
-            .iter()
-            .filter(|(k, _)| k.0 == from)
-            .map(|(k, &v)| ((to, k.1, k.2), v))
-            .collect();
-        self.strides.extend(extra_strides);
-        let extra_shifts: Vec<_> = self
-            .shifts
-            .iter()
-            .filter(|(k, _)| k.0 == from)
-            .map(|(k, &v)| ((to, k.1, k.2), v))
-            .collect();
-        self.shifts.extend(extra_shifts);
-        let extra_const: Vec<_> = self
-            .constants
-            .iter()
-            .filter(|(k, _)| k.0 == from)
-            .map(|(k, &v)| ((to, k.1, k.2), v))
-            .collect();
-        self.constants.extend(extra_const);
-    }
-
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let entry = self.cur;
-                if let Some(&v) = self.shifts.get(&(entry, *load, *first)) {
+                let key = (self.cur, *load, *first);
+                if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
                 let index = self.heap_index(*load, *first, false)?;
                 let v = self.listed_shift(src, index);
-                self.shifts.insert((entry, *load, *first), v);
-                if self.cur != entry {
-                    self.shifts.insert((self.cur, *load, *first), v);
-                }
+                self.shifts.insert((self.cur, *load, *first), v);
                 return Ok(Some(v));
             }
             Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
@@ -9172,21 +9209,9 @@ impl<'a> Lower<'a> {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
-        let fast_block = self.s.m.new_block();
-        let slow_block = self.s.m.new_block();
-        let merge_block = self.s.m.new_block();
-        let entry = self.cur;
-        self.s.m.terminate(entry, Term::CondBr(in_heap, fast_block, slow_block));
-        self.s.m.terminate(fast_block, Term::Br(merge_block));
-        self.cur = slow_block;
+        // Keep select in-block rather than splitting a 3-block diamond per load; avoids CFG blowup on large compute shaders.
         let shift = self.shift_at(index);
-        let slow_end = self.cur;
-        self.s.m.terminate(slow_end, Term::Br(merge_block));
-        self.cur = merge_block;
-        self.propagate_block_caches(entry, merge_block);
-        let phi = self.s.m.phi(merge_block, self.s.t.i32);
-        self.s.m.set_phi(phi, vec![(offset, fast_block), (shift, slow_end)]);
-        phi
+        self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -9835,12 +9860,11 @@ impl<'a> Lower<'a> {
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                let nsz = super::bitcode::NO_SIGNED_ZEROS;
                 let r = match name {
-                    "v_add_f32" => self.s.m.bin_fast(c, Bin::Add, a, bb, nsz),
-                    "v_sub_f32" => self.s.m.bin_fast(c, Bin::Sub, a, bb, nsz),
-                    "v_subrev_f32" => self.s.m.bin_fast(c, Bin::Sub, bb, a, nsz),
-                    "v_mul_f32" => self.s.m.bin_fast(c, Bin::Mul, a, bb, nsz),
+                    "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
+                    "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
+                    "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
+                    "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
@@ -10015,12 +10039,27 @@ impl<'a> Lower<'a> {
                         self.as_float(x)
                     }
                 };
-                let r = self.fmad(a, bb, acc);
+                let r = match name {
+                    "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_mac_f32" => {
+                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, acc)
+                    }
+                    _ => {
+                        let m = self.legacy_mul(inst, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, acc)
+                    }
+                };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = self.fmad(a, bb, cc);
+                let m = if name == "v_mad_legacy_f32" {
+                    self.legacy_mul(inst, a, bb)
+                } else {
+                    self.s.m.bin(c, Bin::Mul, a, bb)
+                };
+                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -12581,13 +12620,7 @@ impl<'a> Lower<'a> {
                     for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                         let n = l.s.m.extract(c, d, k as u32);
                         let n = l.s.m.cast(c, Cast::UiToFp, n, l.s.t.f32);
-                        *slot = l.s.m.bin_fast(
-                            c,
-                            Bin::SDiv,
-                            *slot,
-                            n,
-                            super::bitcode::ALLOW_RECIPROCAL,
-                        );
+                        *slot = l.s.m.bin(c, Bin::SDiv, *slot, n);
                     }
                 }
                 cs

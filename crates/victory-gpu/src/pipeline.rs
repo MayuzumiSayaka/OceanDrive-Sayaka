@@ -262,14 +262,7 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" || self.translated().is_none() {
                     return None;
                 }
                 let zone = victory_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);

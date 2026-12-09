@@ -770,7 +770,6 @@ impl Read {
             if to == LAYOUT_UNORDERED_ACCESS
                 && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
                 && (r.flags & 1) == 0
-                && r.access[0] != ACCESS_NO_ACCESS
             {
                 self.twins.push((true, at, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {

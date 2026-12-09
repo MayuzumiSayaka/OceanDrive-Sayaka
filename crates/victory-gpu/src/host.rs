@@ -8947,6 +8947,8 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        // Flush any pieces queued during copyback/batch.flush/settle after the early send.
+        self.pieces_send(this_submission);
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
@@ -8983,6 +8985,10 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission);
+        }
+        // Flush any fed-heap writes queued during settle/run_deferred/object_written after the early send.
+        if crate::heapfeed::queued() {
+            crate::heapfeed::send(self, this_submission);
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the

@@ -1,3 +1,9 @@
+# Ocean Drive (MayuzumiSayaka Fork — v0.9.23 Visual & RT Fixes)
+
+> **Modified fork notice (2026-12-09, GPL-3.0-or-later):** This repository is a modified fork of [SpaYco/OceanDrive](https://oceanport.site/SpaYco/OceanDrive) based on upstream `v0.9.23` (`d5213994c6`). It keeps the `v0.9.23` 1.0x native/DLAA upscaler scaling and safe shader/host performance improvements while fixing the `v0.9.23` sky/reflection/RT corruption, moving black smudges (`NaN` artifacts), and refused compute pipelines. Ready-to-run Windows packages are published under [GitHub Releases](https://github.com/MayuzumiSayaka/OceanDrive/releases).
+
+---
+
 # Ocean Drive by SpaYco
 
 Ocean Drive is a Windows launcher and VIctory compatibility runtime for an Xbox Series title. Bring your own game files; no game files, converted assets, saves or caches are included.

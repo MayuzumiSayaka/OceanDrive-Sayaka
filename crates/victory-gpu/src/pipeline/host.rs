@@ -787,20 +787,13 @@ impl HostPipeline {
                         continue;
                     }
                     out.push((slot, params.len() as u32));
-                    let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV
-                        || (kind == D3D12_ROOT_PARAMETER_TYPE_SRV && !is_internal_srv(slot))
-                    {
-                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-                    } else {
-                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                    };
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: desc_flags,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                             },
                         },
                         ShaderVisibility: visibility,

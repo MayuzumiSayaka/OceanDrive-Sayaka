@@ -394,8 +394,8 @@ impl Twin {
     /// been bound as unordered access resources.
     pub(crate) fn asked(&self) -> (bool, bool) {
         (
-            self.asked[0].load(std::sync::atomic::Ordering::Relaxed),
-            self.asked[1].load(std::sync::atomic::Ordering::Relaxed),
+            self.asked[0].load(std::sync::atomic::Ordering::Acquire),
+            self.asked[1].load(std::sync::atomic::Ordering::Acquire),
         )
     }
 }
@@ -427,7 +427,7 @@ pub(crate) fn twin_resource<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     if let Some(t) = &twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+        t.asked[0].store(true, std::sync::atomic::Ordering::Release);
     }
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
@@ -445,7 +445,7 @@ pub(crate) fn twin_plane_resource<'a>(
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
     if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+        twin.asked[1].store(true, std::sync::atomic::Ordering::Release);
     }
     // SAFETY: as in `twin_resource`.
     twin.plane

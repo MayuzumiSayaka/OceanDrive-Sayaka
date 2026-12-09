@@ -1845,7 +1845,7 @@ impl Module {
         for b in 0..num_blocks {
             let body_len = self.blocks[b].body.len();
             let mut region_id = 0usize;
-            let mut by_key: HashMap<(usize, V, Option<V>, Option<V>, u32), Vec<Candidate>> =
+            let mut by_key: HashMap<(usize, V, Option<V>, Option<V>, bool, u32), Vec<Candidate>> =
                 HashMap::new();
             for pos in 0..body_len {
                 let id = self.blocks[b].body[pos];
@@ -1887,7 +1887,7 @@ impl Module {
                     continue;
                 }
                 by_key
-                    .entry((region_id, *handle, base, shift, f))
+                    .entry((region_id, *handle, base, shift, clamped, f))
                     .or_default()
                     .push(Candidate {
                         pos,
@@ -2828,6 +2828,9 @@ impl Module {
                     let name = funcs[*f as usize].name.as_str();
                     let short = name.strip_prefix("dx.op.").unwrap_or(name);
                     !short.starts_with("deriv")
+                        && !short.starts_with("cbufferLoad")
+                        && !short.starts_with("createHandle")
+                        && !short.starts_with("getDimensions")
                 }
                 _ => false,
             }

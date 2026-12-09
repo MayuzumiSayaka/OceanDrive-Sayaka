@@ -326,6 +326,19 @@ impl Module {
         }
     }
 
+    /// Whether instruction `id` produces a finite `f32` value (integers converted
+    /// to float, or `saturate` which clamps Inf/NaN to `[0, 1]`).
+    pub fn is_finite_float_op(&self, id: u32) -> bool {
+        match &self.insts[id as usize].op {
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => true,
+            Op::Call(f, args) => {
+                self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.first().is_some_and(|&op| self.int_value(op) == Some(7))
+            }
+            _ => false,
+        }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {

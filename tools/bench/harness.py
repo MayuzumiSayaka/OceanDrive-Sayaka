@@ -24,6 +24,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+from PIL import Image, ImageFilter
+
 # Allow importing sibling verify_frame.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_frame  # noqa: E402
@@ -165,16 +168,57 @@ def cmd_launch_session(args: argparse.Namespace) -> int:
     return 1
 
 
+def build_static_mask(frame_paths: list[Path], out_mask: Path, diff_thresh: float = 16.0) -> float:
+    """Builds a grayscale motion mask (255=static compare, 0=moving region excluded)."""
+    arrays = [verify_frame.load_rgb(p) for p in frame_paths]
+    ref = arrays[0]
+    moving = np.zeros(ref.shape[:2], dtype=bool)
+    for other in arrays[1:]:
+        max_diff = np.abs(other - ref).max(axis=2)
+        moving |= max_diff > diff_thresh
+    # Erode 1px denoiser speckles before dilating real motion clusters by 10px radius
+    moving_u8 = np.where(moving, 255, 0).astype(np.uint8)
+    dilated = (
+        Image.fromarray(moving_u8, mode="L")
+        .filter(ImageFilter.MinFilter(3))
+        .filter(ImageFilter.MaxFilter(21))
+    )
+    mask_arr = 255 - np.asarray(dilated, dtype=np.uint8)
+    Image.fromarray(mask_arr, mode="L").save(out_mask)
+    kept_pct = float((mask_arr > 0).mean() * 100.0)
+    return kept_pct
+
+
 def cmd_capture_golden(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     golden_png = out_dir / "golden.png"
+    idle1_png = out_dir / "golden_idle1.png"
+    idle2_png = out_dir / "golden_idle2.png"
+    static_mask_png = out_dir / "static_mask.png"
     pipelines_txt = out_dir / "used_pipelines.txt"
     baseline_json = out_dir / "baseline.json"
 
     print(f"Capturing golden frame -> {golden_png}")
     cap = api_call(args.port, "POST", "/capture", {"path": str(golden_png)})
     print(f"  Captured frame {cap['frame']} ({cap['width']}x{cap['height']})")
+
+    api_call(args.port, "POST", "/capture", {"path": str(idle1_png)})
+    time.sleep(1.5)
+    api_call(args.port, "POST", "/capture", {"path": str(idle2_png)})
+    kept_pct = build_static_mask([golden_png, idle1_png, idle2_png], static_mask_png)
+    self_chk = verify_frame.verify_frames(
+        golden_path=golden_png,
+        candidate_path=idle2_png,
+        mask_path=static_mask_png,
+        ignore_hud=True,
+    )
+    idle1_png.unlink(missing_ok=True)
+    idle2_png.unlink(missing_ok=True)
+    print(
+        f"  Static mask saved ({kept_pct:.2f}% pixels kept); self-check={self_chk['verdict']} "
+        f"(PSNR={self_chk['global']['psnr_db']} dB, failing_tiles={self_chk['failing_tile_count']})"
+    )
 
     print(f"Dumping used pipelines -> {pipelines_txt}")
     dump = api_call(args.port, "POST", "/dump-pipelines", {"path": str(pipelines_txt)})
@@ -265,6 +309,8 @@ def cmd_test_shader(args: argparse.Namespace) -> int:
     hlsl_path = Path(args.hlsl).resolve()
     golden_dir = Path(args.golden).resolve()
     golden_png = golden_dir / "golden.png"
+    default_mask = golden_dir / "static_mask.png"
+    mask_path = args.mask.resolve() if args.mask else (default_mask if default_mask.is_file() else None)
     baseline_json = golden_dir / "baseline.json"
     work_dir = Path(args.work_dir)
     shader_hash, stage, _ = parse_hlsl_identity(hlsl_path)
@@ -290,6 +336,7 @@ def cmd_test_shader(args: argparse.Namespace) -> int:
         golden_path=golden_png,
         candidate_path=cand_png,
         diff_out=diff_png,
+        mask_path=mask_path,
         ignore_hud=args.ignore_hud,
     )
     print(
@@ -359,6 +406,8 @@ def cmd_test_batch(args: argparse.Namespace) -> int:
     files = [Path(f).resolve() for f in args.hlsl]
     golden_dir = Path(args.golden).resolve()
     golden_png = golden_dir / "golden.png"
+    default_mask = golden_dir / "static_mask.png"
+    mask_path = args.mask.resolve() if args.mask else (default_mask if default_mask.is_file() else None)
     work_dir = Path(args.work_dir)
     dxc = Path(args.dxc)
 
@@ -372,10 +421,16 @@ def cmd_test_batch(args: argparse.Namespace) -> int:
             golden_path=golden_png,
             candidate_path=cand_png,
             diff_out=diff_png,
+            mask_path=mask_path,
             ignore_hud=args.ignore_hud,
+        )
+        print(
+            f"    Verify: {v['verdict']} (PSNR={v['global']['psnr_db']} dB, "
+            f"MAE={v['global']['mae']}, failing_tiles={v['failing_tile_count']})"
         )
         ok = v["verdict"] == "PASS"
         if not ok:
+            print(f"    Reasons: {v['reasons']}")
             revert_and_reload(args.port, backups)
         return ok
 
@@ -469,6 +524,7 @@ def main() -> int:
     p_test.add_argument("--warmup", type=int, default=30)
     p_test.add_argument("--clean", type=int, default=120)
     p_test.add_argument("--card", type=int, default=60)
+    p_test.add_argument("--mask", type=Path, default=None)
     p_test.add_argument("--ignore-hud", action="store_true")
     p_test.add_argument("--auto-revert-on-regress", action="store_true")
     p_test.set_defaults(func=cmd_test_shader)
@@ -476,6 +532,7 @@ def main() -> int:
     p_batch = sub.add_parser("test-batch", help="Test a batch of HLSL shaders with optional live bisect")
     p_batch.add_argument("hlsl", nargs="+", type=Path)
     p_batch.add_argument("--golden", required=True, type=Path)
+    p_batch.add_argument("--mask", type=Path, default=None)
     p_batch.add_argument("--ignore-hud", action="store_true")
     p_batch.add_argument("--bisect", action="store_true")
     p_batch.set_defaults(func=cmd_test_batch)

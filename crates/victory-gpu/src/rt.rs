@@ -606,6 +606,70 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
 
 // ---- counts ----
 
+struct TransientReturn {
+    resource: Option<ID3D12Resource>,
+    capacity: u64,
+    in_uav: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for TransientReturn {
+    fn drop(&mut self) {
+        if let Some(res) = self.resource.take() {
+            let mut pool = TRANSIENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < 16 {
+                pool.push((res, self.capacity, self.in_uav.load(Ordering::Relaxed)));
+            }
+        }
+    }
+}
+
+static TRANSIENT_POOL: Mutex<Vec<(ID3D12Resource, u64, bool)>> = Mutex::new(Vec::new());
+
+fn take_transient(
+    l: &HostList,
+    size: u64,
+    what: &'static str,
+) -> Option<(ID3D12Resource, Arc<std::sync::atomic::AtomicBool>)> {
+    let need = size.max(256).next_multiple_of(256);
+    let max_cap = need.saturating_mul(4).max(256 * 1024);
+    let hit = {
+        let mut pool = TRANSIENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, cap, _))| *cap >= need && *cap <= max_cap)
+            .min_by_key(|(_, (_, cap, _))| *cap)
+            .map(|(idx, _)| idx);
+        idx.map(|i| pool.swap_remove(i))
+    };
+    let (res, cap) = match hit {
+        Some((res, cap, in_uav)) => {
+            if !in_uav {
+                // SAFETY: an open list; pooled resource ended in NON_PIXEL_SHADER_RESOURCE.
+                unsafe {
+                    l.list.ResourceBarrier(&[transition(
+                        &res,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+            }
+            (res, cap)
+        }
+        None => {
+            let res = buffer(need, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
+            (res, need)
+        }
+    };
+    let uav_state = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    l.hold(Box::new(TransientReturn {
+        resource: Some(res.clone()),
+        capacity: cap,
+        in_uav: uav_state.clone(),
+    }));
+    Some((res, uav_state))
+}
+
 static TIER: AtomicU64 = AtomicU64::new(0);
 
 const C_BUILDS: usize = 0;
@@ -2894,9 +2958,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         })
         .sum();
     let mut passes = false;
-    let mut written: Vec<ID3D12Resource> = Vec::new();
+    let mut written: Vec<(ID3D12Resource, Arc<std::sync::atomic::AtomicBool>)> = Vec::new();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some((out, out_uav)) = take_transient(l, decoded, "ray tracing decoded inputs")
     {
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
@@ -2939,7 +3003,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
         }
         passes = true;
-        written.push(out);
+        written.push((out, out_uav));
     } else if decoded > 0 {
         // No buffer: the structures with packed indices or quantised positions get none.
         jobs.retain(|j| {
@@ -2968,7 +3032,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
+        let Some((out, out_uav)) = take_transient(l, u64::from(job.count) * 64, "ray tracing instances")
         else {
             continue;
         };
@@ -3029,18 +3093,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
         tables.push((k, out.clone(), holds.clone(), ranges.clone()));
-        written.push(out);
+        written.push((out, out_uav));
     }
     if !written.is_empty() {
-        let mut barriers = vec![uav_barrier()];
-        barriers.extend(written.iter().map(|w| {
-            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        }));
-        // SAFETY: an open list, live buffers in unordered access.
+        let barriers: Vec<_> = written
+            .iter()
+            .map(|(w, uav)| {
+                uav.store(false, Ordering::Relaxed);
+                transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            })
+            .collect();
+        // SAFETY: an open list, live buffers in unordered access; the transition
+        // flushes their writes before the builds / copies read them.
         unsafe { l.list.ResourceBarrier(&barriers) };
-        for w in &written {
-            l.keep(w);
-        }
     }
     // The builds.
     let mut descs = Vec::new();
@@ -3293,7 +3358,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some((scratch, _)) = take_transient(l, scratch_len, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -3343,9 +3408,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
-    if let Some(scratch) = &scratch {
-        l.keep(scratch);
-    }
     drop(jobs);
     passes
 }
@@ -3381,15 +3443,18 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
+        // SAFETY: an open list; `record_jobs` already ran `uav_barrier()` after the
+        // builds, and transitioning `post` to COPY_SOURCE synchronizes it.
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            l.list.ResourceBarrier(&[transition(
+                &post.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
         }
         l.keep(&post.resource);
     }
+    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3429,11 +3494,14 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            copied = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if copied {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads

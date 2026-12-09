@@ -1720,8 +1720,9 @@ pub(crate) struct HostList {
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
-    /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// first clamp (and left in unordered access unless diagnostics read it
+    /// back at close).
+    card_budget: OnceLock<Option<(ID3D12Resource, std::sync::atomic::AtomicBool)>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -2205,7 +2206,7 @@ fn record_twin_copy(
             SubresourceIndex: index,
         },
     };
-    let Some(through) = &twin.through else {
+    let Some((through, rows)) = &twin.through else {
         // SAFETY: an open list and two live textures of one shape.
         unsafe {
             if whole {
@@ -2224,28 +2225,11 @@ fn record_twin_copy(
         return;
     };
     // A stencil plane and its twin: each mip and slice of the plane goes
-    // into the buffer, laid out as the host lays the plane out for copies,
-    // and from the buffer into the other texture, whole subresources both
-    // times. In the depth texture the stencil plane's subresources follow
+    // into the buffer, laid out as the host laid the plane out at twin
+    // creation, and from the buffer into the other texture, whole subresources
+    // both times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
-    // SAFETY: a live texture.
-    let of = unsafe { depth.GetDesc() };
-    let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
-    // SAFETY: a plain query writing `planes` footprints.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &of,
-            planes,
-            planes,
-            0,
-            Some(rows.as_mut_ptr()),
-            None,
-            None,
-            None,
-        );
-    }
+    let planes = rows.len() as u32;
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
     let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
@@ -10465,51 +10449,57 @@ impl HostList {
                 Some((b, d as usize))
             })
             .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let card = self
+            .card_budget
+            .get_or_init(|| self.make_card_budget().map(|b| (b, std::sync::atomic::AtomicBool::new(false))))
+            .as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
-            // SAFETY: the list's own mapped words, written before it runs.
-            // The words after the budget hold what the clamp noted about the
-            // list's last run (mesh dispatches: the largest group count
-            // asked for, the groups asked in all; with the card's copy, as
-            // the list's end copied them here): taken, then zeroed.
-            deferred.copies.push(Step::Host(Box::new(move || unsafe {
-                let words = at as *mut u32;
-                let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
-                MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
-                MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
-                // Word 0: the budget the last run spent (with the card's
-                // copy, as the list's end copied it here).
-                let spent = u64::from(words.read_volatile());
-                BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
-                if spent >= 1 << 27 {
-                    BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
-                }
-                for (k, note) in CLAMP_NOTES.iter().enumerate() {
-                    note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
-                }
-                // Words 7 and 8: the check of records executed as made
-                // (`crate::indirect::record_check`).
-                #[cfg(feature = "diagnostics")]
-                {
-                    let asked = &crate::indirect::EXEMPT_ASKED;
-                    asked[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
-                    asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
-                    asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
-                }
-                for k in 0..10 {
-                    words.add(k).write_volatile(0);
-                }
-            })));
+            let track_budget = cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG);
+            if track_budget || card.is_none() {
+                let at = *data;
+                // SAFETY: the list's own mapped words, written before it runs.
+                // The words after the budget hold what the clamp noted about the
+                // list's last run (mesh dispatches: the largest group count
+                // asked for, the groups asked in all; with the card's copy, as
+                // the list's end copied them here): taken, then zeroed.
+                deferred.copies.push(Step::Host(Box::new(move || unsafe {
+                    let words = at as *mut u32;
+                    let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
+                    MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
+                    MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
+                    // Word 0: the budget the last run spent (with the card's
+                    // copy, as the list's end copied it here).
+                    let spent = u64::from(words.read_volatile());
+                    BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
+                    if spent >= 1 << 27 {
+                        BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    for (k, note) in CLAMP_NOTES.iter().enumerate() {
+                        note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
+                    }
+                    // Words 7 and 8: the check of records executed as made
+                    // (`crate::indirect::record_check`).
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let asked = &crate::indirect::EXEMPT_ASKED;
+                        asked[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
+                        asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
+                        asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
+                    }
+                    for k in 0..10 {
+                        words.add(k).write_volatile(0);
+                    }
+                })));
+            }
             drop(deferred);
-            if let Some(card) = card {
-                self.zero_card_budget(card);
+            if let Some((card, in_uav)) = card {
+                self.zero_card_budget(card, in_uav);
             }
         }
         // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(unsafe { card.map_or(buffer, |(c, _)| c).GetGPUVirtualAddress() })
     }
 
     /// The budget's words in the card's own memory, if the list can zero
@@ -10524,9 +10514,10 @@ impl HostList {
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
-    /// copy of the budget: common, written as a copy, then left for
-    /// unordered access until the list closes ([`HostList::card_budget_out`]).
-    fn zero_card_budget(&self, card: &ID3D12Resource) {
+    /// copy of the budget, transitioning from `in_uav` (`UNORDERED_ACCESS`
+    /// when left open by a prior recording, else `COMMON`) to `COPY_DEST`,
+    /// writing zeros, and transitioning back to `UNORDERED_ACCESS`.
+    fn zero_card_budget(&self, card: &ID3D12Resource, in_uav: &std::sync::atomic::AtomicBool) {
         let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
@@ -10536,14 +10527,16 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        let before = if in_uav.swap(true, Ordering::Relaxed) {
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        // SAFETY: an open list; `card` starts in `before` and stays in
+        // `UNORDERED_ACCESS` afterwards.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
+            self.list
+                .ResourceBarrier(&[transition(card, before, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -10553,18 +10546,25 @@ impl HostList {
         }
     }
 
-    /// Before the list closes, if this recording charged the card's copy
-    /// of the budget: its notes on mesh records go to the mapped words
-    /// (read at the next submission), and it goes back to common.
+    /// Before the list closes, if telemetry is active and this recording
+    /// charged the card's copy of the budget: copies its notes to mapped
+    /// words and returns `card` to common; otherwise leaves `card` in
+    /// unordered access for reuse.
     fn card_budget_out(&self) {
+        if !(cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG)) {
+            return;
+        }
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(Some((card, in_uav))), Some(Some((mapped, _)))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
         };
+        if !in_uav.swap(false, Ordering::Relaxed) {
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {

@@ -74,6 +74,9 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(victory_shader::emit::host_uses_wave32())]);
+        if victory_shader::emit::host_is_amd() {
+            hash.update(b"HOST_IS_AMD=1\0");
+        }
         // AMD-specific translation modes: keyed only when active so non-AMD caches stay unchanged.
         if let Some(value) = victory_shader::emit::no_live_quads_key() {
             hash.update(b"VICTORY_NO_LIVE_QUADS=");

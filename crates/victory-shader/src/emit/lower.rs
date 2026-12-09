@@ -15,7 +15,7 @@ use super::shader::{Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
-use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Exit, Inst, M0, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
@@ -762,9 +762,9 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
-    /// Whether this shader explicitly classifies NaN/Inf (`v_cmp*_class_f32/f16`),
+    /// Values whose backward SSA slice feeds `v_cmp*_class_f32/f16`,
     /// requiring exact `0 * anything = 0` legacy multiplication semantics.
-    has_class_check: bool,
+    class_check_values: HashSet<Value>,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -2261,7 +2261,7 @@ pub fn set_host_amd(on: bool) {
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
-pub(super) fn host_is_amd() -> bool {
+pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -2958,18 +2958,19 @@ impl<'a> Lower<'a> {
                                 if !own_barriers {
                                     s.lds_dwords += 2 * group.div_ceil(64);
                                 }
-                                // by hash: a dword for each lane read of the block that has
-                                // the most, per console wave
-                                if super::by_hash::current_lowering().batch && group > 32 {
+                                // Batch consecutive lane reads of the same lane in a block into
+                                // one pair of barriers when group memory permits.
+                                if !own_barriers && !LOCAL_WAVES.get() && group > 32 {
                                     let most = p
                                         .blocks
                                         .iter()
                                         .map(|blk| blk.insts.iter().filter(|i| i.name() == "v_readlane_b32").count())
                                         .max()
                                         .unwrap_or(0) as u32;
-                                    if most > 1 {
+                                    let needed = most.saturating_mul(group.div_ceil(64));
+                                    if most > 1 && s.lds_dwords + needed <= 8192 {
                                         batch_slots = Some((s.lds_dwords, most));
-                                        s.lds_dwords += most * group.div_ceil(64);
+                                        s.lds_dwords += needed;
                                     }
                                 }
                             }
@@ -3057,12 +3058,66 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
-        let has_class_check = insts().any(|i| {
-            matches!(
-                i.name(),
-                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
-            )
-        });
+        let mut class_check_values = HashSet::new();
+        let class_seeds: Vec<&Inst> = insts()
+            .filter(|i| {
+                matches!(
+                    i.name(),
+                    "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+                )
+            })
+            .collect();
+        if !class_seeds.is_empty() {
+            let mut def_inst: HashMap<Value, &Inst> = HashMap::new();
+            let mut def_phi: HashMap<Value, &crate::ir::Phi> = HashMap::new();
+            let mut lds_writes: Vec<&Inst> = Vec::new();
+            for b in &p.blocks {
+                for phi in &b.phis {
+                    def_phi.insert(phi.value, phi);
+                }
+                for inst in &b.insts {
+                    for &(_, w) in &inst.writes {
+                        def_inst.insert(w, inst);
+                    }
+                    if inst.name().starts_with("ds_write") {
+                        lds_writes.push(inst);
+                    }
+                }
+            }
+            let is_data_reg = |r: Reg| {
+                !matches!(r, Reg::Scc | Reg::S(M0) | Reg::S(EXEC)) && r != Reg::S(EXEC + 1)
+            };
+            let mut work = Vec::new();
+            let push_inst_reads = |inst: &Inst, out: &mut HashSet<Value>, work: &mut Vec<Value>| {
+                let ops = crate::ir::operand_reads(p, inst);
+                for &(r, v) in &inst.reads {
+                    if is_data_reg(r) && ops.contains(&r) && out.insert(v) {
+                        work.push(v);
+                    }
+                }
+            };
+            for inst in class_seeds {
+                push_inst_reads(inst, &mut class_check_values, &mut work);
+            }
+            let mut seeded_lds = false;
+            while let Some(v) = work.pop() {
+                if let Some(inst) = def_inst.get(&v) {
+                    if inst.name().starts_with("ds_read") && !seeded_lds {
+                        seeded_lds = true;
+                        for w in &lds_writes {
+                            push_inst_reads(w, &mut class_check_values, &mut work);
+                        }
+                    }
+                    push_inst_reads(inst, &mut class_check_values, &mut work);
+                } else if let Some(phi) = def_phi.get(&v) {
+                    for &arg in &phi.args {
+                        if class_check_values.insert(arg) {
+                            work.push(arg);
+                        }
+                    }
+                }
+            }
+        }
         Lower {
             s,
             x,
@@ -3197,7 +3252,7 @@ impl<'a> Lower<'a> {
             round16: &shared.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
-            has_class_check,
+            class_check_values,
         }
     }
 
@@ -5362,8 +5417,12 @@ impl<'a> Lower<'a> {
         if self.is_zero_f32_const(a) || self.is_zero_f32_const(b) {
             return self.s.m.f32(0);
         }
+        let class_checked = inst
+            .writes
+            .iter()
+            .any(|&(_, v)| self.class_check_values.contains(&v));
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
-            && !self.has_class_check
+            && !class_checked
             && !self.s.m.may_be_non_finite(a, 3)
             && !self.s.m.may_be_non_finite(b, 3);
         legacy_product(&mut self.s.m, c, a, b, fast)
@@ -9039,7 +9098,7 @@ impl<'a> Lower<'a> {
         src: &Source,
         props: (u32, u32),
     ) -> Result<V, Why> {
-        if let Source::Loaded { load, first } = src {
+        if host_is_amd() && let Source::Loaded { load, first } = src {
             let index = self.heap_index(*load, *first, false)?;
             let index = self.listed(src, index, false, props);
             return Ok(self.s.heap_handle(self.cur, index, false, true, props));

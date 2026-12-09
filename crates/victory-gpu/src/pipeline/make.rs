@@ -30,7 +30,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,8 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// Live dev-bench hot-reload override (`null` in normal gameplay).
+    reloaded: AtomicPtr<HostPipeline>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -74,6 +76,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            reloaded: AtomicPtr::new(std::ptr::null_mut()),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -92,6 +95,7 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            reloaded: AtomicPtr::new(std::ptr::null_mut()),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -334,9 +338,29 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Non-zero once any live dev-bench shader reload has occurred.
+static RELOAD_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+struct PendingSwap {
+    pending: Arc<Pending>,
+    host: *mut HostPipeline,
+}
+
+// SAFETY: `HostPipeline` is `Send + Sync` (D3D12 PSO/root signature are free-threaded).
+unsafe impl Send for PendingSwap {}
+
+static PENDING_SWAPS: Mutex<Vec<PendingSwap>> = Mutex::new(Vec::new());
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if RELOAD_EPOCH.load(Ordering::Relaxed) != 0 {
+        let ptr = p.reloaded.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was leaked via `Box::into_raw` during dev-bench reload and stays valid for `'static`.
+            return Some(unsafe { &*ptr });
+        }
+    }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -939,14 +963,289 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
+/// Controls how historical and newly-created pipelines are pre-queued on boot
+/// (`VICTORY_PREWARM_MODE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrewarmMode {
+    /// Default: queue every listed pipeline and every title-created pipeline.
+    Full,
+    /// `off` / `lazy`: skip pre-queuing; compile pipelines on demand at first draw/dispatch.
+    Lazy,
+    /// `file:<path>`: pre-queue only pipelines whose 32-char key or 16-char shader hash
+    /// appears in `<path>`.
+    File {
+        path: std::path::PathBuf,
+        keys: HashSet<String>,
+        shaders: HashSet<String>,
+    },
+}
+
+impl PrewarmMode {
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Full;
+        };
+        let lower = raw.to_ascii_lowercase();
+        match lower.as_str() {
+            "full" | "all" | "1" | "on" => Self::Full,
+            "off" | "lazy" | "none" | "0" => Self::Lazy,
+            _ => {
+                if let Some(path_str) = raw
+                    .strip_prefix("file:")
+                    .or_else(|| raw.strip_prefix("FILE:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let path = std::path::PathBuf::from(path_str);
+                    let (keys, shaders) = match std::fs::read_to_string(&path) {
+                        Ok(text) => parse_prewarm_filter(&text),
+                        Err(e) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                error = %e,
+                                "VICTORY_PREWARM_MODE: failed to read filter file, falling back to lazy"
+                            );
+                            return Self::Lazy;
+                        }
+                    };
+                    Self::File { path, keys, shaders }
+                } else {
+                    tracing::warn!(
+                        value = raw,
+                        "VICTORY_PREWARM_MODE: unknown value (expected full, off, lazy, or file:<path>); using full"
+                    );
+                    Self::Full
+                }
+            }
+        }
+    }
+
+    fn matches_listed(&self, key: &str, shaders: &[(&'static str, String)]) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Lazy => false,
+            Self::File { keys, shaders: allowed_shaders, .. } => {
+                keys.contains(key)
+                    || shaders.iter().any(|(_, hash)| allowed_shaders.contains(hash.as_str()))
+            }
+        }
+    }
+
+    fn matches_pending(&self, p: &Pending) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Lazy => false,
+            Self::File { keys, shaders: allowed_shaders, .. } => {
+                keys.contains(&p.key)
+                    || p.shaders.iter().any(|s| allowed_shaders.contains(&s.hash))
+            }
+        }
+    }
+}
+
+/// Parses a prewarm filter file: one entry per line (`#` comments and blank lines ignored).
+/// 32-hex-char tokens are treated as pipeline keys; 16-hex-char tokens as shader hashes.
+fn parse_prewarm_filter(text: &str) -> (HashSet<String>, HashSet<String>) {
+    let mut keys = HashSet::new();
+    let mut shaders = HashSet::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let token = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        if token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            keys.insert(token);
+        } else if token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            shaders.insert(token);
+        }
+    }
+    (keys, shaders)
+}
+
+fn prewarm_mode() -> &'static PrewarmMode {
+    static MODE: OnceLock<PrewarmMode> = OnceLock::new();
+    MODE.get_or_init(|| {
+        let mode = PrewarmMode::parse(std::env::var("VICTORY_PREWARM_MODE").ok().as_deref());
+        match &mode {
+            PrewarmMode::Full => {}
+            PrewarmMode::Lazy => {
+                tracing::info!("pipelines: VICTORY_PREWARM_MODE=lazy (skipping historical & creation prewarm)");
+            }
+            PrewarmMode::File { path, keys, shaders } => {
+                tracing::info!(
+                    path = %path.display(),
+                    keys = keys.len(),
+                    shaders = shaders.len(),
+                    "pipelines: VICTORY_PREWARM_MODE=file (scene-only prewarm)"
+                );
+            }
+        }
+        mode
+    })
+}
+
+/// Returns the sorted list of pipeline keys actually requested by at least one draw/dispatch
+/// in this session.
+pub(crate) fn used_pipeline_keys() -> Vec<String> {
+    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut keys: Vec<String> = shared
+        .as_ref()
+        .map(|map| {
+            map.values()
+                .filter(|p| p.asked.load(Ordering::Relaxed) != u64::MAX)
+                .map(|p| p.key.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Writes all used pipeline keys to `path`, one per line.
+pub(crate) fn dump_used_pipelines(path: &std::path::Path) -> Result<usize, String> {
+    let keys = used_pipeline_keys();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut body = String::with_capacity(keys.len() * 34 + 64);
+    body.push_str("# OceanDrive used pipeline keys (for VICTORY_PREWARM_MODE=file:<path>)\n");
+    for k in &keys {
+        body.push_str(k);
+        body.push('\n');
+    }
+    std::fs::write(path, body).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(keys.len())
+}
+
+/// Result of rebuilding live PSOs for reloaded shaders.
+pub(crate) struct ReloadReport {
+    pub(crate) rebuilt_psos: usize,
+    pub(crate) errors: Vec<String>,
+}
+
+/// Re-translates all live shaders in `targets` and rebuilds every already-made
+/// `Pending` PSO that references them, staging the new `HostPipeline`s for
+/// atomic swap at the next frame boundary ([`apply_pending_reloads`]).
+pub(crate) fn reload_shaders(targets: &[(String, &'static str)]) -> ReloadReport {
+    if targets.is_empty() {
+        return ReloadReport { rebuilt_psos: 0, errors: Vec::new() };
+    }
+    let target_set: HashSet<(&str, &str)> = targets.iter().map(|(h, s)| (h.as_str(), *s)).collect();
+    let affected_psos: Vec<Arc<Pending>> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        shared
+            .as_ref()
+            .map(|map| {
+                map.values()
+                    .filter(|p| {
+                        (p.made.get().is_some() || !p.reloaded.load(Ordering::Relaxed).is_null())
+                            && p.shaders.iter().any(|s| target_set.contains(&(s.hash.as_str(), s.stage)))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let mut errors = Vec::new();
+    let mut reloaded_shaders: HashSet<(String, &'static str)> = HashSet::new();
+    for p in &affected_psos {
+        for s in &p.shaders {
+            let key = (s.hash.clone(), s.stage);
+            if target_set.contains(&(s.hash.as_str(), s.stage)) && reloaded_shaders.insert(key) {
+                if let Err(e) = s.reload_translation() {
+                    errors.push(e);
+                }
+            }
+        }
+    }
+
+    let mut swaps = Vec::new();
+    for p in affected_psos {
+        let quad = p.base.is_some();
+        match HostPipeline::new(&p.shaders, p.graphics_state(), quad) {
+            Some(hp) => {
+                swaps.push(PendingSwap {
+                    pending: p,
+                    host: Box::into_raw(Box::new(hp)),
+                });
+            }
+            None => {
+                errors.push(format!("failed to rebuild PSO {}", p.key));
+            }
+        }
+    }
+
+    let rebuilt_psos = swaps.len();
+    if !swaps.is_empty() {
+        let mut pending = PENDING_SWAPS.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend(swaps);
+    }
+    ReloadReport { rebuilt_psos, errors }
+}
+
+/// Applies any staged PSO reloads at a frame boundary.
+pub(crate) fn apply_pending_reloads() -> usize {
+    let swaps = {
+        let mut pending = PENDING_SWAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return 0;
+        }
+        std::mem::take(&mut *pending)
+    };
+    let count = swaps.len();
+    for swap in swaps {
+        swap.pending.reloaded.store(swap.host, Ordering::Release);
+    }
+    RELOAD_EPOCH.fetch_add(1, Ordering::Release);
+    count
+}
+
+/// If `VICTORY_RECORD_USED_PIPELINES=<path>` is set, periodically dumps used pipeline keys.
+fn maybe_start_recorder() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let Some(path) = std::env::var_os("VICTORY_RECORD_USED_PIPELINES").map(std::path::PathBuf::from) else {
+            return;
+        };
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        tracing::info!(path = %path.display(), "pipelines: recording used pipeline keys");
+        let _ = std::thread::Builder::new()
+            .name("victory-pipelines-record".into())
+            .spawn(move || {
+                let mut last_count = 0usize;
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let keys = used_pipeline_keys();
+                    if keys.len() != last_count && !keys.is_empty() {
+                        if let Ok(n) = dump_used_pipelines(&path) {
+                            last_count = n;
+                        }
+                    }
+                }
+            });
+    });
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    LISTED.call_once(|| {
+        maybe_start_recorder();
+        listed();
+    });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if prewarm_mode().matches_pending(&p) {
+        queue(&p);
+    }
     p
 }
 
@@ -967,9 +1266,16 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
 fn listed() {
+    let mode = prewarm_mode();
+    if matches!(mode, PrewarmMode::Lazy) {
+        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        HOLD.store(false, Ordering::Relaxed);
+        return;
+    }
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("victory-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
+        let mode = prewarm_mode();
         let list = super::created::list();
         let containers = super::created::containers();
         let with_variant = super::created::quads();
@@ -978,8 +1284,13 @@ fn listed() {
             .filter(|listed| with_variant.contains(&listed.key()))
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut queued, mut variants, mut without_shader, mut filtered_out] = [0u64; 4];
         for listed in &list {
+            let listed_key = listed.key();
+            if !mode.matches_listed(&listed_key, &listed.shaders) {
+                filtered_out += 1;
+                continue;
+            }
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1002,6 +1313,7 @@ fn listed() {
         tracing::info!(
             listed = list.len(),
             queued,
+            filtered_out,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
@@ -1395,7 +1707,7 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
-    use super::should_wait_sync;
+    use super::{PrewarmMode, parse_prewarm_filter, should_wait_sync};
 
     #[test]
     fn async_geometry_skips_sync_wait_unless_forced() {
@@ -1407,5 +1719,30 @@ mod tests {
     fn non_async_passes_including_no_depth_and_lasting_wait_sync() {
         assert!(should_wait_sync(false, false));
         assert!(should_wait_sync(false, true));
+    }
+
+    #[test]
+    fn prewarm_mode_parses_defaults_and_lazy() {
+        assert_eq!(PrewarmMode::parse(None), PrewarmMode::Full);
+        assert_eq!(PrewarmMode::parse(Some("")), PrewarmMode::Full);
+        assert_eq!(PrewarmMode::parse(Some("full")), PrewarmMode::Full);
+        assert_eq!(PrewarmMode::parse(Some("off")), PrewarmMode::Lazy);
+        assert_eq!(PrewarmMode::parse(Some("lazy")), PrewarmMode::Lazy);
+        assert_eq!(PrewarmMode::parse(Some("0")), PrewarmMode::Lazy);
+    }
+
+    #[test]
+    fn prewarm_filter_parses_keys_and_shader_hashes() {
+        let text = "\
+# comment line
+0123456789abcdef0123456789abcdef
+ABCDEF0123456789 # inline comment
+not-a-hash
+";
+        let (keys, shaders) = parse_prewarm_filter(text);
+        assert!(keys.contains("0123456789abcdef0123456789abcdef"));
+        assert_eq!(keys.len(), 1);
+        assert!(shaders.contains("abcdef0123456789"));
+        assert_eq!(shaders.len(), 1);
     }
 }

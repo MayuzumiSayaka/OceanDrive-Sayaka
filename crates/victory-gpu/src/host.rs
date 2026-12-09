@@ -12193,6 +12193,8 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::devbench::init();
+        crate::devbench::on_present(crate::queue::presented(), crate::list::last_draws());
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;

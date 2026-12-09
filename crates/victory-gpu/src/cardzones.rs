@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -102,11 +102,20 @@ use windows::core::Interface;
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
+/// Dynamic override for `times()`, used only by `devbench` windowed profiling.
+static DYNAMIC_TIMES: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables dynamic `CardTimes` collection (dev-bench only).
+pub(crate) fn set_dynamic_times(on: bool) {
+    DYNAMIC_TIMES.store(on, Ordering::Relaxed);
+}
+
 /// Whether the card's time is summed by what ran (`VICTORY_CARD_TIMES`
-/// set and not 0).
+/// set and not 0, or dynamically enabled by dev-bench).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+        || DYNAMIC_TIMES.load(Ordering::Relaxed)
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -934,6 +943,133 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// Structured timing for one pass/zone in a dev-bench `cardzones` snapshot.
+#[derive(Debug, Clone)]
+pub(crate) struct CardPassTiming {
+    pub(crate) name: String,
+    pub(crate) hash: String,
+    pub(crate) stage: String,
+    pub(crate) ms: f64,
+    pub(crate) stretches: f64,
+    pub(crate) max_ms: f64,
+}
+
+/// Structured GPU breakdown for dev-bench `POST /measure`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CardSnapshot {
+    pub(crate) frames: u64,
+    pub(crate) graphics_queue_ms: f64,
+    pub(crate) compute_queue_ms: f64,
+    pub(crate) between_lists_ms: f64,
+    pub(crate) rt_builds_ms: f64,
+    pub(crate) depth_twins_ms: f64,
+    pub(crate) top_passes: Vec<CardPassTiming>,
+    pub(crate) top_pixels: Vec<(String, f64)>,
+}
+
+/// Clears accumulated `CardTimes` counters to start a fresh measurement window.
+pub(crate) fn reset_window() {
+    FRAMES.store(0, Ordering::Relaxed);
+    FULL.store(0, Ordering::Relaxed);
+    for queue in 0..2 {
+        let _ = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        spans.spans.clear();
+        spans.reach = 0;
+        let _ = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+/// Extracts a `(stage, hash)` pair from a cardzones pass name when present.
+fn extract_stage_hash(name: &str) -> (String, String) {
+    // Matches "... [pixel 0123456789abcdef]" or "... pixel 0123456789abcdef"
+    let stages = ["pixel", "compute", "vertex", "mesh"];
+    let mut found = (String::new(), String::new());
+    let cleaned = name.replace(['[', ']', '(', ')'], " ");
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if stages.contains(&pair[0])
+            && pair[1].len() == 16
+            && pair[1].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            found = (pair[0].to_owned(), pair[1].to_ascii_lowercase());
+        }
+    }
+    found
+}
+
+/// Drains the current `CardTimes` window and returns a structured [`CardSnapshot`].
+pub(crate) fn snapshot_window() -> CardSnapshot {
+    let raw_frames = FRAMES.swap(0, Ordering::Relaxed);
+    let _ = FULL.swap(0, Ordering::Relaxed);
+    let frames = raw_frames.max(1) as f64;
+    let mut snap = CardSnapshot {
+        frames: raw_frames,
+        ..Default::default()
+    };
+    let mut all: Vec<CardPassTiming> = Vec::new();
+    let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
+
+    for queue in 0..2 {
+        let hz = crate::host::host()
+            .and_then(|h| h.queue_clock(queue))
+            .map(|(_, hz)| hz)
+            .filter(|&hz| hz != 0);
+        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            continue;
+        };
+        let Some(hz) = hz else {
+            continue;
+        };
+        let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        let q_ms = sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames;
+        if queue == 0 {
+            snap.graphics_queue_ms = q_ms;
+            snap.between_lists_ms = ms(gaps.all.ticks) / frames;
+        } else {
+            snap.compute_queue_ms = q_ms;
+        }
+        let tag = ["", " (compute queue)"][queue];
+        for (name, s) in &sums {
+            let entry_ms = ms(s.ticks) / frames;
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("ray-tracing") || lower.contains("bvh") || lower.contains("acceleration") {
+                snap.rt_builds_ms += entry_ms;
+            }
+            if lower.contains("depth") && lower.contains("twin") {
+                snap.depth_twins_ms += entry_ms;
+            }
+            if let Some(programs) = name.strip_prefix(DRAWS) {
+                let last = programs.rsplit(" + ").next().unwrap_or(programs);
+                *last_stage.entry(last.to_owned()).or_default() += entry_ms;
+            }
+            let full_name = format!("{name}{tag}");
+            let (stage, hash) = extract_stage_hash(&full_name);
+            all.push(CardPassTiming {
+                name: full_name,
+                hash,
+                stage,
+                ms: entry_ms,
+                stretches: s.stretches as f64 / frames,
+                max_ms: ms(s.longest),
+            });
+        }
+        let _ = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    all.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    all.truncate(40);
+    snap.top_passes = all;
+
+    let mut pixels: Vec<(String, f64)> = last_stage.into_iter().collect();
+    pixels.sort_by(|a, b| b.1.total_cmp(&a.1));
+    pixels.truncate(30);
+    snap.top_pixels = pixels;
+
+    snap
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];

@@ -2374,12 +2374,20 @@ fn count_dispatch() {
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    let draws = DRAWS.swap(0, Relaxed);
+    LAST_DRAWS.store(draws, Relaxed);
+    (draws, DISPATCHES.swap(0, Relaxed))
+}
+
+/// Most recent frame's draw count (for dev-bench status/measurement).
+pub(crate) fn last_draws() -> u64 {
+    LAST_DRAWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when

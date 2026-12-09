@@ -41,7 +41,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
@@ -150,7 +150,9 @@ struct File {
 }
 
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+/// Wrapped in `RwLock<Arc<...>>` so dev-bench live hot-reload can atomically
+/// swap in a freshly read map without touching the draw hot path.
+static FOLDER: OnceLock<Result<RwLock<Arc<HashMap<(String, &'static str), Arc<File>>>>, String>> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -181,21 +183,107 @@ struct Interface {
 }
 
 /// The usable file for program `hash` of `stage`.
-fn file(hash: &str, stage: &str) -> Option<&'static File> {
+fn file(hash: &str, stage: &str) -> Option<Arc<File>> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    files().get(&(hash.to_owned(), stage)).cloned()
 }
 
 /// Reads the folder, once. Called at the start of `victory run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| folder().and_then(|dir| read_with_stats(&dir)).map(|(m, _)| RwLock::new(Arc::new(m))))
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
-/// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
-    FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+/// The usable files, read by [`open`] at the start (or refreshed by [`reload`]).
+fn files() -> Arc<HashMap<(String, &'static str), Arc<File>>> {
+    let lock = FOLDER
+        .get()
+        .and_then(|f| f.as_ref().ok())
+        .expect("shader_replace::open succeeded at the start");
+    lock.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Summary of a live reload of the replacement folder.
+#[derive(Debug, Clone)]
+pub(crate) struct ReloadSummary {
+    pub(crate) changed: Vec<(String, &'static str)>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) loaded_count: usize,
+    pub(crate) refused_count: u64,
+}
+
+/// Returns `(loaded_count, total_refused_count)`.
+pub(crate) fn stats() -> (usize, u64) {
+    let loaded = FOLDER
+        .get()
+        .and_then(|f| f.as_ref().ok())
+        .map(|lock| lock.read().unwrap_or_else(|e| e.into_inner()).len())
+        .unwrap_or(0);
+    (loaded, REFUSED.load(Relaxed))
+}
+
+/// Re-reads the replacement folder from disk and atomically swaps the live map.
+/// Returns all `(hash, stage)` entries that were added, modified, or removed
+/// (plus any explicitly requested in `filter_hashes`).
+pub(crate) fn reload(filter_hashes: Option<&[String]>) -> Result<ReloadSummary, String> {
+    let dir = folder()?;
+    reload_from_dir(&dir, filter_hashes)
+}
+
+fn reload_from_dir(dir: &Path, filter_hashes: Option<&[String]>) -> Result<ReloadSummary, String> {
+    let (new_map, refused_count) = read_with_stats(dir)?;
+    let new_arc = Arc::new(new_map);
+    let old_arc = if let Some(Ok(lock)) = FOLDER.get() {
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, new_arc.clone())
+    } else {
+        let _ = FOLDER.set(Ok(RwLock::new(new_arc.clone())));
+        Arc::new(HashMap::new())
+    };
+    let mut changed: Vec<(String, &'static str)> = Vec::new();
+    for (k, new_file) in new_arc.iter() {
+        let is_changed = match old_arc.get(k) {
+            None => true,
+            Some(old_file) => {
+                old_file.bytes != new_file.bytes
+                    || old_file.views != new_file.views
+                    || old_file.heap != new_file.heap
+            }
+        };
+        if is_changed {
+            changed.push(k.clone());
+        }
+    }
+    for k in old_arc.keys() {
+        if !new_arc.contains_key(k) {
+            changed.push(k.clone());
+        }
+    }
+    if let Some(filter) = filter_hashes
+        && !filter.is_empty()
+    {
+        for raw in filter {
+            let h = raw.trim().to_ascii_lowercase();
+            for &(stage_name, _) in &STAGES {
+                let key = (h.clone(), stage_name);
+                if (new_arc.contains_key(&key) || old_arc.contains_key(&key)) && !changed.contains(&key) {
+                    changed.push(key);
+                }
+            }
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    Ok(ReloadSummary {
+        changed,
+        loaded_count: new_arc.len(),
+        refused_count,
+    })
 }
 
 /// The replacements' folder: `VICTORY_SHADER_REPLACE` when set, else the
@@ -228,8 +316,8 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
-    let mut files = HashMap::new();
+fn read_with_stats(dir: &Path) -> Result<(HashMap<(String, &'static str), Arc<File>>, u64), String> {
+    let mut files: HashMap<(String, &'static str), File> = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
@@ -310,7 +398,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(files)
+    let files = files.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+    Ok((files, refused))
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -609,7 +698,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
-pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<PathBuf> {
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -676,11 +765,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
-        positions = if reads_positions(file) { "read" } else { "not read" },
+        positions = if reads_positions(&file) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"
     );
-    Some(&file.path)
+    Some(file.path.clone())
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -839,4 +928,30 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reload_from_dir;
+
+    #[test]
+    fn reload_handles_empty_and_invalid_dxil_files() {
+        let dir = std::env::temp_dir().join(format!("victory-shader-replace-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let s1 = reload_from_dir(&dir, None).expect("reload empty dir");
+        assert_eq!(s1.loaded_count, 0);
+        assert_eq!(s1.refused_count, 0);
+        assert!(s1.changed.is_empty());
+
+        // Write a malformed .dxil file; it must be refused cleanly without panicking.
+        let bad = dir.join("0123456789abcdef.pixel.dxil");
+        std::fs::write(&bad, b"not-a-dxil-container").expect("write bad dxil");
+        let s2 = reload_from_dir(&dir, None).expect("reload with bad dxil");
+        assert_eq!(s2.loaded_count, 0);
+        assert_eq!(s2.refused_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

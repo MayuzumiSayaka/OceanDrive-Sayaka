@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -64,6 +65,10 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Live dev-bench hot-reload override (`null` in normal gameplay).
+    reloaded: AtomicPtr<Translated>,
+    /// Live dev-bench hot-reload override for quad mask variant (`null` in normal gameplay).
+    reloaded_quad: AtomicPtr<Translated>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -108,6 +113,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                reloaded: AtomicPtr::new(std::ptr::null_mut()),
+                reloaded_quad: AtomicPtr::new(std::ptr::null_mut()),
             })
         })
         .clone()
@@ -137,6 +144,11 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        let ptr = self.reloaded.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was leaked via `Box::into_raw` in `reload_translation` and stays valid for `'static`.
+            return Some(unsafe { &*ptr });
+        }
         timed(
             &self.translated,
             || {
@@ -259,6 +271,11 @@ impl Shader {
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+        let ptr = self.reloaded_quad.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was leaked via `Box::into_raw` in `reload_translation` and stays valid for `'static`.
+            return Some(unsafe { &*ptr });
+        }
         timed(
             &self.quad,
             || {
@@ -300,6 +317,35 @@ impl Shader {
                 }
             },
         )
+    }
+
+    /// Re-translates this shader from its console container and re-applies the
+    /// current `shader_replace` map (used only by live dev-bench hot-reload).
+    pub(crate) fn reload_translation(&self) -> Result<(), String> {
+        let mut done = translate(&self.container, false);
+        let mut without = false;
+        if let Err(_) = &done
+            && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+        {
+            done = Ok(t);
+            without = true;
+        }
+        match &mut done {
+            Ok(t) => {
+                let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                t.replaced = applied.is_some();
+                if without && applied.is_none() {
+                    return Err(format!("{} {}: does not translate and replacement was refused", self.stage, self.hash));
+                }
+            }
+            Err(e) => {
+                return Err(format!("{} {}: translation failed: {e}", self.stage, self.hash));
+            }
+        }
+        let translated = done.unwrap();
+        let ptr = Box::into_raw(Box::new(translated));
+        self.reloaded.store(ptr, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -376,6 +422,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        reloaded: AtomicPtr::new(std::ptr::null_mut()),
+        reloaded_quad: AtomicPtr::new(std::ptr::null_mut()),
     }))
 }
 
@@ -906,7 +954,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 mod created;
 pub(crate) mod host;
-mod make;
+pub(crate) mod make;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

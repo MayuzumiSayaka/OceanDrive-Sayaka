@@ -65,6 +65,7 @@ pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
 pub mod descriptor;
+mod devbench;
 pub mod device;
 mod draw;
 pub mod dxgi;

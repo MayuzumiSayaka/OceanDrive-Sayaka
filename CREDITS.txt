@@ -63,3 +63,7 @@ https://github.com/crbns/victory-tapin
 AMD Radeon support (RDNA 2/3/4 fixes, PCI generation detection, view heap cap, low-4GiB cushion, RT heap-slot validation, no-live-quads):
 iceboerg00/larp-amd, gamingwithhomie/larp, Dyll-Dot and contributors
 https://github.com/iceboerg00/larp-amd
+
+DXR/shader-replace, GPU command-list coalescing, and runtime performance adaptations (GPL-3.0-or-later):
+skuza-oss/vodka, GIMZZY, gamingwithhomie/larp and contributors
+https://github.com/skuza-oss/vodka

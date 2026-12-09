@@ -2816,6 +2816,15 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.24",
+                    "Visual Stability Fix, DXR/Shader Optimizations & GPU Command-List Coalescing",
+                    "- Restored strict FP/NaN safety in victory-shader (strict_fp_insts and guarded legacy_mul/med3/max_min) eliminating black NaN blotches and color streaks while keeping safe DXIL optimization passes.\n" +
+                    "- Cleaned and live-verified 111 shader-replace/ HLSL overrides, including RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, u252 atomic stripping on 6d7fe774, Wave32 LDS/load optimization on 96ccb14e, and zero-GS TOPO(19) rect shaders.\n" +
+                    "- Major victory-gpu architecture upgrades: PREFER_FAST_TRACE + LiveSlab + Load4 RT builds + scoped barriers; sendprep submission splitting, early copy-fence signaling, coalesced heapfeed, and sharded command-list recording; OwnedSlab, sweepfree reaper, TargetViews cache, ROOT_CACHE, and sharded descriptors; zero-GS TOPO(19) rect expansion; and command-list coalescing (fold_barriers, SubmissionTail/pending_close, GPU_TWIN_SYNCED, merge_copies, lazy flush_replay, VICTORY_COLD_SKIP).\n" +
+                    "- Note: first launch re-translates cached shaders once due to the updated shader compiler passes.\n" +
+                    "- Upstream GPL-3.0-or-later adaptations credited to skuza-oss/vodka, gamingwithhomie/larp, and GIMZZY (see CREDITS.txt)."
+                },
+                new string[] {
                     "v0.9.23",
                     "Native 1.0x Default Upscaler Scale & HUD Labeling",
                     "- Changed the default upscaler render scale from 0.5x (540p at 1080p) to 1.0x (native/DLAA).\n" +

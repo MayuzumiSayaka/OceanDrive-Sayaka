@@ -128,10 +128,19 @@ def cmd_launch_session(args: argparse.Namespace) -> int:
         env["VICTORY_PREWARM_MODE"] = args.prewarm
 
     print(f"Launching {victory_exe} (port={args.port}, prewarm={args.prewarm})...")
+    log_path = work_dir / "devbench-session.log"
+    log_file = open(log_path, "wb")
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
     subprocess.Popen(
-        [str(victory_exe), "run", str(args.game_exe)],
+        [str(victory_exe), "run", "--execute", str(args.game_exe)],
         cwd=str(work_dir),
         env=env,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        creationflags=creationflags,
+        close_fds=True,
     )
 
     deadline = time.time() + args.timeout
@@ -143,7 +152,10 @@ def cmd_launch_session(args: argparse.Namespace) -> int:
                 f"replacements={st['loaded_replacements']} used_pipelines={st['used_pipelines']}"
             )
             if st.get("in_world"):
-                print("Session ready in world!")
+                print("Session ready in world!", flush=True)
+                if args.keep_alive:
+                    while True:
+                        time.sleep(60.0)
                 return 0
         except Exception:
             pass
@@ -441,6 +453,7 @@ def main() -> int:
     p_launch.add_argument("--prewarm", default="off", help="VICTORY_PREWARM_MODE (off|lazy|file:<path>|full)")
     p_launch.add_argument("--game-exe", type=Path, default=DEFAULT_GAME_EXE)
     p_launch.add_argument("--timeout", type=int, default=300)
+    p_launch.add_argument("--keep-alive", action="store_true", help="Keep launcher alive as a daemon")
     p_launch.set_defaults(func=cmd_launch_session)
 
     p_gold = sub.add_parser("capture-golden", help="Capture golden PNG, baseline metrics, and used pipelines")

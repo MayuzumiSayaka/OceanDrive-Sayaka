@@ -29,7 +29,15 @@
         header Cache-Control "no-store"
         reverse_proxy 127.0.0.1:8081
     }
+    handle /download/beta {
+        header Cache-Control "no-store"
+        reverse_proxy 127.0.0.1:8081
+    }
     handle /updates/stable.json {
+        header Cache-Control "no-store"
+        reverse_proxy 127.0.0.1:8081
+    }
+    handle /updates/beta.json {
         header Cache-Control "no-store"
         reverse_proxy 127.0.0.1:8081
     }

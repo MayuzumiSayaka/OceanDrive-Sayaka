@@ -12,6 +12,7 @@ import shutil
 import threading
 import time
 import uuid
+import urllib.error
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -30,7 +31,8 @@ RATE_LOCK = threading.Lock()
 RECENT = collections.OrderedDict()
 GLOBAL_RECENT = collections.deque()
 RELEASE_LOCK = threading.Lock()
-RELEASE_CACHE = (0, None)
+RELEASE_CACHE = {}
+DEFAULT_STABLE_VERSION = "0.9.22"
 
 
 def fetch_json(path, limit=1048576):
@@ -41,18 +43,34 @@ def fetch_json(path, limit=1048576):
     return json.loads(body)
 
 
-def latest_release():
-    global RELEASE_CACHE
+def stable_tag_commit():
+    try:
+        tag = fetch_json("/api/v1/repos/SpaYco/OceanDrive/tags/stable", 65536)
+        commit = tag.get("commit") or {}
+        sha = commit.get("sha")
+        return sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else None
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+    except Exception:
+        return None
+
+
+def latest_release(channel="stable"):
     with RELEASE_LOCK:
-        if time.monotonic() - RELEASE_CACHE[0] < 5 and RELEASE_CACHE[1]:
-            return RELEASE_CACHE[1]
+        cached = RELEASE_CACHE.get(channel)
+        if cached and time.monotonic() - cached[0] < 5 and cached[1]:
+            return cached[1]
         key_xml = ET.parse("/opt/ocean-drive-support/update-public-key.txt").getroot()
         public = rsa.RSAPublicNumbers(int.from_bytes(base64.b64decode(key_xml.findtext("Exponent")), "big"),
                                      int.from_bytes(base64.b64decode(key_xml.findtext("Modulus")), "big")).public_key()
-        releases = fetch_json("/api/v1/repos/SpaYco/OceanDrive/releases?limit=30")
+        releases = fetch_json("/api/v1/repos/SpaYco/OceanDrive/releases?limit=50")
         candidates = []
         for release in releases:
-            if release.get("draft") or release.get("prerelease"):
+            if release.get("draft"):
+                continue
+            if channel == "stable" and release.get("prerelease"):
                 continue
             asset = next((a for a in release.get("assets", []) if a.get("name") == "stable.json"), None)
             if not asset:
@@ -69,13 +87,26 @@ def latest_release():
                 payload = "\n".join(["OceanDrive release v1", feed["version"], feed["sha256"].lower(), str(feed["size"]),
                                      package_path, (feed.get("notes") or "").replace("\r\n", "\n")]).encode()
                 public.verify(base64.b64decode(feed["signature"], validate=True), payload, padding.PKCS1v15(), hashes.SHA256())
-                candidates.append((version, feed, package_path))
+                candidates.append((version, feed, package_path, release.get("target_commitish") or ""))
             except Exception:
                 continue
         if not candidates:
             raise ValueError("No completed signed release is available")
-        _, feed, path = max(candidates, key=lambda item: item[0])
-        RELEASE_CACHE = (time.monotonic(), (feed, path))
+        chosen = None
+        if channel == "stable":
+            pinned_commit = stable_tag_commit()
+            if pinned_commit:
+                tagged = [item for item in candidates if item[3] == pinned_commit]
+                if tagged:
+                    chosen = max(tagged, key=lambda item: item[0])
+            if chosen is None:
+                default_matches = [item for item in candidates if item[1]["version"] == DEFAULT_STABLE_VERSION]
+                if default_matches:
+                    chosen = default_matches[0]
+        if chosen is None:
+            chosen = max(candidates, key=lambda item: item[0])
+        _, feed, path, _ = chosen
+        RELEASE_CACHE[channel] = (time.monotonic(), (feed, path))
         return feed, path
 
 
@@ -161,13 +192,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path in ("/updates/stable.json", "/download"):
+        if self.path in ("/updates/stable.json", "/updates/beta.json", "/download", "/download/beta"):
             try:
-                feed, path = latest_release()
+                channel = "beta" if self.path in ("/updates/beta.json", "/download/beta") else "stable"
+                feed, path = latest_release(channel)
                 host = self.headers.get("Host", "")
                 if not re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]+)?", host):
                     return self.reply(400, {"error": "Invalid domain"})
-                if self.path == "/download":
+                if self.path in ("/download", "/download/beta"):
                     self.send_response(302)
                     self.send_header("Location", "https://" + host + path)
                     self.send_header("Cache-Control", "no-store")

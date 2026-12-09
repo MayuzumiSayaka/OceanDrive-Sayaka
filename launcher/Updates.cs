@@ -37,10 +37,40 @@ namespace OceanDrive
     static class Updates
     {
         public const string DefaultFeed = "https://oceanport.site/updates/stable.json";
+        public const string ChannelStable = "stable";
+        public const string ChannelBeta = "beta";
         const long MaxArchive = 512L * 1024 * 1024;
         const long MaxExpanded = 1536L * 1024 * 1024;
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 65536 };
         public static string Version { get { return Assembly.GetExecutingAssembly().GetName().Version.ToString(3); } }
+
+        public static string NormalizeChannel(string channel)
+        {
+            return string.Equals((channel ?? "").Trim(), ChannelBeta, StringComparison.OrdinalIgnoreCase) ? ChannelBeta : ChannelStable;
+        }
+
+        public static string CurrentChannel(Store store)
+        {
+            string saved = store.Get("update_channel", "");
+            if (saved.Length > 0) return NormalizeChannel(saved);
+            string feed = store.Get("update_feed", DefaultFeed);
+            return feed.EndsWith("/updates/beta.json", StringComparison.OrdinalIgnoreCase) ? ChannelBeta : ChannelStable;
+        }
+
+        public static string FeedForChannel(string feed, string channel)
+        {
+            string normalized = NormalizeChannel(channel);
+            string value = (feed ?? "").Trim();
+            if (value.Length == 0) value = DefaultFeed;
+            Uri uri;
+            if (!Uri.TryCreate(value, UriKind.Absolute, out uri) || uri.Scheme != Uri.UriSchemeHttps || uri.UserInfo.Length > 0)
+                return Https(DefaultFeed).GetLeftPart(UriPartial.Authority) + "/updates/" + normalized + ".json";
+            if (uri.AbsolutePath == "/" ||
+                string.Equals(uri.AbsolutePath, "/updates/stable.json", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(uri.AbsolutePath, "/updates/beta.json", StringComparison.OrdinalIgnoreCase))
+                return uri.GetLeftPart(UriPartial.Authority) + "/updates/" + normalized + ".json";
+            return value;
+        }
 
         public static Uri Https(string value)
         {
@@ -50,14 +80,22 @@ namespace OceanDrive
             return uri;
         }
 
-        public static string DomainFeed(string domain)
+        public static string DomainFeed(string domain, string channel)
         {
             string value = domain.Trim();
             if (value.IndexOf("://", StringComparison.Ordinal) < 0) value = "https://" + value;
             Uri uri = Https(value);
-            if (uri.Query.Length > 0 || uri.Fragment.Length > 0 || (uri.AbsolutePath != "/" && uri.AbsolutePath != "/updates/stable.json"))
+            if (uri.Query.Length > 0 || uri.Fragment.Length > 0 ||
+                (uri.AbsolutePath != "/" &&
+                 !string.Equals(uri.AbsolutePath, "/updates/stable.json", StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(uri.AbsolutePath, "/updates/beta.json", StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException("Enter only the domain, such as oceanport.site.");
-            return uri.GetLeftPart(UriPartial.Authority) + "/updates/stable.json";
+            return uri.GetLeftPart(UriPartial.Authority) + "/updates/" + NormalizeChannel(channel) + ".json";
+        }
+
+        public static string DomainFeed(string domain)
+        {
+            return DomainFeed(domain, ChannelStable);
         }
 
         public static string Origin(Store store)
@@ -68,8 +106,10 @@ namespace OceanDrive
         public static string CurrentFeed(Store store)
         {
             string feed = store.Get("update_feed", DefaultFeed);
-            return feed == "https://vps-3a0340d4.vps.ovh.ca/updates/stable.json" ||
-                feed == "https://codeberg.org/SpaYco/OceanDrive/raw/branch/main/updates/stable.json" ? DefaultFeed : feed;
+            if (feed == "https://vps-3a0340d4.vps.ovh.ca/updates/stable.json" ||
+                feed == "https://codeberg.org/SpaYco/OceanDrive/raw/branch/main/updates/stable.json")
+                feed = DefaultFeed;
+            return FeedForChannel(feed, CurrentChannel(store));
         }
 
         public static byte[] SigningPayload(ReleaseUpdate release)

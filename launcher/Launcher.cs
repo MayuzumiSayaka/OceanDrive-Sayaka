@@ -2304,6 +2304,7 @@ namespace OceanDrive
         readonly PillBadge badgeRes, badgeUpscaler, badgeFg, badgeRt, badgeTrainer, badgeProfile;
         readonly Label updateStatus, updateVersion;
         readonly TextBox feedBox, releaseNotes;
+        readonly ComboBox channelBox;
         readonly Button checkUpdates, installUpdate;
         readonly PlayCtaButton playButton;
         readonly NavButton updatesNav, trainerNav;
@@ -2731,21 +2732,52 @@ namespace OceanDrive
             updateCard.Controls.Add(releaseNotes);
             updatesPage.Controls.Add(updateCard);
 
-            GamingCard feedCard = new GamingCard { Location = new Point(0, 356), Size = new Size(880, 160), AccentStripe = Theme.Cyan };
+            GamingCard feedCard = new GamingCard { Location = new Point(0, 356), Size = new Size(880, 224), AccentStripe = Theme.Cyan };
+            Label channelLabel = Theme.Label("RELEASE CHANNEL", Theme.Kicker, Theme.Cyan);
+            channelLabel.Location = new Point(22, 16); feedCard.Controls.Add(channelLabel);
+            channelBox = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                DrawMode = DrawMode.OwnerDrawFixed,
+                FlatStyle = FlatStyle.Flat,
+                Location = new Point(22, 40),
+                Size = new Size(260, 30),
+                BackColor = Theme.Surface,
+                ForeColor = Theme.Text,
+                Font = Theme.Body,
+                AccessibleName = "Release channel"
+            };
+            channelBox.DrawItem += Theme.DrawOption;
+            channelBox.Items.AddRange(new object[] { "Stable (recommended)", "Beta (latest builds)" });
+            channelBox.SelectedIndex = Updates.CurrentChannel(store) == Updates.ChannelBeta ? 1 : 0;
+            channelBox.SelectedIndexChanged += delegate
+            {
+                string channel = channelBox.SelectedIndex == 1 ? Updates.ChannelBeta : Updates.ChannelStable;
+                store.Set("update_channel", channel);
+                string nextFeed = Updates.FeedForChannel(feedBox.Text.Trim(), channel);
+                feedBox.Text = nextFeed;
+                store.Set("update_feed", nextFeed);
+                store.Save();
+                if (!updateBusy && Visible) CheckForUpdates(false);
+            };
+            feedCard.Controls.Add(channelBox);
+            Label channelHint = new Label { Text = "Stable tracks tagged stable releases. Beta always tracks the latest build.",
+                Font = Theme.Small, ForeColor = Theme.Dim, BackColor = Theme.Panel, Location = new Point(296, 46), Size = new Size(562, 24) };
+            feedCard.Controls.Add(channelHint);
             Label feedLabel = Theme.Label("UPDATE FEED", Theme.Kicker, Theme.Cyan);
-            feedLabel.Location = new Point(22, 16); feedCard.Controls.Add(feedLabel);
-            feedBox = new TextBox { Location = new Point(22, 42), Size = new Size(836, 28), BackColor = Theme.Surface,
+            feedLabel.Location = new Point(22, 82); feedCard.Controls.Add(feedLabel);
+            feedBox = new TextBox { Location = new Point(22, 106), Size = new Size(836, 28), BackColor = Theme.Surface,
                 ForeColor = Theme.Text, Font = Theme.Body, Text = Updates.CurrentFeed(store), AccessibleName = "Trusted HTTPS update feed" };
             feedCard.Controls.Add(feedBox);
             Label feedHint = new Label { Text = "Use SpaYco's official feed, or a mirror you trust. The feed controls which software is installed.",
-                Font = Theme.Small, ForeColor = Theme.Dim, BackColor = Theme.Panel, Location = new Point(22, 78), Size = new Size(836, 24) };
+                Font = Theme.Small, ForeColor = Theme.Dim, BackColor = Theme.Panel, Location = new Point(22, 142), Size = new Size(836, 24) };
             feedCard.Controls.Add(feedHint);
-            ToggleSwitch autoUpdates = new ToggleSwitch { Location = new Point(22, 116), OnColor = Theme.Cyan,
+            ToggleSwitch autoUpdates = new ToggleSwitch { Location = new Point(22, 180), OnColor = Theme.Cyan,
                 Checked = store.Get("auto_updates", "1") == "1", AccessibleName = "Check for updates when launcher opens" };
             autoUpdates.CheckedChanged += delegate { store.Set("auto_updates", autoUpdates.Checked ? "1" : "0"); store.Save(); };
             feedCard.Controls.Add(autoUpdates);
             Label autoUpdatesLabel = Theme.Label("Auto-check for updates when Ocean Drive opens", Theme.Body, Theme.Text);
-            autoUpdatesLabel.Location = new Point(78, 119); feedCard.Controls.Add(autoUpdatesLabel);
+            autoUpdatesLabel.Location = new Point(78, 183); feedCard.Controls.Add(autoUpdatesLabel);
             updatesPage.Controls.Add(feedCard);
             updatesPage.AutoScrollMinSize = new Size(0, feedCard.Bottom + 16);
 
@@ -2815,6 +2847,13 @@ namespace OceanDrive
         static void BuildChangelog(Panel page)
         {
             string[][] releases = new string[][] {
+                new string[] {
+                    "v0.9.25",
+                    "Stable & Beta Release Channels",
+                    "- Added a Release Channel dropdown (Stable / Beta) on the Updates page.\n" +
+                    "- Stable tracks the tagged stable release (currently 0.9.22); Beta always tracks the latest published build.\n" +
+                    "- Enabled switching channels directly from the launcher, including moving between Beta and Stable."
+                },
                 new string[] {
                     "v0.9.24",
                     "Visual Stability Fix, DXR/Shader Optimizations & GPU Command-List Coalescing",
@@ -3051,17 +3090,27 @@ namespace OceanDrive
                             RecoverDomain(feed, failure.Message);
                         return;
                     }
-                    bool newer = new Version(release.version) > new Version(Updates.Version);
-                    availableUpdate = newer ? release : null;
-                    updateVersion.Text = "Installed: " + Updates.Version + (newer ? "  /  Available: " + release.version : "  /  Up to date");
-                    updateStatus.Text = newer ? "A signed release is ready. Download it when you are done playing; the launcher will restart after installation."
-                        : "You have the latest version on this feed.";
+                    Version remote = new Version(release.version);
+                    Version local = new Version(Updates.Version);
+                    bool newer = remote > local;
+                    bool different = remote != local;
+                    string channel = Updates.CurrentChannel(store);
+                    string channelLabel = channel == Updates.ChannelBeta ? "Beta" : "Stable";
+                    availableUpdate = different ? release : null;
+                    updateVersion.Text = "Installed: " + Updates.Version + (newer ? "  /  Available (" + channelLabel + "): " + release.version
+                        : different ? "  /  " + channelLabel + ": " + release.version : "  /  Up to date (" + channelLabel + ")");
+                    updateStatus.Text = newer
+                        ? "A signed " + channelLabel.ToLowerInvariant() + " release is ready. Download it when you are done playing; the launcher will restart after installation."
+                        : different
+                            ? "The " + channelLabel + " channel is currently on " + release.version + ". Click Install to switch to it."
+                            : "You have the latest " + channelLabel.ToLowerInvariant() + " version on this feed.";
                     releaseNotes.Text = string.IsNullOrEmpty(release.notes) ? "No release notes provided." : release.notes.Replace("\n", "\r\n");
-                    installUpdate.Enabled = newer;
+                    installUpdate.Text = !newer && different ? "Switch to " + release.version : "Download & install";
+                    installUpdate.Enabled = different;
                     if (newer)
                     {
                         if (updatesNav != null) updatesNav.SetBadge("NEW", Theme.Accent);
-                        if (quiet) status.Text = "Ocean Drive " + release.version + " is available in Updates.";
+                        if (quiet) status.Text = "Ocean Drive " + release.version + " (" + channelLabel + ") is available in Updates.";
                     }
                 });
             });

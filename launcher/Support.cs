@@ -34,9 +34,11 @@ namespace OceanDrive
             error = new Label { Text = problem, Font = Theme.Small, ForeColor = Theme.Dim, Location = new Point(24, 172), Size = new Size(530, 62) };
             Button retry = Theme.Button("Save domain & retry", true);
             retry.Location = new Point(344, 263); retry.Size = new Size(210, 40);
+            string channel = current != null && current.EndsWith("/updates/beta.json", StringComparison.OrdinalIgnoreCase)
+                ? Updates.ChannelBeta : Updates.ChannelStable;
             retry.Click += delegate
             {
-                try { Feed = Updates.DomainFeed(domain.Text); DialogResult = DialogResult.OK; }
+                try { Feed = Updates.DomainFeed(domain.Text, channel); DialogResult = DialogResult.OK; }
                 catch (Exception e) { error.Text = e.Message; error.ForeColor = Theme.Accent; }
             };
             Button cancel = Theme.Button("Keep playing", false);

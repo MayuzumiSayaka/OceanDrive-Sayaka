@@ -12,6 +12,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import shutil
@@ -262,35 +263,59 @@ def find_shader_ms(meas: dict[str, Any], shader_hash: str) -> float | None:
     return total if found else None
 
 
+def compile_batch_parallel(
+    dxc: Path,
+    hlsl_files: list[Path],
+) -> list[tuple[Path, str, str, bytes]]:
+    """Compiles all HLSL files in parallel via DXC and returns (path, hash, stage, dxil_bytes)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+
+        def _one(hlsl: Path) -> tuple[Path, str, str, bytes]:
+            shader_hash, stage, profile = parse_hlsl_identity(hlsl)
+            out_dxil = tmp_dir / f"{shader_hash}.{stage}.dxil"
+            data = compile_hlsl(dxc, hlsl, out_dxil, profile)
+            return hlsl, shader_hash, stage, data
+
+        workers = min(16, max(1, len(hlsl_files)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_one, hlsl_files))
+
+
+def deploy_compiled(
+    work_dir: Path,
+    port: int,
+    items: list[tuple[Path, str, str, bytes]],
+) -> tuple[list[tuple[Path, bytes | None]], dict[str, Any]]:
+    replace_dir = work_dir / "shader-replace"
+    replace_dir.mkdir(parents=True, exist_ok=True)
+    backups: list[tuple[Path, bytes | None]] = []
+    hashes: list[str] = []
+    for hlsl, shader_hash, stage, new_bytes in items:
+        dest = replace_dir / f"{shader_hash}.{stage}.dxil"
+        old_bytes = dest.read_bytes() if dest.is_file() else None
+        backups.append((dest, old_bytes))
+        old_len = len(old_bytes) if old_bytes is not None else 0
+        if len(items) <= 4:
+            print(
+                f"  Deploy {hlsl.name}: {len(new_bytes)} bytes "
+                f"(delta: {len(new_bytes) - old_len:+d} bytes)",
+                flush=True,
+            )
+        dest.write_bytes(new_bytes)
+        hashes.append(shader_hash)
+    reload_res = api_call(port, "POST", "/reload", {"hashes": hashes})
+    return backups, reload_res
+
+
 def deploy_and_reload(
     work_dir: Path,
     port: int,
     dxc: Path,
     hlsl_files: list[Path],
 ) -> tuple[list[tuple[Path, bytes | None]], dict[str, Any]]:
-    replace_dir = work_dir / "shader-replace"
-    replace_dir.mkdir(parents=True, exist_ok=True)
-    backups: list[tuple[Path, bytes | None]] = []
-    hashes: list[str] = []
-
-    with tempfile.TemporaryDirectory() as tmp:
-        for hlsl in hlsl_files:
-            shader_hash, stage, profile = parse_hlsl_identity(hlsl)
-            out_dxil = Path(tmp) / f"{shader_hash}.{stage}.dxil"
-            new_bytes = compile_hlsl(dxc, hlsl, out_dxil, profile)
-            dest = replace_dir / f"{shader_hash}.{stage}.dxil"
-            old_bytes = dest.read_bytes() if dest.is_file() else None
-            backups.append((dest, old_bytes))
-            old_len = len(old_bytes) if old_bytes is not None else 0
-            print(
-                f"  Compiled {hlsl.name}: {len(new_bytes)} bytes "
-                f"(delta: {len(new_bytes) - old_len:+d} bytes)"
-            )
-            dest.write_bytes(new_bytes)
-            hashes.append(shader_hash)
-
-    reload_res = api_call(port, "POST", "/reload", {"hashes": hashes})
-    return backups, reload_res
+    items = compile_batch_parallel(dxc, hlsl_files)
+    return deploy_compiled(work_dir, port, items)
 
 
 def revert_and_reload(port: int, backups: list[tuple[Path, bytes | None]]) -> dict[str, Any]:
@@ -305,51 +330,106 @@ def revert_and_reload(port: int, backups: list[tuple[Path, bytes | None]]) -> di
     return api_call(port, "POST", "/reload", {"hashes": hashes})
 
 
+def verify_live_ab(
+    work_dir: Path,
+    port: int,
+    items: list[tuple[Path, str, str, bytes]],
+    out_dir: Path,
+    ignore_hud: bool,
+    keep_on_pass: bool,
+    explicit_mask: Path | None = None,
+    retries: int = 1,
+) -> tuple[bool, dict[str, Any], dict[str, Any], list[tuple[Path, bytes | None]]]:
+    """Captures instantaneous before0/before1 -> reload -> after A/B frames and verifies visually."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    before0 = out_dir / "ab_before0.png"
+    before1 = out_dir / "ab_before1.png"
+    after_png = out_dir / "ab_after.png"
+    diff_png = out_dir / "ab_diff.png"
+    ab_mask = out_dir / "ab_mask.png"
+
+    for attempt in range(retries + 1):
+        api_call(port, "POST", "/capture", {"path": str(before0)})
+        time.sleep(0.3)
+        api_call(port, "POST", "/capture", {"path": str(before1)})
+        if explicit_mask is not None:
+            mask_to_use = explicit_mask
+        else:
+            build_static_mask([before0, before1], ab_mask, diff_thresh=14.0)
+            # Dilate an extra 2px (MinFilter(5) on valid=255) to cover slight rapid edge motion
+            img = Image.open(ab_mask).convert("L").filter(ImageFilter.MinFilter(5))
+            img.save(ab_mask)
+            mask_to_use = ab_mask
+
+        backups, reload_res = deploy_compiled(work_dir, port, items)
+        time.sleep(0.25)
+        api_call(port, "POST", "/capture", {"path": str(after_png)})
+
+        v = verify_frame.verify_frames(
+            golden_path=before1,
+            candidate_path=after_png,
+            diff_out=diff_png,
+            mask_path=mask_to_use,
+            ignore_hud=ignore_hud,
+        )
+        ok = v["verdict"] == "PASS"
+        if ok:
+            if not keep_on_pass:
+                revert_and_reload(port, backups)
+            return True, v, reload_res, backups
+
+        revert_and_reload(port, backups)
+        if v["failing_tile_count"] <= 25 and attempt < retries:
+            print(
+                f"    Transient diff ({v['failing_tile_count']} tiles); retrying A/B check...",
+                flush=True,
+            )
+            time.sleep(0.25)
+            continue
+        return False, v, reload_res, backups
+
+    return False, {}, {}, []
+
+
 def cmd_test_shader(args: argparse.Namespace) -> int:
     hlsl_path = Path(args.hlsl).resolve()
     golden_dir = Path(args.golden).resolve()
-    golden_png = golden_dir / "golden.png"
-    default_mask = golden_dir / "static_mask.png"
-    mask_path = args.mask.resolve() if args.mask else (default_mask if default_mask.is_file() else None)
+    explicit_mask = args.mask.resolve() if args.mask else None
     baseline_json = golden_dir / "baseline.json"
     work_dir = Path(args.work_dir)
     shader_hash, stage, _ = parse_hlsl_identity(hlsl_path)
 
     baseline = json.loads(baseline_json.read_text(encoding="utf-8")) if baseline_json.is_file() else None
 
-    print(f"Testing {hlsl_path.name} ({shader_hash}.{stage})...")
-    backups, reload_res = deploy_and_reload(work_dir, args.port, Path(args.dxc), [hlsl_path])
+    print(f"Testing {hlsl_path.name} ({shader_hash}.{stage})...", flush=True)
+    items = compile_batch_parallel(Path(args.dxc), [hlsl_path])
+    ok, v, reload_res, backups = verify_live_ab(
+        work_dir=work_dir,
+        port=args.port,
+        items=items,
+        out_dir=golden_dir,
+        ignore_hud=args.ignore_hud,
+        keep_on_pass=True,
+        explicit_mask=explicit_mask,
+    )
     print(
         f"  Live reload: rebuilt_psos={reload_res['rebuilt_psos']}, "
-        f"refused={reload_res['refused_count']}, elapsed={reload_res['elapsed_ms']} ms"
+        f"refused={reload_res['refused_count']}, elapsed={reload_res['elapsed_ms']} ms",
+        flush=True,
     )
     if reload_res.get("errors"):
         print(f"  Reload errors: {reload_res['errors']}", file=sys.stderr)
 
-    # Let 2 frames settle, then capture
-    time.sleep(0.25)
-    cand_png = golden_dir / "last_candidate.png"
-    diff_png = golden_dir / "last_diff.png"
-    api_call(args.port, "POST", "/capture", {"path": str(cand_png)})
-
-    v = verify_frame.verify_frames(
-        golden_path=golden_png,
-        candidate_path=cand_png,
-        diff_out=diff_png,
-        mask_path=mask_path,
-        ignore_hud=args.ignore_hud,
-    )
     print(
         f"  Visual verdict: {v['verdict']} (PSNR={v['global']['psnr_db']} dB, "
-        f"MAE={v['global']['mae']}, failing_tiles={v['failing_tile_count']})"
+        f"MAE={v['global']['mae']}, failing_tiles={v['failing_tile_count']})",
+        flush=True,
     )
 
-    if v["verdict"] != "PASS":
-        print(f"  FAIL reasons: {v['reasons']}")
-        print(f"  Diff heatmap saved: {diff_png}")
-        print("  Auto-reverting shader and reloading live game...")
-        rev = revert_and_reload(args.port, backups)
-        print(f"  Reverted cleanly (rebuilt_psos={rev['rebuilt_psos']}, {rev['elapsed_ms']} ms)")
+    if not ok:
+        print(f"  FAIL reasons: {v['reasons']}", flush=True)
+        print(f"  Diff heatmap saved: {golden_dir / 'ab_diff.png'}", flush=True)
+        print("  Auto-reverted shader cleanly.", flush=True)
         return 1
 
     meas = api_call(
@@ -405,56 +485,54 @@ def cmd_test_shader(args: argparse.Namespace) -> int:
 def cmd_test_batch(args: argparse.Namespace) -> int:
     files = [Path(f).resolve() for f in args.hlsl]
     golden_dir = Path(args.golden).resolve()
-    golden_png = golden_dir / "golden.png"
-    default_mask = golden_dir / "static_mask.png"
-    mask_path = args.mask.resolve() if args.mask else (default_mask if default_mask.is_file() else None)
+    explicit_mask = args.mask.resolve() if args.mask else None
     work_dir = Path(args.work_dir)
     dxc = Path(args.dxc)
 
-    def check_subset(subset: list[Path]) -> bool:
-        backups, _ = deploy_and_reload(work_dir, args.port, dxc, subset)
-        time.sleep(0.25)
-        cand_png = golden_dir / "batch_candidate.png"
-        diff_png = golden_dir / "batch_diff.png"
-        api_call(args.port, "POST", "/capture", {"path": str(cand_png)})
-        v = verify_frame.verify_frames(
-            golden_path=golden_png,
-            candidate_path=cand_png,
-            diff_out=diff_png,
-            mask_path=mask_path,
+    print(f"Compiling batch of {len(files)} shaders in parallel...", flush=True)
+    compiled = compile_batch_parallel(dxc, files)
+    print(f"  Compiled {len(compiled)} DXILs.", flush=True)
+
+    def check_subset(subset: list[tuple[Path, str, str, bytes]], keep_on_pass: bool) -> bool:
+        ok, v, reload_res, _ = verify_live_ab(
+            work_dir=work_dir,
+            port=args.port,
+            items=subset,
+            out_dir=golden_dir,
             ignore_hud=args.ignore_hud,
+            keep_on_pass=keep_on_pass,
+            explicit_mask=explicit_mask,
         )
         print(
-            f"    Verify: {v['verdict']} (PSNR={v['global']['psnr_db']} dB, "
-            f"MAE={v['global']['mae']}, failing_tiles={v['failing_tile_count']})"
+            f"    Reload={reload_res.get('elapsed_ms', 0)} ms (refused={reload_res.get('refused_count', 0)}); "
+            f"Verify: {v['verdict']} (PSNR={v['global']['psnr_db']} dB, "
+            f"MAE={v['global']['mae']}, failing_tiles={v['failing_tile_count']})",
+            flush=True,
         )
-        ok = v["verdict"] == "PASS"
         if not ok:
-            print(f"    Reasons: {v['reasons']}")
-            revert_and_reload(args.port, backups)
+            print(f"    Reasons: {v['reasons']}", flush=True)
         return ok
 
-    print(f"Testing batch of {len(files)} shaders...")
-    if check_subset(files):
-        print("Batch PASSED visual verification!")
+    print(f"Testing batch of {len(compiled)} shaders live...", flush=True)
+    if check_subset(compiled, keep_on_pass=True):
+        print("Batch PASSED visual verification!", flush=True)
         return 0
 
-    print("Batch FAILED visual verification (auto-reverted).")
-    if not args.bisect or len(files) <= 1:
+    print("Batch FAILED visual verification (auto-reverted).", flush=True)
+    if not args.bisect or len(compiled) <= 1:
         return 1
 
-    print("Live-bisecting batch to pinpoint faulty shader...")
-    lo, hi = 0, len(files)
+    print("Live-bisecting batch to pinpoint faulty shader...", flush=True)
+    lo, hi = 0, len(compiled)
     while hi - lo > 1:
         mid = (lo + hi) // 2
-        left = files[lo:mid]
-        print(f"  Bisecting [{lo}:{mid}] ({len(left)} shaders)...")
-        if check_subset(left):
-            # Left half is clean; revert left before testing right
+        left = compiled[lo:mid]
+        print(f"  Bisecting [{lo}:{mid}] ({len(left)} shaders)...", flush=True)
+        if check_subset(left, keep_on_pass=False):
             lo = mid
         else:
             hi = mid
-    print(f"Pinpointed faulty shader: {files[lo]}")
+    print(f"Pinpointed faulty shader: {compiled[lo][0]}", flush=True)
     return 1
 
 

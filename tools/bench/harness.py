@@ -440,18 +440,14 @@ def verify_live_ab(
             v["verdict"] = "FAIL"
             v["failing_tile_count"] = max(v["failing_tile_count"], 100)
 
-        golden_png = out_dir / "golden.png"
-        if golden_png.is_file():
-            g = verify_frame.load_rgb(golden_png)
-            g_lum = 0.2126 * g[:, :, 0] + 0.7152 * g[:, :, 1] + 0.0722 * g[:, :, 2]
-            golden_black_pct = float((g_lum <= 5.0).mean() * 100.0)
-            after_black_pct = float(max((a0_lum <= 5.0).mean(), (a1_lum <= 5.0).mean()) * 100.0)
-            if after_black_pct - golden_black_pct > 4.0:
-                v["reasons"].append(
-                    f"absolute near-black {after_black_pct:.2f}% vs golden {golden_black_pct:.2f}%"
-                )
-                v["verdict"] = "FAIL"
-                v["failing_tile_count"] = max(v["failing_tile_count"], 100)
+        before0_black_pct = float((b0_lum <= 5.0).mean() * 100.0)
+        after_black_pct = float(max((a0_lum <= 5.0).mean(), (a1_lum <= 5.0).mean()) * 100.0)
+        if after_black_pct - before0_black_pct > 4.0:
+            v["reasons"].append(
+                f"instantaneous near-black jump {after_black_pct:.2f}% vs before0 {before0_black_pct:.2f}%"
+            )
+            v["verdict"] = "FAIL"
+            v["failing_tile_count"] = max(v["failing_tile_count"], 100)
 
         ok = v["verdict"] == "PASS"
         if ok:

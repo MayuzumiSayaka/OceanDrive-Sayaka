@@ -68,7 +68,7 @@ uint table_slot(uint tab, uint off)
 RawBuf open_raw_word(uint w)
 {
     bool isHi = (asint(w) < 0);
-    uint idx  = isHi ? HEAP_VIEW_SLOT : w;
+    uint idx  = isHi ? HEAP_VIEW_SLOT : min(w, NULL_VIEW_SLOT);
     uint sh   = t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2);
     RawBuf r;
     r.buf  = ResourceDescriptorHeap[idx];
@@ -80,7 +80,7 @@ RawBuf open_cbv_word(uint w)
 {
     bool isHi = (asint(w) < 0);
     RawBuf r;
-    r.buf  = ResourceDescriptorHeap[isHi ? HEAP_VIEW_SLOT : w];
+    r.buf  = ResourceDescriptorHeap[isHi ? HEAP_VIEW_SLOT : min(w, NULL_VIEW_SLOT)];
     r.base = isHi ? (w << 4) : 0u;
     return r;
 }
@@ -454,7 +454,7 @@ void main(
 
     if (packShift != 0u)
     {
-        uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - baseMeshlet;
+        uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - min(baseMeshlet, totalPacked);
         totalVerts   = packCount * mVertCount;
         totalPrims   = packCount * mPrimCount;
         localV       = tid - subV * mVertCount;
@@ -649,7 +649,7 @@ void main(
     float  tz          = sqrt(tz2);
     float  lenXY2      = dot(tiltXY, tiltXY);
     float  sinTheta    = sqrt(lenXY2);
-    float  invLenXY    = rsqrt(lenXY2);
+    float  invLenXY    = (lenXY2 > 0.0f) ? rsqrt(lenXY2) : 0.0f;
     float2 ax          = float2(-tiltXY.y, tiltXY.x) * invLenXY;
     float  oneMinusCos = 1.0f - tz;
     bool   hasTilt     = (tz < 1.0f);
@@ -880,8 +880,10 @@ void main(
                 if (gustEnabled)
                 {
                     float3 baseWindDir = asfloat(windBuf.buf.Load3(wbBase + 160u));
+                    float  phCycles    = fTime * INV_2PI;
+                    float  ph          = (phCycles - round(phCycles)) * 6.283185482f;
                     float  sPh, cPh;
-                    sincos(fTime, sPh, cPh);
+                    sincos(ph, sPh, cPh);
                     float  wCos   = mad(cPh, 0.5f, 0.5f);
                     float  wSin   = mad(sPh, 0.5f, 0.5f);
                     float2 gustUV = mad(g220.y, instPos.xy, -(baseWindDir.xy * (g220.z * fTime)));
@@ -891,9 +893,13 @@ void main(
                     float  gustMin   = mad(g220.x, cb2_128.y - cb2_128.x, cb2_128.x);
                     float  gustLenT  = saturate((wLen - gustMin) / (cb2_128.y - gustMin));
                     float  hT        = saturate((localPos.z - bendHeightMM.x) / (bendHeightMM.y - bendHeightMM.x));
-                    float  gustMod   = gVal * gustLenT * exp2(log2(hT) * mad(g236.x, gVal, 1.0f));
+                    float  gustPow   = mad(g236.x, gVal, 1.0f);
+                    float  gustH     = (hT > 0.0f) ? exp2(log2(hT) * gustPow) : ((gustPow == 0.0f) ? 1.0f : 0.0f);
+                    float  gustMod   = (gVal > 0.0f && gustLenT > 0.0f) ? (gVal * gustLenT * gustH) : 0.0f;
 
-                    bDir = normalize(lerp(baseWindDir, wDir, g236.y));
+                    float3 rawBDir   = lerp(baseWindDir, wDir, g236.y);
+                    float  bDirLenSq = dot(rawBDir, rawBDir);
+                    bDir = (bDirLenSq > 0.0f) ? (rawBDir * rsqrt(bDirLenSq)) : float3(0.0f, 0.0f, 0.0f);
                     bAmp = lerp(g220.w * gustMod, baseBend, g236.z);
                 }
             }

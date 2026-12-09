@@ -2848,6 +2848,14 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.26",
+                    "Foliage Meshlet Fix, Upload Stability & DXIL Performance (Stable Release)",
+                    "- Fixed distant and LOD foliage/plant geometry stretching and jumping (adc5c689, 89a62261, a6a6702e) by resolving packed meshlet primitive and vertex slots independently under packShift, clamping descriptor heap lookups, wrap-guarding buffer addresses, fixing skinned bind-pose wind projection, and guarding grass gust NaNs/underflows.\n" +
+                    "- Disabled unannounced heapfeed gap bridging in victory-gpu so stale CPU memory cannot overwrite active GPU upload snapshots.\n" +
+                    "- Included Phase A1 DXIL peephole and shader-cache optimizations in victory-shader and victory-gpu (+0.71 FPS / -0.38 ms GPU graphics queue at 4K native).\n" +
+                    "- Promoted to the Stable release channel."
+                },
+                new string[] {
                     "v0.9.25",
                     "Stable & Beta Release Channels",
                     "- Added a Release Channel dropdown (Stable / Beta) on the Updates page.\n" +

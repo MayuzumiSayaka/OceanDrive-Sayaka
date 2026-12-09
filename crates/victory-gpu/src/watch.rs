@@ -44,6 +44,13 @@ struct Journal {
     kept: bool,
 }
 
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`ask_once`] currently holds an asking for this submission.
+pub(crate) fn is_kept() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
@@ -68,6 +75,9 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in one run). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    if is_kept() {
+        return;
+    }
     let _zone = victory_tracy::zone!("write watch: ask ahead");
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
@@ -144,6 +154,9 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    if is_kept() {
+        return;
+    }
     let mut j = journal();
     if !j.kept {
         j.ahead.clear();
@@ -197,6 +210,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         }
     }
     j.kept = !j.ahead.is_empty();
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
 }
@@ -207,6 +221,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal();
     if j.kept {
         j.kept = false;
+        KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
     }
 }

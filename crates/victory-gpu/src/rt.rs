@@ -2549,7 +2549,11 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let mut flags = flags & 0x3F;
+    if (flags & 0x02) == 0 && (kind == 0 || (flags & 0x21) != 0) {
+        flags = (flags & !0x04) | 0x08;
+    }
+    Ok(Header { top: kind == 0, flags, count, descs })
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -3454,7 +3458,6 @@ fn give_sizes(
         }
         l.keep(&post.resource);
     }
-    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3494,13 +3497,8 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
-            copied = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
-    }
-    if copied {
-        // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
     }
 }
 

@@ -3403,7 +3403,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.compactable));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
@@ -3411,12 +3411,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 flags &= !0x20;
             }
             let updating = flags & 0x20 != 0;
-            if updating {
-                // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
-                // compacted-size queries on NVIDIA, avoiding Xid 109 / CardWait hangs on
-                // updated/compacted BLASes.
-                flags &= !ALLOW_COMPACTION;
-            }
+            let existing_compactable = mapped.as_ref().is_some_and(|s| s.6);
+            flags = update_build_flags(flags, updating, existing_compactable);
             let instance_descs = instances.map_or(0, |t| t.0);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
@@ -3524,10 +3520,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 range
             };
             // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
-                slots += 1;
-                (p.clone(), slots - 1)
-            });
+            let slot = post
+                .as_ref()
+                .filter(|_| emit_compacted_size(compactable, updating, !job.posts.is_empty()))
+                .map(|p| {
+                    slots += 1;
+                    (p.clone(), slots - 1)
+                });
             let at = slot.as_ref().map(|s| s.1);
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
@@ -3775,6 +3774,25 @@ impl BuildBatch {
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// Keep `ALLOW_COMPACTION` on in-place updates while the structure is still uncompacted
+/// (required by D3D12 and needed so the deferred COMPACT copy still compacts it), and
+/// clear it once compacted to avoid NVIDIA Xid 109 hangs on updated/compacted BLASes.
+fn update_build_flags(flags: u32, updating: bool, existing_compactable: bool) -> u32 {
+    if !updating {
+        flags
+    } else if existing_compactable {
+        flags | ALLOW_COMPACTION
+    } else {
+        flags & !ALLOW_COMPACTION
+    }
+}
+
+/// Emit post-build compacted-size queries on full builds (or explicit title asks),
+/// skipping redundant queries on in-place updates.
+fn emit_compacted_size(compactable: bool, updating: bool, has_posts: bool) -> bool {
+    compactable && (!updating || has_posts)
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -5481,9 +5499,34 @@ mod indexed_table_tests {
 #[cfg(test)]
 mod build_batch_tests {
     use super::{
-        BuildBatch, InstanceBatch, InstanceWait, changed_position_views, instance_table, ordered_scratch_addresses, scratch_range,
+        ALLOW_COMPACTION, BuildBatch, InstanceBatch, InstanceWait, changed_position_views, emit_compacted_size,
+        instance_table, ordered_scratch_addresses, scratch_range, update_build_flags,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn update_preserves_compaction_until_compacted_and_skips_update_queries() {
+        let allow_update = 0x1u32;
+        let perform_update = 0x20u32;
+        let full = allow_update | ALLOW_COMPACTION;
+        let upd = full | perform_update;
+
+        // Full build keeps ALLOW_COMPACTION and emits post-build size.
+        assert_eq!(update_build_flags(full, false, false), full);
+        assert!(emit_compacted_size(true, false, false));
+
+        // Intermediate update before compaction preserves ALLOW_COMPACTION (even if title omitted it),
+        // while skipping redundant post-build queries unless explicitly asked.
+        assert_eq!(update_build_flags(upd, true, true), upd);
+        assert_eq!(update_build_flags(allow_update | perform_update, true, true), upd);
+        assert!(!emit_compacted_size(true, true, false));
+        assert!(emit_compacted_size(true, true, true));
+
+        // Post-compaction (or non-compactable) update strips ALLOW_COMPACTION and emits no query.
+        assert_eq!(update_build_flags(upd, true, false), allow_update | perform_update);
+        assert!(!emit_compacted_size(false, true, false));
+        assert!(!emit_compacted_size(false, true, true));
+    }
 
     #[test]
     fn scratch_ranges_follow_address_order_and_ignore_duplicate_starts() {

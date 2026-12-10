@@ -5088,8 +5088,7 @@ impl<'a> Lower<'a> {
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let fast = self.fast_fp();
-        max_min_f32(&mut self.s, self.cur, max, a, b, fast)
+        max_min_f32(&mut self.s, self.cur, max, a, b, false)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -5124,7 +5123,7 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        if self.fast_fp() || rtz {
+        if rtz {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -5224,8 +5223,14 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
-        let fast = self.fast_fp();
-        med3_f32(&mut self.s, self.cur, a, b, third, fast)
+        // Two finite constants: DXIL `saturate(NaN) = 0` and `fmin(fmax(NaN, lo), hi) = lo`,
+        // matching RDNA2 `v_med3_f32(NaN, lo, hi) = min(lo, hi)` exactly; dynamic triples keep
+        // the explicit NaN -> min guard.
+        let finite_consts = [a, b, third]
+            .into_iter()
+            .filter(|&v| self.s.m.f32_value(v).is_some_and(f32::is_finite))
+            .count();
+        med3_f32(&mut self.s, self.cur, a, b, third, finite_consts >= 2)
     }
 
     /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
@@ -5358,11 +5363,6 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
-        if self.fast_fp() {
-            let k = self.s.m.f32(TWO_PI.to_bits());
-            let angle = self.s.m.bin(c, Bin::Mul, part, k);
-            return self.unary(if cosine { 12 } else { 13 }, angle);
-        }
         let zero = self.s.m.f32(0);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
@@ -5409,6 +5409,13 @@ impl<'a> Lower<'a> {
             .is_some_and(|bits| bits & 0x7FFF_FFFF == 0)
     }
 
+    fn is_normal_finite_f32_const(&self, v: V) -> bool {
+        self.s
+            .m
+            .float_bits(v)
+            .is_some_and(|bits| f32::from_bits(bits).is_normal())
+    }
+
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
@@ -5417,14 +5424,10 @@ impl<'a> Lower<'a> {
         if self.is_zero_f32_const(a) || self.is_zero_f32_const(b) {
             return self.s.m.f32(0);
         }
-        let class_checked = inst
-            .writes
-            .iter()
-            .any(|&(_, v)| self.class_check_values.contains(&v));
-        let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
-            && !class_checked
-            && !self.s.m.may_be_non_finite(a, 3)
-            && !self.s.m.may_be_non_finite(b, 3);
+        // Only skip the 0 * Inf/NaN -> 0 guard when one operand is a known
+        // normal finite constant; buffer/texture loads and deeper chains can
+        // carry NaNs/Infs that would otherwise leak into lighting/GI.
+        let fast = self.is_normal_finite_f32_const(a) || self.is_normal_finite_f32_const(b);
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
 
@@ -13136,13 +13139,7 @@ impl<'a> Lower<'a> {
                     for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                         let n = l.s.m.extract(c, d, k as u32);
                         let n = l.s.m.cast(c, Cast::UiToFp, n, l.s.t.f32);
-                        *slot = l.s.m.bin_fast(
-                            c,
-                            Bin::SDiv,
-                            *slot,
-                            n,
-                            super::bitcode::ALLOW_RECIPROCAL,
-                        );
+                        *slot = l.s.m.bin(c, Bin::SDiv, *slot, n);
                     }
                 }
                 cs

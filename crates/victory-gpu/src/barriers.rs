@@ -843,9 +843,7 @@ impl Read {
                 // barrier when entering, leaving, or staying in a twin layout.
                 self.take(Global { sync: r.sync, access: r.access });
             }
-            if let Some(into_twin) = copy
-                && (!into_twin || r.access[0] != ACCESS_NO_ACCESS)
-            {
+            if let Some(into_twin) = copy {
                 self.twins.push((into_twin, at, twin, r.sub));
             }
         }

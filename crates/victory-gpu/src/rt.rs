@@ -2482,7 +2482,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
-        let had_work = !l.untouched();
         let (resource, gpu) = (block, dest);
         // Non-updatable source ranges are immutable after build, so sharing
         // `from_range` avoids allocating and running the COPY shader; `own` below
@@ -2520,9 +2519,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.note_gpu_work();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
-            if had_work {
-                l4.ResourceBarrier(&copy_barriers);
-            }
+            l4.ResourceBarrier(&copy_barriers);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         let mut ran_copy_shader = false;
@@ -3191,7 +3188,6 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = victory_tracy::zone!("ray tracing: host structure builds recorded");
-    let had_work = !l.untouched();
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
@@ -3212,11 +3208,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if decoded > 0
         && let Some((out, out_uav)) = take_transient(l, decoded, "ray tracing decoded inputs")
     {
-        if had_work {
-            // The decoders can read title shader writes, just like the builds.
-            // SAFETY: an open list.
-            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
-        }
+        // Always order prior GPU work (including earlier command lists in the same batch).
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
         l.note_gpu_work();
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
@@ -3314,7 +3308,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let out_gpu = out_base + instance_offset;
         instance_offset += stride;
         let _ = out;
-        let (first, synchronize) = instances_prepared.push(array.at, passes || !had_work);
+        let (first, synchronize) = instances_prepared.push(array.at, passes);
         if first {
             ready.copies.instances.bind(l);
             l.note_gpu_work();
@@ -3653,7 +3647,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
     let mut before = Vec::with_capacity(2);
-    if !passes && had_work {
+    if !passes {
         before.push(uav_barrier());
     }
     if let Some(p) = &post {

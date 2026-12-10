@@ -190,7 +190,13 @@ try {
     if (-not (Test-Path -LiteralPath $shaderReplaceSrc -PathType Container)) {
         throw "Compiled shader-replace directory missing: $shaderReplaceSrc"
     }
-    $shaderFiles = @(Get-ChildItem -LiteralPath $shaderReplaceSrc -File | Where-Object { $_.Name -match '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$' })
+    $activeShaders = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    Get-ChildItem -LiteralPath (Join-Path $buildRepo 'shaders\replace') -File -Filter '*.hlsl' | ForEach-Object {
+        [void]$activeShaders.Add([System.IO.Path]::GetFileNameWithoutExtension($_.Name))
+    }
+    $shaderFiles = @(Get-ChildItem -LiteralPath $shaderReplaceSrc -File | Where-Object {
+        $_.Name -match '^([0-9a-f]{16}\.(compute|pixel|vertex|mesh))\.(dxil|views|interface)$' -and $activeShaders.Contains($Matches[1])
+    })
     if ($shaderFiles.Count -eq 0) {
         throw "No compiled replacement shaders found in $shaderReplaceSrc"
     }

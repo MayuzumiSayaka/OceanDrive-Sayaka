@@ -973,11 +973,9 @@ impl HostPipeline {
                         let range_flags = if uav {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
-                        } else if crate::draw::State::direct_tables_enabled() {
+                        } else {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
                                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
-                        } else {
-                            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         };
                         ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {
@@ -1026,20 +1024,7 @@ impl HostPipeline {
                         });
                         continue;
                     }
-                    let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
-                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-                    } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
-                        if is_shared_sys_srv(slot) {
-                            // CPU-written asynchronously while GPU executes.
-                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                        } else if victory_shader::emit::sites::is_rtas_slot(slot) || !any_stage_stores {
-                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-                        } else {
-                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                        }
-                    } else {
-                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                    };
+                    let desc_flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
                     out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,

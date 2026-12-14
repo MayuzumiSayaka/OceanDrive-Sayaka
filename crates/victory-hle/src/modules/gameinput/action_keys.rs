@@ -33,6 +33,11 @@ static PHONE_KEYS: [AtomicU16; 6] = [const { AtomicU16::new(0) }; 6];
 static FOOT_KEYS: [AtomicU16; 11] = [const { AtomicU16::new(0) }; 11];
 static FOOT_ALT_MOVEMENT: [AtomicU16; 4] = [const { AtomicU16::new(0) }; 4];
 static FOOT_KEYS_DOWN: AtomicBool = AtomicBool::new(false);
+static RADIO_KEYS: AtomicU16 = AtomicU16::new(u16::from_le_bytes([b'Q', 0x25]));
+static ITEM_WHEEL_KEYS: AtomicU16 = AtomicU16::new(u16::from_le_bytes([b'Q', b'V']));
+static COVER_KEYS: AtomicU16 = AtomicU16::new(u16::from_le_bytes([b'Q', 0]));
+static DUCK_KEYS: AtomicU16 = AtomicU16::new(u16::from_le_bytes([0x11, 0]));
+static PHONE_BACK_KEYS: AtomicU16 = AtomicU16::new(u16::from_le_bytes([0x08, 0]));
 static CONTEXT_KEYS: AtomicU16 = AtomicU16::new(u16::from_le_bytes([b'E', 0]));
 static ENTER_KEYS: AtomicU16 = AtomicU16::new(u16::from_le_bytes([b'F', 0]));
 static NATIVE_IN_VEHICLE: AtomicBool = AtomicBool::new(false);
@@ -40,7 +45,26 @@ static NATIVE_IN_BOAT: AtomicBool = AtomicBool::new(false);
 static VEHICLE_KEYS: [AtomicU16; 4] = [const { AtomicU16::new(0) }; 4];
 static VEHICLE_KEYS_DOWN: AtomicBool = AtomicBool::new(false);
 static VEHICLE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Any vehicle: car, boat, bike, plane or helicopter.
+static VEHICLE_ANY: AtomicBool = AtomicBool::new(false);
+static FLY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+
+fn matches_vk(bound: u8, key: u8) -> bool {
+    bound != 0
+        && (bound == key
+            || matches!(
+                (bound, key),
+                (0x10, 0xa0 | 0xa1) | (0x11, 0xa2 | 0xa3) | (0x12, 0xa4 | 0xa5)
+            ))
+}
+
+fn pair_matches(atom: &AtomicU16, key: u8) -> bool {
+    atom.load(Relaxed)
+        .to_le_bytes()
+        .into_iter()
+        .any(|vk| matches_vk(vk, key))
+}
 
 pub fn ready() -> bool {
     READY.load(Relaxed)
@@ -53,46 +77,81 @@ pub fn title_mod() -> bool {
 /// The user selector reads the gamepad's A button directly. Use that path
 /// until the relay has seen an active movement binding in play.
 pub fn pad_confirm_key(vk: u8) -> bool {
-    PAD_CONFIRM.load(Relaxed) && vk != 0 && CONFIRM_KEYS.load(Relaxed).to_le_bytes().contains(&vk)
+    PAD_CONFIRM.load(Relaxed) && pair_matches(&CONFIRM_KEYS, vk)
 }
 
 /// The stock loadout opening action reads LB on the controller path.
 pub fn pad_wheel_key(vk: u8) -> bool {
-    TITLE_MOD.load(Relaxed) && vk != 0 && WHEEL_KEYS.load(Relaxed).to_le_bytes().contains(&vk)
+    TITLE_MOD.load(Relaxed) && pair_matches(&WHEEL_KEYS, vk)
+}
+
+/// The Radio keys (Q, Left by default): while driving they are sent as D-pad left only,
+/// the way the controller does it, so the game sees one source and can tell a tap
+/// (indicator) from a hold (radio wheel).
+pub fn pad_radio_key(vk: u8) -> bool {
+    TITLE_MOD.load(Relaxed) && pair_matches(&RADIO_KEYS, vk)
+}
+
+/// True while the game context is any vehicle (car, boat, bike, plane, or helicopter).
+pub fn vehicle_active() -> bool {
+    VEHICLE_ANY.load(Relaxed)
+}
+
+/// True while the game context is a plane or helicopter.
+pub fn fly_active() -> bool {
+    FLY_ACTIVE.load(Relaxed)
+}
+
+/// True when `vk` matches any configured forward/backward movement key.
+pub fn is_forward_or_back_key(vk: u8) -> bool {
+    pair_matches(&FOOT_KEYS[0], vk)
+        || pair_matches(&FOOT_KEYS[1], vk)
+        || pair_matches(&FOOT_ALT_MOVEMENT[0], vk)
+        || pair_matches(&FOOT_ALT_MOVEMENT[1], vk)
 }
 
 /// Look behind and both focus-camera variants use the original right stick click.
 pub fn pad_focus_key(vk: u8) -> bool {
     TITLE_MOD.load(Relaxed)
-        && vk != 0
-        && FOCUS_KEYS.iter().any(|keys| keys.load(Relaxed).to_le_bytes().contains(&vk))
+        && FOCUS_KEYS.iter().any(|keys| pair_matches(keys, vk))
 }
 
 /// The phone follows the stock D-pad. Keep this path available even if a
 /// phone screen does not expose separate native keyboard actions.
 pub fn pad_phone_keys(vk: u8) -> [bool; 4] {
-    let bound =
-        |index: usize| vk != 0 && PHONE_KEYS[index].load(Relaxed).to_le_bytes().contains(&vk);
     [
-        bound(0) || bound(4),
-        bound(1) || bound(5),
-        bound(2),
-        bound(3),
+        pair_matches(&PHONE_KEYS[0], vk) || pair_matches(&PHONE_KEYS[4], vk),
+        pair_matches(&PHONE_KEYS[1], vk) || pair_matches(&PHONE_KEYS[5], vk),
+        pair_matches(&PHONE_KEYS[2], vk),
+        pair_matches(&PHONE_KEYS[3], vk),
     ]
+}
+
+/// Console-only pad channels sampled from configured keyboard/mouse bindings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativePadControls {
+    pub forward: bool,
+    pub back: bool,
+    pub walk_left: bool,
+    pub walk_right: bool,
+    pub fire_dedicated: bool,
+    pub aim: bool,
+    pub melee_dedicated: bool,
+    pub shared_click: bool,
+    pub sprint: bool,
+    pub loot: bool,
+    pub jump: bool,
+    pub wheel: bool,
+    pub focus: bool,
+    pub context: bool,
+    pub b_button: bool,
+    pub rb_button: bool,
 }
 
 /// Samples the user's configured bindings for the handful of console-only pad channels
 /// (wheel, focus/look-behind, sprint, loot/enter, context/unhook, fire, and left stick)
 /// while keeping mouse look and aiming 100% native on device 0 (no aim assist).
-pub fn native_pad_controls(keys: impl Iterator<Item = u8>) -> ([bool; 10], bool, bool, bool) {
-    let matches = |vk: u8, key: u8| {
-        vk != 0
-            && (vk == key
-                || matches!(
-                    (vk, key),
-                    (0x10, 0xa0 | 0xa1) | (0x11, 0xa2 | 0xa3) | (0x12, 0xa4 | 0xa5)
-                ))
-    };
+pub fn native_pad_controls(keys: impl Iterator<Item = u8>) -> NativePadControls {
     let primary = FOOT_KEYS
         .each_ref()
         .map(|key| key.load(Relaxed).to_le_bytes());
@@ -103,45 +162,68 @@ pub fn native_pad_controls(keys: impl Iterator<Item = u8>) -> ([bool; 10], bool,
     let context = CONTEXT_KEYS.load(Relaxed).to_le_bytes();
     let wheel_pair = WHEEL_KEYS.load(Relaxed).to_le_bytes();
     let focus_pairs = FOCUS_KEYS.each_ref().map(|k| k.load(Relaxed).to_le_bytes());
+    let item_wheel = ITEM_WHEEL_KEYS.load(Relaxed).to_le_bytes();
+    let cover = COVER_KEYS.load(Relaxed).to_le_bytes();
+    let duck = DUCK_KEYS.load(Relaxed).to_le_bytes();
+    let phone_back = PHONE_BACK_KEYS.load(Relaxed).to_le_bytes();
 
     let mut held = [false; 11];
+    let mut fire_dedicated = false;
+    let mut melee_dedicated = false;
+    let mut shared_click = false;
     let mut enter_down = false;
     let mut context_down = false;
     let mut wheel_down = false;
     let mut focus_down = false;
+    let mut b_button = false;
+    let mut rb_button = false;
 
     for key in keys {
         for (pressed, pair) in held.iter_mut().zip(primary) {
-            *pressed |= pair.into_iter().any(|vk| matches(vk, key));
+            *pressed |= pair.into_iter().any(|vk| matches_vk(vk, key));
         }
         for (pressed, pair) in held.iter_mut().zip(alternate) {
-            *pressed |= pair.into_iter().any(|vk| matches(vk, key));
+            *pressed |= pair.into_iter().any(|vk| matches_vk(vk, key));
         }
-        enter_down |= enter.into_iter().any(|vk| matches(vk, key));
-        context_down |= context.into_iter().any(|vk| matches(vk, key));
-        wheel_down |= wheel_pair.into_iter().any(|vk| matches(vk, key));
+        let is_fire = primary[4].into_iter().any(|vk| matches_vk(vk, key));
+        let is_melee = primary[6].into_iter().any(|vk| matches_vk(vk, key));
+        if is_fire && is_melee {
+            shared_click = true;
+        } else if is_fire {
+            fire_dedicated = true;
+        } else if is_melee {
+            melee_dedicated = true;
+        }
+        enter_down |= enter.into_iter().any(|vk| matches_vk(vk, key));
+        context_down |= context.into_iter().any(|vk| matches_vk(vk, key));
+        wheel_down |= wheel_pair.into_iter().any(|vk| matches_vk(vk, key));
         focus_down |= focus_pairs
             .iter()
-            .any(|pair| pair.into_iter().any(|vk| matches(*vk, key)));
+            .any(|pair| pair.into_iter().any(|vk| matches_vk(*vk, key)));
+        b_button |= duck.into_iter().any(|vk| matches_vk(vk, key))
+            || phone_back.into_iter().any(|vk| matches_vk(vk, key));
+        rb_button |= item_wheel.into_iter().any(|vk| matches_vk(vk, key))
+            || cover.into_iter().any(|vk| matches_vk(vk, key));
     }
-    let [forward, back, left, right, fire, aim, melee, sprint, loot, loot2, jump] = held;
-    (
-        [
-            forward,
-            back,
-            left,
-            right,
-            fire,
-            aim,
-            melee,
-            sprint,
-            loot || loot2 || enter_down,
-            jump,
-        ],
-        wheel_down,
-        focus_down,
-        context_down,
-    )
+    let [forward, back, walk_left, walk_right, _, aim, _, sprint, loot, loot2, jump] = held;
+    NativePadControls {
+        forward,
+        back,
+        walk_left,
+        walk_right,
+        fire_dedicated,
+        aim,
+        melee_dedicated,
+        shared_click,
+        sprint,
+        loot: loot || loot2 || enter_down,
+        jump,
+        wheel: wheel_down,
+        focus: focus_down,
+        context: context_down,
+        b_button,
+        rb_button,
+    }
 }
 
 /// Sample the original stick, trigger and button controls used on foot.
@@ -202,6 +284,9 @@ fn read_pad_keys(text: &str) {
 }
 
 #[cfg(test)]
+pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 pub(super) fn read_pad_keys(text: &str) {
     read_pad_keys_inner(text);
 }
@@ -210,6 +295,11 @@ fn read_pad_keys_inner(text: &str) {
     for (action, default, target) in [
         ("accept", [0x0d, 0x20], &CONFIRM_KEYS),
         ("wheel", [0x04, 0x09], &WHEEL_KEYS),
+        ("item_wheel", [b'Q', b'V'], &ITEM_WHEEL_KEYS),
+        ("radio", [b'Q', 0x25], &RADIO_KEYS),
+        ("cover", [b'Q', 0], &COVER_KEYS),
+        ("duck", [0x11, 0], &DUCK_KEYS),
+        ("phone_back", [0x08, 0], &PHONE_BACK_KEYS),
         ("look_behind", [b'H', 0], &FOCUS_KEYS[0]),
         ("INPUT_FOCUS_CAM", [b'H', 0], &FOCUS_KEYS[1]),
         ("forward", [b'W', 0], &FOOT_KEYS[0]),
@@ -505,34 +595,40 @@ impl ActionTable {
             let mut enabled = [0];
             entry != 0 && read(entry + 0x41, &mut enabled) && enabled[0] == 1
         };
-        if [
+        let boat_names = [
             "INPUT_VEH_BOAT_ACCELERATE",
             "INPUT_VEH_BOAT_BRAKE",
             "INPUT_VEH_BOAT_TURN_LEFT_ONLY",
             "INPUT_VEH_BOAT_TURN_RIGHT_ONLY",
-        ]
-        .into_iter()
-        .any(vehicle)
-        {
-            Context::Boat
-        } else if [
+        ];
+        let drive_names = ["INPUT_VEH_ACCELERATE", "INPUT_VEH_BRAKE", "INPUT_VEH_CAR_ACCELERATE"];
+        let fly_names = [
             "INPUT_VEH_PLANE_PITCH_UP_ONLY",
             "INPUT_VEH_FLY_PITCH_UP_ONLY",
             "INPUT_VEH_PLANE_THROTTLE_UP",
             "INPUT_VEH_FLY_THROTTLE_UP",
+        ];
+        // Actions that are really active decide first: boat actions can report
+        // as enabled (`entry + 0x41`) in cars and planes, which previously
+        // misclassified them as boats.
+        if fly_names.into_iter().any(active) {
+            Context::Fly
+        } else if [
+            "INPUT_VEH_CAR_ACCELERATE",
+            "INPUT_VEH_CAR_BRAKE",
+            "INPUT_VEH_CAR_TURN_LEFT_ONLY",
         ]
         .into_iter()
         .any(active)
         {
-            Context::Fly
-        } else if [
-            "INPUT_VEH_ACCELERATE",
-            "INPUT_VEH_BRAKE",
-            "INPUT_VEH_CAR_ACCELERATE",
-        ]
-        .into_iter()
-        .any(vehicle)
-        {
+            Context::Drive
+        } else if boat_names.into_iter().any(active) {
+            Context::Boat
+        } else if drive_names.into_iter().any(active) {
+            Context::Drive
+        } else if boat_names.into_iter().any(vehicle) {
+            Context::Boat
+        } else if drive_names.into_iter().any(vehicle) {
             Context::Drive
         } else if active("INPUT_VEH_PUSHBIKE_PEDAL_ALT") {
             Context::Bike
@@ -770,22 +866,21 @@ impl State {
 
     fn follow_context(&mut self) {
         let following = self.held.iter().any(|h| h.follow);
-        if !following && !VEHICLE_KEYS_DOWN.load(Relaxed) && !VEHICLE_ACTIVE.load(Relaxed) {
+        if !following
+            && !VEHICLE_KEYS_DOWN.load(Relaxed)
+            && !VEHICLE_ACTIVE.load(Relaxed)
+            && !VEHICLE_ANY.load(Relaxed)
+        {
             return;
         }
-        if !ActionTable::read(self.base, &mut self.table.entries) {
-            VEHICLE_ACTIVE.store(false, Relaxed);
+        let Some(context) = update_vehicle_context(
+            self.base,
+            &mut self.table,
+            &mut self.last_motion_context,
+            VEHICLE_KEYS_DOWN.load(Relaxed),
+        ) else {
             return;
-        }
-        let context = self.table.context();
-        let vehicle = matches!(context, Context::Drive | Context::Boat);
-        if VEHICLE_KEYS_DOWN.load(Relaxed) && self.last_motion_context != Some(context) {
-            tracing::info!(?context, "active game context for driving keys");
-            self.last_motion_context = Some(context);
-        }
-        if VEHICLE_ACTIVE.swap(vehicle, Relaxed) != vehicle {
-            tracing::info!(active = vehicle, "RAGE vehicle axes");
-        }
+        };
         if !following {
             return;
         }
@@ -801,6 +896,39 @@ impl State {
             self.replace(i, source);
         }
     }
+}
+
+fn update_vehicle_context(
+    base: usize,
+    table: &mut ActionTable,
+    last_context: &mut Option<Context>,
+    log_driving: bool,
+) -> Option<Context> {
+    if !ActionTable::read(base, &mut table.entries) {
+        VEHICLE_ACTIVE.store(false, Relaxed);
+        VEHICLE_ANY.store(false, Relaxed);
+        FLY_ACTIVE.store(false, Relaxed);
+        return None;
+    }
+    let context = table.context();
+    let vehicle = matches!(context, Context::Drive | Context::Boat);
+    // A menu or wheel opened from a vehicle (the radio menu) reports the Menu
+    // context: keep the vehicle state it was opened from.
+    if context != Context::Menu {
+        let any = matches!(context, Context::Drive | Context::Boat | Context::Bike | Context::Fly);
+        let fly = context == Context::Fly;
+        if VEHICLE_ANY.swap(any, Relaxed) != any || FLY_ACTIVE.swap(fly, Relaxed) != fly {
+            tracing::info!(?context, vehicle = any, fly, "vehicle state for the keyboard and mouse");
+        }
+    }
+    if log_driving && *last_context != Some(context) {
+        tracing::info!(?context, "active game context for driving keys");
+        *last_context = Some(context);
+    }
+    if VEHICLE_ACTIVE.swap(vehicle, Relaxed) != vehicle {
+        tracing::info!(active = vehicle, "RAGE vehicle axes");
+    }
+    Some(context)
 }
 
 // Native keys use separate RAGE sources for button and signed axis input.
@@ -1027,6 +1155,9 @@ pub(super) fn mouse_velocity_to_axis(vx: f32, vy: f32, sensitivity: f32, invert_
 pub fn sample_host_mouse(dx: i32, dy: i32, sensitivity: f32, invert_y: bool) {
     if !TITLE_MOD.load(Relaxed) || !ready() {
         return;
+    }
+    if dx != 0 || dy != 0 {
+        crate::mouselook::note_mouse_move();
     }
     if dx != 0 {
         MOUSE_DELTA[0].fetch_add(dx, Relaxed);
@@ -1286,7 +1417,14 @@ pub fn start(base: usize, file: PathBuf) -> std::io::Result<()> {
             if TITLE_MOD.load(Relaxed) {
                 READY.store(true, Relaxed);
                 tracing::info!("host keyboard and mouse transport ready for native RAGE sources");
-                return;
+                let mut table = ActionTable {
+                    entries: Vec::new(),
+                };
+                let mut last_context = None;
+                loop {
+                    std::thread::sleep(Duration::from_millis(50));
+                    update_vehicle_context(base, &mut table, &mut last_context, false);
+                }
             }
             // Subscriber node layout: object, callback, next, and reserved space.
             let node = Box::leak(Box::new([
@@ -1333,6 +1471,7 @@ mod tests {
 
     #[test]
     fn native_pad_controls_respects_rebinds_and_mouse_codes() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         read_pad_keys(
             "# bind forward 5A 00\n\
              # bind back 53 00\n\
@@ -1347,15 +1486,13 @@ mod tests {
              # bind look_behind 48 00\n",
         );
 
-        let ([forward, back, left, right, fire, _aim, _melee, sprint, loot, jump], wheel, focus, context) =
-            native_pad_controls([b'Z', b'Q', 0x7c, 0xa0, b'F', b'E', 0x20, 0x09, b'H'].into_iter());
-        assert!(forward && !back && left && !right);
-        assert!(fire && sprint && loot && jump && wheel && focus && context);
+        let c = native_pad_controls([b'Z', b'Q', 0x7c, 0xa0, b'F', b'E', 0x20, 0x09, b'H'].into_iter());
+        assert!(c.forward && !c.back && c.walk_left && !c.walk_right);
+        assert!(c.shared_click && c.sprint && c.loot && c.jump && c.wheel && c.focus && c.context);
 
         // Mouse 4 (0x05 -> 0x7f) triggers sprint, Middle Mouse (0x04 -> 0x7e) triggers wheel.
-        let ([_, _, _, _, _, _, _, sprint_m4, _, _], wheel_mmb, _, _) =
-            native_pad_controls([0x7f, 0x7e].into_iter());
-        assert!(sprint_m4 && wheel_mmb);
+        let c_mouse = native_pad_controls([0x7f, 0x7e].into_iter());
+        assert!(c_mouse.sprint && c_mouse.wheel);
     }
 
     #[test]

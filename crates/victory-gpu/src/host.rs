@@ -2075,7 +2075,7 @@ const GPU_TWIN_SYNCED: u8 = 3;
 
 /// An open native list holds its allocator exclusively. Limit the number
 /// parked by title workers while waiting for a submission to take them.
-const MOST_PENDING_CLOSES: usize = 64;
+const MOST_PENDING_CLOSES: usize = 256;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -9073,6 +9073,15 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.heap_send(this_submission);
         }
+        if !own {
+            // Drain any already-queued piece and owned buffer uploads early and
+            // signal the copy queue immediately so copy DMA overlaps submission prep.
+            self.pieces_send(this_submission);
+            if crate::shadow::owned_sends_waiting() {
+                self.small_send(this_submission);
+            }
+            self.signal_copies();
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -9393,8 +9402,10 @@ impl Host {
                 ends.retain(|&end| end < lists.len());
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
-                // copies.
-                self.behind_copies(queue);
+                // copies. (`execute_own` only presents textures.)
+                if !own {
+                    self.behind_copies(queue);
+                }
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
@@ -10474,6 +10485,10 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        let (colour_asked, _) = twin.asked();
+        if !colour_asked {
+            return;
+        }
         if self.twin_copy(depth, twin, sub, true) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
@@ -11346,6 +11361,11 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
+        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -12459,7 +12479,7 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
@@ -12657,7 +12677,9 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let interval = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(interval);
+            crate::pipeline::make::adaptive::present(interval, crate::list::last_draws());
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "victory_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -13142,6 +13164,8 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            let warped=crate::dlssfg::warp::present(copy,shown,format,read_now);
+            let texture=warped.as_ref().unwrap_or(texture);
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {

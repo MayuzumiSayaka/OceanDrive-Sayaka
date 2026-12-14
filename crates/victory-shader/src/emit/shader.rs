@@ -793,10 +793,8 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        // Keep strict IEEE f32 semantics (no LLVM `fast` 0x1f flags and no
-        // non-strict `FMad` contraction) to prevent black NaN smudges on
-        // pixel/compute shaders while preserving all safe DXIL optimization passes.
-        self.m.set_fast_fp(false);
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        self.m.set_fast_fp(fast_fp);
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()
@@ -805,10 +803,16 @@ impl Shader {
             .map(|(id, _)| id as u32)
             .collect();
         self.m.set_strict_outputs(strict_outputs);
-        self.m.set_allow_fmad_contract(false);
+        self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            if matches!(
+                super::by_hash::current_hash(),
+                0xeb9a057a81d18c42 | 0xe6ac855a4cddb16d
+            ) {
+                self.m.linearize_screenspace_shadow_atlas();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

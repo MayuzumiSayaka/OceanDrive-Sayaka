@@ -123,6 +123,7 @@ fn replacements() {
     newest_include(&shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
+    let mut expected: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -138,7 +139,9 @@ fn replacements() {
         };
         let from = modified(path);
         if kind != "hlsl" {
-            let to = out.join(format!("{name}.{kind}"));
+            let file_name = format!("{name}.{kind}");
+            expected.insert(file_name.clone());
+            let to = out.join(&file_name);
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -146,12 +149,25 @@ fn replacements() {
             }
             continue;
         }
-        let to = out.join(format!("{name}.dxil"));
+        let file_name = format!("{name}.dxil");
+        expected.insert(file_name.clone());
+        let to = out.join(&file_name);
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
         if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
             failed.push(e);
+        }
+    }
+    if let Ok(existing) = std::fs::read_dir(&out) {
+        for entry in existing.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(file_name) = path.file_name().and_then(|s| s.to_str())
+                && !expected.contains(file_name)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));

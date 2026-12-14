@@ -1,6 +1,7 @@
 // Reusable gaming shell controls for Ocean Drive.
 // C# 5 compatible (.NET Framework 4.0 csc.exe).
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -954,6 +955,271 @@ namespace OceanDrive
 
             using (Pen border = new Pen(Theme.BorderBright, 1f))
                 Draw.DrawRoundRect(g, border, rect, radius);
+        }
+    }
+
+    enum WindowCaptionKind
+    {
+        Minimize,
+        Maximize,
+        Restore,
+        Close
+    }
+
+    class WindowCaptionButton : Control
+    {
+        WindowCaptionKind kind;
+        bool hovered;
+        bool pressed;
+
+        public WindowCaptionButton(WindowCaptionKind kind)
+        {
+            this.kind = kind;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+            TabStop = false;
+            Size = new Size(34, 28);
+            BackColor = Theme.Surface;
+            UpdateAccessibleName();
+        }
+
+        public WindowCaptionKind Kind
+        {
+            get { return kind; }
+            set
+            {
+                if (kind == value) return;
+                kind = value;
+                UpdateAccessibleName();
+                Invalidate();
+            }
+        }
+
+        void UpdateAccessibleName()
+        {
+            switch (kind)
+            {
+                case WindowCaptionKind.Minimize: AccessibleName = "Minimize window"; break;
+                case WindowCaptionKind.Maximize: AccessibleName = "Maximize window"; break;
+                case WindowCaptionKind.Restore: AccessibleName = "Restore window"; break;
+                case WindowCaptionKind.Close: AccessibleName = "Close window"; break;
+            }
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hovered = false; pressed = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) { pressed = true; Invalidate(); }
+            base.OnMouseDown(e);
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (pressed) { pressed = false; Invalidate(); }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color bg = Theme.Surface;
+            Color border = Theme.Border;
+            Color fg = Theme.Dim;
+
+            if (kind == WindowCaptionKind.Close)
+            {
+                if (pressed) { bg = Color.FromArgb(214, 48, 110); border = Theme.Accent; fg = Theme.Back; }
+                else if (hovered) { bg = Theme.Accent; border = Theme.Accent; fg = Theme.Back; }
+            }
+            else
+            {
+                if (pressed) { bg = Theme.CyanSoft; border = Theme.Cyan; fg = Theme.Text; }
+                else if (hovered) { bg = Theme.SurfaceAlt; border = Theme.Cyan; fg = Theme.Text; }
+            }
+
+            Rectangle rect = new Rectangle(0, 0, Math.Max(4, Width - 1), Math.Max(4, Height - 1));
+            using (SolidBrush fill = new SolidBrush(bg))
+                Draw.FillRoundRect(g, fill, rect, 6);
+            using (Pen bp = new Pen(border, 1f))
+                Draw.DrawRoundRect(g, bp, rect, 6);
+
+            float cx = Width / 2f;
+            float cy = Height / 2f;
+            using (Pen glyph = new Pen(fg, 1.75f))
+            {
+                glyph.StartCap = LineCap.Round;
+                glyph.EndCap = LineCap.Round;
+                glyph.LineJoin = LineJoin.Round;
+                if (kind == WindowCaptionKind.Minimize)
+                {
+                    g.DrawLine(glyph, cx - 5f, cy + 2f, cx + 5f, cy + 2f);
+                }
+                else if (kind == WindowCaptionKind.Maximize)
+                {
+                    g.DrawRectangle(glyph, cx - 5f, cy - 4.5f, 10f, 9f);
+                }
+                else if (kind == WindowCaptionKind.Restore)
+                {
+                    g.DrawLine(glyph, cx - 2.5f, cy - 4.5f, cx + 5f, cy - 4.5f);
+                    g.DrawLine(glyph, cx + 5f, cy - 4.5f, cx + 5f, cy + 2.5f);
+                    g.DrawLine(glyph, cx + 5f, cy + 2.5f, cx + 3f, cy + 2.5f);
+                    g.DrawLine(glyph, cx - 2.5f, cy - 4.5f, cx - 2.5f, cy - 2.5f);
+                    g.DrawRectangle(glyph, cx - 5f, cy - 2f, 8f, 7f);
+                }
+                else
+                {
+                    g.DrawLine(glyph, cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f);
+                    g.DrawLine(glyph, cx + 4.5f, cy - 4.5f, cx - 4.5f, cy + 4.5f);
+                }
+            }
+        }
+    }
+
+    static class WindowChrome
+    {
+        public static void EnableDrag(Form form, bool allowDoubleClickMaximize, params Control[] handles)
+        {
+            MouseEventHandler onMouseDown = delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                if (allowDoubleClickMaximize && e.Clicks >= 2)
+                {
+                    form.WindowState = form.WindowState == FormWindowState.Maximized
+                        ? FormWindowState.Normal
+                        : FormWindowState.Maximized;
+                    return;
+                }
+                if (e.Clicks == 1 && form.IsHandleCreated)
+                {
+                    Native.ReleaseCapture();
+                    Native.SendMessage(form.Handle, 0xA1, 0x2, 0);
+                }
+            };
+            foreach (Control handle in handles)
+                if (handle != null) handle.MouseDown += onMouseDown;
+        }
+
+        public static void PaintFrameBorder(Form form, Color borderColor)
+        {
+            form.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                if (form.ClientSize.Width <= 2 || form.ClientSize.Height <= 2) return;
+                Rectangle bar = new Rectangle(0, 0, form.ClientSize.Width, 2);
+                using (LinearGradientBrush accent = new LinearGradientBrush(
+                    bar, Theme.Cyan, Theme.Accent, 0f))
+                    e.Graphics.FillRectangle(accent, bar);
+                if (form.WindowState != FormWindowState.Maximized)
+                {
+                    using (Pen pen = new Pen(borderColor, 1f))
+                        e.Graphics.DrawRectangle(pen, 0, 0, form.ClientSize.Width - 1, form.ClientSize.Height - 1);
+                }
+            };
+        }
+
+        public static void AttachDialogChrome(Form form, bool allowMinimize, Action onClose)
+        {
+            form.FormBorderStyle = FormBorderStyle.None;
+            form.MaximizeBox = false;
+            form.MinimizeBox = allowMinimize;
+            form.ControlBox = false;
+
+            const int margin = 12;
+            const int gap = 6;
+            WindowCaptionButton close = new WindowCaptionButton(WindowCaptionKind.Close)
+            {
+                Location = new Point(Math.Max(margin, form.ClientSize.Width - margin - 34), 10),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
+            close.Click += delegate
+            {
+                if (onClose != null) onClose();
+                else form.Close();
+            };
+            form.Controls.Add(close);
+            close.BringToFront();
+
+            if (allowMinimize)
+            {
+                WindowCaptionButton min = new WindowCaptionButton(WindowCaptionKind.Minimize)
+                {
+                    Location = new Point(Math.Max(margin, close.Left - gap - 34), 10),
+                    Anchor = AnchorStyles.Top | AnchorStyles.Right
+                };
+                min.Click += delegate { form.WindowState = FormWindowState.Minimized; };
+                form.Controls.Add(min);
+                min.BringToFront();
+            }
+
+            EnableDrag(form, false, form);
+            PaintFrameBorder(form, Theme.BorderBright);
+            UiMotion.AttachEntrance(form, 115, 8);
+        }
+
+        public static void ForceFullRepaint(Form form)
+        {
+            if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+            form.PerformLayout();
+            form.Invalidate(true);
+            form.Update();
+            Native.RedrawWindow(form.Handle, IntPtr.Zero, IntPtr.Zero, 0x0585u);
+        }
+    }
+
+    static class UiMotion
+    {
+        public static double EaseOutCubic(double t)
+        {
+            double inv = 1.0 - Math.Max(0.0, Math.Min(1.0, t));
+            return 1.0 - inv * inv * inv;
+        }
+
+        public static void AttachEntrance(Form form, int durationMs, int slidePx)
+        {
+            form.Opacity = 0.0;
+            System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 15 };
+            Stopwatch clock = new Stopwatch();
+            int targetTop = 0;
+            bool sliding = false;
+
+            form.Shown += delegate
+            {
+                if (form.IsDisposed) return;
+                targetTop = form.Top;
+                sliding = slidePx > 0 && form.WindowState == FormWindowState.Normal;
+                if (sliding) form.Top = targetTop + slidePx;
+                clock.Reset();
+                clock.Start();
+                timer.Start();
+            };
+
+            timer.Tick += delegate
+            {
+                if (form.IsDisposed) { timer.Stop(); timer.Dispose(); return; }
+                double t = durationMs <= 0 ? 1.0 : Math.Min(1.0, clock.Elapsed.TotalMilliseconds / durationMs);
+                double e = EaseOutCubic(t);
+                form.Opacity = e;
+                if (sliding && form.WindowState == FormWindowState.Normal)
+                {
+                    int nextTop = targetTop + (int)Math.Round(slidePx * (1.0 - e));
+                    if (form.Top != nextTop) form.Top = nextTop;
+                }
+                if (t >= 1.0)
+                {
+                    timer.Stop();
+                    form.Opacity = 1.0;
+                    if (sliding && form.WindowState == FormWindowState.Normal) form.Top = targetTop;
+                }
+            };
+
+            form.FormClosing += delegate
+            {
+                timer.Stop();
+                if (sliding && form.WindowState == FormWindowState.Normal) form.Top = targetTop;
+                form.Opacity = 1.0;
+            };
+            form.Disposed += delegate { timer.Dispose(); };
         }
     }
 }

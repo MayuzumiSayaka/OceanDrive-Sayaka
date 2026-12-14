@@ -159,6 +159,20 @@ fn wheel() -> MutexGuard<'static, Wheel> {
     WHEEL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn wheel_ms(now: Instant) -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    now.duration_since(*START.get_or_init(|| now)).as_millis() as u64
+}
+
+/// The notch being pressed now, shared with `sample`: `Some(true)` up, `Some(false)` down.
+pub(crate) fn scroll_pulse() -> Option<bool> {
+    match wheel().poll(wheel_ms(Instant::now())) {
+        Some(WHEEL_UP) => Some(true),
+        Some(WHEEL_DOWN) => Some(false),
+        _ => None,
+    }
+}
+
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
 /// and keyboard is on, the window has the focus and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
@@ -756,9 +770,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     }
     let swallowed = SWALLOWED.fetch_and(physical, Relaxed) & physical;
     let ui_pad = super::menumouse::pad(ui, physical);
-    static START: OnceLock<Instant> = OnceLock::new();
-    let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
-    let wheel_key = wheel().poll(ms);
+    let wheel_key = wheel().poll(wheel_ms(now));
     let held = |vk: u8| match vk {
         _ if ui != UiMode::None && (is_mouse_button(vk) || vk == WHEEL_UP || vk == WHEEL_DOWN) => false,
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),

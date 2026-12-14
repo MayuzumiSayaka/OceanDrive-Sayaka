@@ -53,6 +53,9 @@ namespace OceanDrive
         public static extern int SetWindowTheme(IntPtr window, string theme, string classes);
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+        [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr window, int msg, int wParam, int lParam);
+        [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr window, IntPtr updateRect, IntPtr updateRgn, uint flags);
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
         [DllImport("dxgi.dll")] public static extern int CreateDXGIFactory1([In] ref Guid iid, out IDxgiFactory1 factory);
     }
@@ -632,6 +635,7 @@ namespace OceanDrive
             "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "VICTORY_UPSCALER_SCALE", "VICTORY_FRAME_GENERATION", "VICTORY_FRAME_GENERATOR",
             "VICTORY_BVH_QUALITY", "VICTORY_RT_DIRECTIONAL_SHADOWS", "VICTORY_RT_LOCAL_SHADOWS", "VICTORY_RT_LOD_LIGHT_SHADOWS", "VICTORY_RT_DYNAMIC_SHADOWS",
             "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
+            "VICTORY_OWNED",
         };
 
         public static bool SeriesS(Store s)
@@ -782,9 +786,9 @@ namespace OceanDrive
                 promptMode = s.Get("input", "kbm") == "controller" ? "xbox" : "keyboard";
             env["VICTORY_PROMPT_STYLE"] = promptMode;
             env["VICTORY_KEY_PROMPTS"] = (promptMode == "keyboard" || promptMode == "ps") ? "1" : "0";
+            env["VICTORY_LAUNCHER_KEYS"] = "1";
             if (s.Get("input", "kbm") != "controller")
             {
-                env["VICTORY_LAUNCHER_KEYS"] = "1";
                 if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
                 env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
                 env["VICTORY_PC_CONTROLS"] = "1";
@@ -822,6 +826,7 @@ namespace OceanDrive
                 || env.TryGetValue("VICTORY_PC_TEXTURES", out textureRoot) && textureRoot.Length != 0
                 || env.TryGetValue("VICTORY_PC_GEOMETRY", out geometryRoot) && geometryRoot.Length != 0))
                 env["VICTORY_SOFT_VIEWS"] = "1";
+            env["VICTORY_OWNED"] = "9PN4LLBR8RCH";
             return env;
         }
 
@@ -1091,10 +1096,79 @@ namespace OceanDrive
     {
         bool fitted;
 
+        public ScaledForm()
+        {
+            DoubleBuffered = true;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                if (!(this is IntroSplashForm)) cp.ExStyle |= 0x02000000; // WS_EX_COMPOSITED
+                return cp;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MINMAXINFO
+        {
+            public POINT ptReserved;
+            public POINT ptMaxSize;
+            public POINT ptMaxPosition;
+            public POINT ptMinTrackSize;
+            public POINT ptMaxTrackSize;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            const int WmGetMinMaxInfo = 0x0024;
+            if (m.Msg == WmGetMinMaxInfo && FormBorderStyle == FormBorderStyle.None && IsHandleCreated)
+            {
+                Screen screen = Screen.FromHandle(Handle);
+                Rectangle work = screen.WorkingArea;
+                Rectangle bounds = screen.Bounds;
+                MINMAXINFO info = (MINMAXINFO)Marshal.PtrToStructure(m.LParam, typeof(MINMAXINFO));
+                info.ptMaxPosition.X = Math.Abs(work.Left - bounds.Left);
+                info.ptMaxPosition.Y = Math.Abs(work.Top - bounds.Top);
+                info.ptMaxSize.X = work.Width;
+                info.ptMaxSize.Y = work.Height;
+                Marshal.StructureToPtr(info, m.LParam, true);
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
         protected override void OnLoad(EventArgs e)
         {
             if (!fitted) { fitted = true; Scaling.Fit(this); }
             base.OnLoad(e);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible && IsHandleCreated && !(this is IntroSplashForm))
+            {
+                WindowChrome.ForceFullRepaint(this);
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (!IsDisposed && Visible) WindowChrome.ForceFullRepaint(this);
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            }
         }
     }
 
@@ -1129,7 +1203,12 @@ namespace OceanDrive
                 if (SystemInformation.HighContrast) return;
                 int dark = 1;
                 const int ImmersiveDarkMode = 20;
+                const int WindowCornerPreference = 33;
+                const int CornerRound = 2;
                 Native.DwmSetWindowAttribute(form.Handle, ImmersiveDarkMode, ref dark, sizeof(int));
+                int corner = CornerRound;
+                try { Native.DwmSetWindowAttribute(form.Handle, WindowCornerPreference, ref corner, sizeof(int)); }
+                catch (Exception) { }
             };
         }
 
@@ -1319,23 +1398,16 @@ namespace OceanDrive
 
         public LoadingForm()
         {
+            SuspendLayout();
             Text = Brand.Title;
             Theme.StyleWindow(this);
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false; MinimizeBox = false; ControlBox = false;
+            FormBorderStyle = FormBorderStyle.None;
+            MaximizeBox = false; MinimizeBox = true; ControlBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Theme.Back;
+            BackColor = Theme.Panel;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(640, 292);
-
-            GamingCard card = new GamingCard
-            {
-                Location = new Point(14, 14),
-                Size = new Size(612, 264),
-                AccentStripe = Theme.Cyan,
-                TopStripe = true
-            };
-            Controls.Add(card);
+            ClientSize = new Size(612, 264);
+            WindowChrome.PaintFrameBorder(this, Theme.BorderBright);
 
             PictureBox mark = new PictureBox
             {
@@ -1345,30 +1417,45 @@ namespace OceanDrive
                 Size = new Size(34, 34),
                 BackColor = Theme.Panel
             };
-            card.Controls.Add(mark);
+            Controls.Add(mark);
 
             Label kicker = Theme.Label("PREPARING LAUNCH", Theme.Kicker, Theme.Cyan);
             kicker.Location = new Point(66, 17);
-            card.Controls.Add(kicker);
+            Controls.Add(kicker);
 
             Label head = Theme.Label("OCEAN DRIVE", Scaling.Font("Bahnschrift SemiBold", 15f, FontStyle.Bold), Theme.Text);
             head.Location = new Point(66, 33);
-            card.Controls.Add(head);
+            Controls.Add(head);
+
+            WindowCaptionButton closeBtn = new WindowCaptionButton(WindowCaptionKind.Close)
+            {
+                Location = new Point(ClientSize.Width - 14 - 34, 14)
+            };
+            closeBtn.Click += delegate { if (Cancelled != null) Cancelled(); };
+            Controls.Add(closeBtn);
+
+            WindowCaptionButton minBtn = new WindowCaptionButton(WindowCaptionKind.Minimize)
+            {
+                Location = new Point(closeBtn.Left - 6 - 34, 14)
+            };
+            minBtn.Click += delegate { WindowState = FormWindowState.Minimized; };
+            Controls.Add(minBtn);
 
             percentLabel = new Label
             {
-                Location = new Point(386, 22),
-                Size = new Size(204, 30),
+                Location = new Point(332, 14),
+                Size = new Size(184, 30),
                 Font = Scaling.Font("Bahnschrift SemiBold", 13.5f, FontStyle.Bold),
                 ForeColor = Theme.Cyan,
                 BackColor = Theme.Panel,
                 TextAlign = ContentAlignment.MiddleRight,
                 Text = "WORKING..."
             };
-            card.Controls.Add(percentLabel);
+            Controls.Add(percentLabel);
+            WindowChrome.EnableDrag(this, false, this, mark, kicker, head, percentLabel);
 
             Panel rule = new Panel { BackColor = Theme.Border, Location = new Point(22, 66), Size = new Size(568, 1) };
-            card.Controls.Add(rule);
+            Controls.Add(rule);
 
             stage = new Label
             {
@@ -1379,14 +1466,14 @@ namespace OceanDrive
                 BackColor = Theme.Panel,
                 AutoEllipsis = true
             };
-            card.Controls.Add(stage);
+            Controls.Add(stage);
 
             bar = new NeonProgressBar
             {
                 Location = new Point(22, 114),
                 Size = new Size(568, 24)
             };
-            card.Controls.Add(bar);
+            Controls.Add(bar);
 
             detail = new Label
             {
@@ -1397,21 +1484,23 @@ namespace OceanDrive
                 Size = new Size(568, 52),
                 AutoEllipsis = true
             };
-            card.Controls.Add(detail);
+            Controls.Add(detail);
 
             skip = Theme.Button("Skip: compile while playing", false);
             skip.Location = new Point(22, 212);
             skip.Size = new Size(224, 34);
             skip.Visible = false;
             skip.Click += delegate { skip.Enabled = false; if (Skipped != null) Skipped(); };
-            card.Controls.Add(skip);
+            Controls.Add(skip);
 
             Button cancel = Theme.Button("Cancel", false);
             cancel.Location = new Point(486, 212);
             cancel.Size = new Size(104, 34);
             cancel.Click += delegate { if (Cancelled != null) Cancelled(); };
-            card.Controls.Add(cancel);
+            Controls.Add(cancel);
 
+            ResumeLayout(true);
+            UiMotion.AttachEntrance(this, 120, 8);
             FormClosing += delegate { bar.StopAnimation(); };
         }
 
@@ -1600,7 +1689,7 @@ namespace OceanDrive
             new Binding(0, "left", "Move left", 0x41, 0, "INPUT_MOVE_LEFT_ONLY,INPUT_PARACHUTE_TURN_LEFT_ONLY,INPUT_SCRIPT_PAD_LEFT", "move_left"),
             new Binding(0, "right", "Move right", 0x44, 0, "INPUT_MOVE_RIGHT_ONLY,INPUT_PARACHUTE_TURN_RIGHT_ONLY,INPUT_SCRIPT_PAD_RIGHT", "move_right"),
             new Binding(0, "enter", "Enter vehicle / interact", 0x46, 0, "INPUT_ENTER,INPUT_PARACHUTE_DEPLOY,INPUT_PARACHUTE_DETACH", "y"),
-            new Binding(0, "jump", "Jump", 0x20, 0, "INPUT_JUMP,INPUT_DIVE,INPUT_MELEE_BLOCK", "a"),
+            new Binding(0, "jump", "Jump", 0x20, 0, "INPUT_JUMP,INPUT_MELEE_BLOCK", "a"),
             new Binding(0, "sprint", "Sprint", 0x10, 0x05, "INPUT_SPRINT,INPUT_VEH_PUSHBIKE_SPRINT_ALT", "ls"),
             new Binding(0, "melee", "Melee / use (X)", 0x01, 0x58, "INPUT_MELEE_ATTACK_LIGHT,INPUT_MELEE_ATTACK,INPUT_MELEE_GRAPPLE", "x"),
             new Binding(0, "fire", "Fire weapon", 0x01, 0x43, "INPUT_ATTACK,INPUT_SKIP_CUTSCENE", "rt"),
@@ -1708,7 +1797,7 @@ namespace OceanDrive
             }
         }
 
-        const string DefaultCatalog = "# default-catalog 7";
+        const string DefaultCatalog = "# default-catalog 8";
 
         public readonly int[] Keys = new int[Rows.Length * 2];
 
@@ -1734,7 +1823,7 @@ namespace OceanDrive
             bool upgradeProfile = Array.IndexOf(lines, DefaultCatalog) < 0;
             bool fromCatalogFive = Array.IndexOf(lines, "# default-catalog 5") >= 0;
             bool fromCatalogSix = Array.IndexOf(lines, "# default-catalog 6") >= 0;
-            bool upgradeLoot = upgradeProfile && !fromCatalogFive && !fromCatalogSix && Array.IndexOf(lines, "# default-catalog 3") < 0 && Array.IndexOf(lines, "# default-catalog 4") < 0;
+            bool upgradeLoot = upgradeProfile && !fromCatalogFive && !fromCatalogSix && Array.IndexOf(lines, "# default-catalog 7") < 0 && Array.IndexOf(lines, "# default-catalog 3") < 0 && Array.IndexOf(lines, "# default-catalog 4") < 0;
             foreach (string line in lines)
             {
                 if (!line.StartsWith("# bind ", StringComparison.Ordinal)) continue;
@@ -1845,6 +1934,10 @@ namespace OceanDrive
         readonly Label sensitivityValue;
         readonly List<NavButton> formTabs = new List<NavButton>();
         readonly List<Panel> formTabPages = new List<Panel>();
+        System.Windows.Forms.Timer tabAnimTimer;
+        readonly Stopwatch tabAnimClock = new Stopwatch();
+        Panel animTabPage;
+        int tabBaseTop = -1;
         Button listening;
         bool justBound;
         bool filling;   // (setting the boxes saves nothing)
@@ -1853,7 +1946,8 @@ namespace OceanDrive
         {
             Text = Brand.Name + " controls";
             Theme.StyleWindow(this);
-            FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false;
+            ClientSize = new Size(928, 600);
+            WindowChrome.AttachDialogChrome(this, false, delegate { Close(); });
             ShowInTaskbar = false; TopMost = overGame; KeyPreview = true;
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Theme.Back; ForeColor = Theme.Text; Font = Theme.Body;
@@ -1865,6 +1959,7 @@ namespace OceanDrive
             Label vehicleHint = Theme.Label("Walking, driving, and flying controls switch automatically in-game.", Theme.Small, Theme.Cyan);
             vehicleHint.Location = new Point(26, 75);
             Controls.AddRange(new Control[] { head, hint, vehicleHint });
+            WindowChrome.EnableDrag(this, false, head, hint, vehicleHint);
 
             // Gamified category tab bar
             int tabCount = ActionBindings.Groups.Length + 1;
@@ -1983,16 +2078,48 @@ namespace OceanDrive
             mouseCard.Controls.AddRange(new Control[] { mouse, mouseLbl, invert, invLbl, sl, sensitivity, sensitivityValue, defaults, done });
             ClientSize = new Size(24 + 880 + 24, mouseCard.Bottom + 20);
             Fill();
+            FormClosing += delegate { SnapFormTabAnim(); if (tabAnimTimer != null) { tabAnimTimer.Dispose(); tabAnimTimer = null; } };
+        }
+
+        void SnapFormTabAnim()
+        {
+            if (tabAnimTimer != null) tabAnimTimer.Stop();
+            if (animTabPage != null && tabBaseTop >= 0) animTabPage.Top = tabBaseTop;
+            animTabPage = null;
         }
 
         void SelectFormTab(int index)
         {
             StopListening();
+            if (tabBaseTop < 0 && formTabPages.Count > 0) tabBaseTop = formTabPages[0].Top;
+            SnapFormTabAnim();
             for (int i = 0; i < formTabs.Count; i++)
             {
                 bool active = i == index;
                 formTabs[i].Selected = active;
                 formTabPages[i].Visible = active;
+            }
+            if (Visible && index >= 0 && index < formTabPages.Count && tabBaseTop >= 0)
+            {
+                const int DurationMs = 100;
+                const int SlidePx = 10;
+                animTabPage = formTabPages[index];
+                animTabPage.Top = tabBaseTop + SlidePx;
+                if (tabAnimTimer == null)
+                {
+                    tabAnimTimer = new System.Windows.Forms.Timer { Interval = 15 };
+                    tabAnimTimer.Tick += delegate
+                    {
+                        if (IsDisposed || animTabPage == null) { if (tabAnimTimer != null) tabAnimTimer.Stop(); return; }
+                        double t = Math.Min(1.0, tabAnimClock.Elapsed.TotalMilliseconds / DurationMs);
+                        double e = UiMotion.EaseOutCubic(t);
+                        animTabPage.Top = tabBaseTop + (int)Math.Round(SlidePx * (1.0 - e));
+                        if (t >= 1.0) SnapFormTabAnim();
+                    };
+                }
+                tabAnimClock.Reset();
+                tabAnimClock.Start();
+                tabAnimTimer.Start();
             }
         }
 
@@ -2180,13 +2307,43 @@ namespace OceanDrive
 
     class MenuForm : ScaledForm
     {
-        readonly OptionsPanel panel;
-        readonly Label waiting;
+        readonly Store store;
+        readonly Card card;
+        readonly List<Opt> trackedOptions = new List<Opt>();
+        readonly Dictionary<string, string> atStart = new Dictionary<string, string>();
+        readonly List<LauncherPage> pages = new List<LauncherPage>();
+        readonly SettingsPage settingsPage;
+        readonly ControlsPage controlsPage;
+        readonly Panel shellSidebar, shellFooter, sidebarRule, headerRule, footerRule;
+        readonly Label pageTitle, pageSubtitle, waiting, versionLabel;
+        readonly PlayCtaButton backButton;
+        readonly WindowCaptionButton closeButton;
+        System.Windows.Forms.Timer pageAnimTimer;
+        readonly Stopwatch pageAnimClock = new Stopwatch();
+        Panel animPage;
+        int currentPage = -1;
+        int pageBaseTop;
+        int titleBaseLeft;
+        int subBaseLeft;
+        bool layoutBasesCaptured;
+
         public event Action Back, Restart, Quit;
         public event Action<Opt> Changed;
 
         public MenuForm(Store store, Card card)
         {
+            this.store = store;
+            this.card = card;
+            foreach (Opt o in Settings.Options(card))
+            {
+                if (!o.Live)
+                {
+                    trackedOptions.Add(o);
+                    atStart[o.Key] = store.Get(o.Key, o.Otherwise);
+                }
+            }
+
+            SuspendLayout();
             Text = Brand.Name + " settings";
             Theme.StyleWindow(this);
             FormBorderStyle = FormBorderStyle.None;
@@ -2194,46 +2351,291 @@ namespace OceanDrive
             StartPosition = FormStartPosition.Manual;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(680, 520);
-            Padding = new Padding(1);
-            Label head = Theme.Label("Settings", Theme.Head, Theme.Text);
-            head.Location = new Point(28, 20);
-            Label note = Theme.Label("F1 or Esc: back to the game. The game keeps running behind this menu.", Theme.Small, Theme.Dim);
-            note.Location = new Point(30, 58);
-            panel = new OptionsPanel(store, card, true, 624);
-            panel.Location = new Point(28, 88);
-            panel.Changed += delegate(Opt o) { Count(); if (Changed != null) Changed(o); };
-            waiting = Theme.Label("", Theme.Small, Theme.Accent);
-            waiting.Location = new Point(30, 88 + panel.Height + 2);
-            Label other = Theme.Label("Game folder, Streamline folder and further switches: in the launcher window, after quitting.", Theme.Small, Theme.Dim);
-            other.Location = new Point(30, 88 + panel.Height + 22);
-            int by = 88 + panel.Height + 52;
-            Button back = Theme.Button("Back to the game", true);
-            back.Location = new Point(28, by); back.Width = 160;
-            Button keys = Theme.Button("Controls", false);
-            keys.Location = new Point(198, by); keys.Width = 130;
-            keys.Click += delegate { using (ControlsForm f = new ControlsForm(true)) f.ShowDialog(this); };
-            back.Click += delegate { if (Back != null) Back(); };
-            Button restart = Theme.Button("Restart the game", false);
-            restart.Location = new Point(338, by); restart.Width = 150;
+            ClientSize = new Size(1180, 740);
+            WindowChrome.PaintFrameBorder(this, Theme.BorderBright);
+
+            Panel sidebar = new Panel { BackColor = Theme.Surface, Location = new Point(1, 1), Size = new Size(220, 738) };
+            shellSidebar = sidebar;
+            PictureBox mark = new PictureBox
+            {
+                Image = Brand.AppIcon.ToBitmap(),
+                SizeMode = PictureBoxSizeMode.Zoom,
+                Location = new Point(18, 20),
+                Size = new Size(32, 32)
+            };
+            sidebar.Controls.Add(mark);
+            Label name = Theme.Label("OCEAN DRIVE", Scaling.Font("Bahnschrift SemiBold", 13.5f, FontStyle.Bold), Theme.Text);
+            name.Location = new Point(58, 18); sidebar.Controls.Add(name);
+            Label byline = Theme.Label("IN-GAME MENU", Theme.Kicker, Theme.Cyan);
+            byline.Location = new Point(60, 42); sidebar.Controls.Add(byline);
+            Panel brandRule = new Panel { BackColor = Theme.Border, Location = new Point(16, 68), Size = new Size(188, 1) };
+            sidebar.Controls.Add(brandRule);
+
+            int navY = 82;
+            Label menuGroup = Theme.Label("MENU", Theme.Kicker, Theme.Muted);
+            menuGroup.Location = new Point(20, navY);
+            sidebar.Controls.Add(menuGroup);
+            navY += 20;
+
+            string[] pageDefs = {
+                "graphics|Graphics & system|\u2699|Tune display, upscaling, ray tracing, and live performance options.",
+                "controls|Controls|\u2328|Test controller/keyboard input and customize keybindings."
+            };
+            for (int i = 0; i < pageDefs.Length; i++)
+            {
+                string[] parts = pageDefs[i].Split('|');
+                int selected = i;
+                NavButton nav = new NavButton
+                {
+                    Text = parts[1],
+                    Glyph = parts[2],
+                    Location = new Point(16, navY),
+                    Size = new Size(188, 36),
+                    AccessibleName = parts[1]
+                };
+                nav.Click += delegate { SelectPage(selected); };
+                sidebar.Controls.Add(nav);
+
+                Panel content = new Panel
+                {
+                    Location = new Point(252, 98),
+                    Size = new Size(900, 548),
+                    BackColor = Theme.Back,
+                    AutoScroll = true,
+                    Visible = false
+                };
+                Controls.Add(content);
+
+                pages.Add(new LauncherPage
+                {
+                    Key = parts[0],
+                    Title = parts[1],
+                    Subtitle = parts[3],
+                    Glyph = parts[2],
+                    Button = nav,
+                    Content = content
+                });
+                navY += 42;
+            }
+
+            Panel toolsRule = new Panel { BackColor = Theme.Border, Location = new Point(16, navY + 10), Size = new Size(188, 1) };
+            sidebar.Controls.Add(toolsRule);
+            Label sessionLabel = Theme.Label("SESSION", Theme.Kicker, Theme.Muted);
+            sessionLabel.Location = new Point(20, navY + 22);
+            sidebar.Controls.Add(sessionLabel);
+            int actionY = navY + 46;
+
+            SidebarActionButton restart = new SidebarActionButton
+            {
+                Text = "Restart game",
+                Glyph = "\u21BB",
+                AccentColor = Theme.Gold,
+                Location = new Point(16, actionY),
+                Size = new Size(188, 36),
+                AccessibleName = "Restart the game"
+            };
             restart.Click += delegate
             {
-                if (Ask("Restart the game now?\n\nSettings marked \"after restart\" take effect. Progress since the title's last save is lost.") && Restart != null) Restart();
+                if (Ask("Restart the game now?\n\nSettings marked \"after restart\" take effect. Progress since the title's last save is lost.") && Restart != null)
+                    Restart();
             };
-            Button quit = Theme.Button("Quit the game", false);
-            quit.Location = new Point(498, by); quit.Width = 154;
+            sidebar.Controls.Add(restart);
+
+            SidebarActionButton quit = new SidebarActionButton
+            {
+                Text = "Quit game",
+                Glyph = "\u2715",
+                AccentColor = Theme.Accent,
+                Location = new Point(16, actionY + 42),
+                Size = new Size(188, 36),
+                AccessibleName = "Quit the game"
+            };
             quit.Click += delegate
             {
-                if (Ask("Quit the game?\n\nProgress since the title's last save is lost.") && Quit != null) Quit();
+                if (Ask("Quit the game?\n\nProgress since the title's last save is lost.") && Quit != null)
+                    Quit();
             };
-            Controls.AddRange(new Control[] { head, note, panel, waiting, other, back, keys, restart, quit });
-            ClientSize = new Size(680, by + 34 + 26);
-            KeyDown += delegate(object sender, KeyEventArgs e) { if ((e.KeyCode == Keys.Escape || e.KeyCode == Keys.F1) && Back != null) Back(); };
-            Paint += delegate(object sender, PaintEventArgs e)
+            sidebar.Controls.Add(quit);
+
+            versionLabel = Theme.Label("Ocean Drive v" + Updates.Version, Theme.Small, Theme.Muted);
+            versionLabel.Location = new Point(20, 700);
+            sidebar.Controls.Add(versionLabel);
+            Controls.Add(sidebar);
+
+            sidebarRule = new Panel { BackColor = Theme.Border, Location = new Point(221, 2), Size = new Size(1, 736) };
+            Controls.Add(sidebarRule);
+
+            pageTitle = Theme.Label("Graphics & system", Theme.Head, Theme.Text);
+            pageTitle.Location = new Point(252, 18); Controls.Add(pageTitle);
+            pageSubtitle = Theme.Label("", Theme.Body, Theme.Dim);
+            pageSubtitle.Location = new Point(254, 54); Controls.Add(pageSubtitle);
+            headerRule = new Panel { BackColor = Theme.Border, Location = new Point(252, 86), Size = new Size(900, 1) };
+            Controls.Add(headerRule);
+
+            closeButton = new WindowCaptionButton(WindowCaptionKind.Close) { Location = new Point(1134, 12) };
+            closeButton.Click += delegate { if (Back != null) Back(); };
+            Controls.Add(closeButton);
+            closeButton.BringToFront();
+            WindowChrome.EnableDrag(this, false, this, sidebar, mark, name, byline, pageTitle, pageSubtitle);
+
+            settingsPage = new SettingsPage(store, card, pages[0].Content);
+            settingsPage.Changed += delegate(Opt o) { Count(); if (Changed != null) Changed(o); };
+            settingsPage.RecommendRequested += delegate
             {
-                using (Pen p = new Pen(Theme.Accent)) e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+                if (Recommended.Ask(this, store, card, false))
+                {
+                    settingsPage.Fill();
+                    Count();
+                    if (Changed != null) Changed(null);
+                }
             };
+
+            controlsPage = new ControlsPage(this, store, pages[1].Content);
+            controlsPage.InputModeChanged += delegate { settingsPage.Fill(); Count(); };
+
+            Panel footer = new Panel { BackColor = Theme.Surface, Location = new Point(222, 661), Size = new Size(957, 78) };
+            shellFooter = footer;
+            footerRule = new Panel { BackColor = Theme.Border, Location = Point.Empty, Size = new Size(957, 1) };
+            footer.Controls.Add(footerRule);
+            waiting = new Label
+            {
+                Font = Theme.Small,
+                ForeColor = Theme.Dim,
+                BackColor = Theme.Surface,
+                Location = new Point(30, 14),
+                Size = new Size(630, 50),
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            footer.Controls.Add(waiting);
+            backButton = new PlayCtaButton { Text = "Back to game", Sublabel = "F1 OR ESC", Location = new Point(682, 11), Size = new Size(246, 56) };
+            backButton.Click += delegate { if (Back != null) Back(); };
+            footer.Controls.Add(backButton);
+            Controls.Add(footer);
+            AcceptButton = backButton;
+
+            SelectPage(0);
+            KeyDown += delegate(object sender, KeyEventArgs e) { if ((e.KeyCode == Keys.Escape || e.KeyCode == Keys.F1) && Back != null) Back(); };
+            FormClosing += delegate
+            {
+                SnapPageAnim();
+                settingsPage.SaveExtra();
+                controlsPage.StopPolling();
+                if (pageAnimTimer != null) { pageAnimTimer.Dispose(); pageAnimTimer = null; }
+            };
+            settingsPage.Fill();
             Count();
+            ResumeLayout(true);
+            UiMotion.AttachEntrance(this, 120, 8);
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            ApplyLayout();
+        }
+
+        void ApplyLayout()
+        {
+            if (shellSidebar == null || shellFooter == null || pages.Count == 0) return;
+            SnapPageAnim();
+            if (!layoutBasesCaptured)
+            {
+                layoutBasesCaptured = true;
+                pageBaseTop = pages[0].Content.Top;
+                titleBaseLeft = pageTitle.Left;
+                subBaseLeft = pageSubtitle.Left;
+            }
+            SuspendLayout();
+            AutoScroll = false; AutoScrollMinSize = Size.Empty;
+            shellSidebar.Height = Math.Max(120, ClientSize.Height - 2);
+            shellSidebar.Top = 1;
+            if (versionLabel != null)
+                versionLabel.Top = Math.Max(80, shellSidebar.Height - Math.Max(36, versionLabel.Height * 2 + 6));
+            sidebarRule.Left = shellSidebar.Right;
+            sidebarRule.Top = 2;
+            sidebarRule.Height = Math.Max(120, ClientSize.Height - 4);
+            shellFooter.Left = sidebarRule.Right;
+            shellFooter.Top = Math.Max(80, ClientSize.Height - shellFooter.Height - 1);
+            shellFooter.Width = Math.Max(160, ClientSize.Width - shellFooter.Left - 1);
+            footerRule.Width = shellFooter.Width;
+
+            int gap = Math.Max(18, shellSidebar.Width / 8);
+            int capPad = Math.Max(10, closeButton.Width / 3);
+            closeButton.Top = Math.Max(8, closeButton.Height / 3);
+            closeButton.Left = Math.Max(capPad, ClientSize.Width - capPad - closeButton.Width);
+
+            int headerRightLimit = Math.Max(200, closeButton.Left - gap / 2);
+            pageTitle.MaximumSize = new Size(Math.Max(120, headerRightLimit - pageTitle.Left), 0);
+            backButton.Left = shellFooter.Width - gap - backButton.Width;
+            backButton.Top = Math.Max(6, (shellFooter.Height - backButton.Height) / 2);
+            waiting.Width = Math.Max(40, backButton.Left - waiting.Left - gap);
+            headerRule.Width = Math.Max(160, ClientSize.Width - headerRule.Left - gap);
+            foreach (LauncherPage entry in pages)
+            {
+                entry.Content.Height = Math.Max(80, shellFooter.Top - entry.Content.Top - gap / 2);
+                entry.Content.Width = Math.Max(160, ClientSize.Width - entry.Content.Left - gap);
+            }
+            pageSubtitle.AutoSize = false; pageSubtitle.AutoEllipsis = true;
+            pageSubtitle.Size = new Size(Math.Max(120, Math.Min(pages[0].Content.Width, headerRightLimit - pageSubtitle.Left)), Math.Max(24, gap));
+            ResumeLayout(true);
+            Invalidate();
+        }
+
+        void SnapPageAnim()
+        {
+            if (pageAnimTimer != null) pageAnimTimer.Stop();
+            if (layoutBasesCaptured)
+            {
+                if (animPage != null) animPage.Top = pageBaseTop;
+                pageTitle.Left = titleBaseLeft;
+                pageSubtitle.Left = subBaseLeft;
+            }
+            animPage = null;
+        }
+
+        public void SelectPage(int selected)
+        {
+            bool changed = selected != currentPage;
+            currentPage = selected;
+            if (layoutBasesCaptured) SnapPageAnim();
+            for (int i = 0; i < pages.Count; i++)
+            {
+                bool active = i == selected;
+                pages[i].Content.Visible = active;
+                pages[i].Button.Selected = active;
+            }
+            pageTitle.Text = pages[selected].Title;
+            pageSubtitle.Text = pages[selected].Subtitle;
+            if (controlsPage != null) controlsPage.SetActive(Visible && pages[selected].Key == "controls");
+
+            if (Visible && changed && layoutBasesCaptured)
+            {
+                const int DurationMs = 115;
+                const int SlideY = 14;
+                const int SlideX = 10;
+                animPage = pages[selected].Content;
+                animPage.Top = pageBaseTop + SlideY;
+                pageTitle.Left = titleBaseLeft + SlideX;
+                pageSubtitle.Left = subBaseLeft + SlideX;
+                if (pageAnimTimer == null)
+                {
+                    pageAnimTimer = new System.Windows.Forms.Timer { Interval = 15 };
+                    pageAnimTimer.Tick += delegate
+                    {
+                        if (IsDisposed || animPage == null) { if (pageAnimTimer != null) pageAnimTimer.Stop(); return; }
+                        double t = Math.Min(1.0, pageAnimClock.Elapsed.TotalMilliseconds / DurationMs);
+                        double e = UiMotion.EaseOutCubic(t);
+                        animPage.Top = pageBaseTop + (int)Math.Round(SlideY * (1.0 - e));
+                        int dx = (int)Math.Round(SlideX * (1.0 - e));
+                        pageTitle.Left = titleBaseLeft + dx;
+                        pageSubtitle.Left = subBaseLeft + dx;
+                        if (t >= 1.0) SnapPageAnim();
+                    };
+                }
+                pageAnimClock.Reset();
+                pageAnimClock.Start();
+                pageAnimTimer.Start();
+            }
         }
 
         bool Ask(string text)
@@ -2243,11 +2645,39 @@ namespace OceanDrive
 
         void Count()
         {
-            int n = panel.WaitingForRestart();
-            waiting.Text = n == 0 ? "" : n == 1 ? "1 changed setting takes effect after a restart of the game." : n + " changed settings take effect after a restart of the game.";
+            int n = 0;
+            foreach (Opt o in trackedOptions)
+                if (atStart[o.Key] != store.Get(o.Key, o.Otherwise)) n++;
+            if (n == 0)
+            {
+                waiting.Text = "Press F1 or Esc to return to the game. Live changes apply immediately.";
+                waiting.ForeColor = Theme.Dim;
+            }
+            else
+            {
+                waiting.Text = n == 1
+                    ? "1 changed setting takes effect after restarting the game."
+                    : n + " changed settings take effect after restarting the game.";
+                waiting.ForeColor = Theme.Gold;
+            }
         }
 
-        public void Refill() { panel.Fill(); Count(); }
+        public void PrepareOpen()
+        {
+            Opacity = 1.0;
+            SelectPage(0);
+            Refill();
+            if (controlsPage != null) controlsPage.SyncInputMode();
+        }
+
+        public void OnHide()
+        {
+            SnapPageAnim();
+            settingsPage.SaveExtra();
+            if (controlsPage != null) controlsPage.SetActive(false);
+        }
+
+        public void Refill() { settingsPage.Fill(); Count(); }
     }
 
     class CreditsForm : ScaledForm
@@ -2255,15 +2685,17 @@ namespace OceanDrive
         public CreditsForm()
         {
             Text = "Ocean Drive - Credits";
-            Icon = Brand.AppIcon;
+            Theme.StyleWindow(this);
             BackColor = Theme.Back;
             ForeColor = Theme.Text;
             Font = Theme.Body;
             StartPosition = FormStartPosition.CenterParent;
             MinimumSize = new Size(560, 420);
             ClientSize = new Size(680, 600);
+            WindowChrome.AttachDialogChrome(this, false, delegate { Close(); });
             Label heading = Theme.Label("Ocean Drive by SpaYco", Theme.Head, Theme.Text);
             heading.Location = new Point(24, 20); heading.AutoSize = true;
+            WindowChrome.EnableDrag(this, false, heading);
             RichTextBox text = new RichTextBox();
             text.Location = new Point(24, 64); text.Size = new Size(632, 470);
             text.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
@@ -2299,7 +2731,8 @@ namespace OceanDrive
         readonly List<LauncherPage> pages = new List<LauncherPage>();
         readonly List<NavButton> navigation = new List<NavButton>();
         readonly Panel shellSidebar, shellFooter, sidebarRule, headerRule, footerRule;
-        readonly Label pageTitle, pageSubtitle, libraryState, libraryPath;
+        readonly Label pageTitle, pageSubtitle, libraryState, libraryPath, versionLabel;
+        readonly WindowCaptionButton winMinButton, winMaxButton, winCloseButton;
         readonly HeroBanner heroBanner;
         readonly PillBadge badgeRes, badgeUpscaler, badgeFg, badgeRt, badgeTrainer, badgeProfile;
         readonly Label updateStatus, updateVersion;
@@ -2310,6 +2743,14 @@ namespace OceanDrive
         readonly NavButton updatesNav, trainerNav;
         readonly TrainerPage trainerHub;
         readonly ProgressBar updateProgress;
+        System.Windows.Forms.Timer pageAnimTimer;
+        readonly Stopwatch pageAnimClock = new Stopwatch();
+        Panel animPage;
+        int currentPage = -1;
+        int pageBaseTop;
+        int titleBaseLeft;
+        int subBaseLeft;
+        bool layoutBasesCaptured;
         ReleaseUpdate availableUpdate;
         bool updateBusy;
         bool installingUpdate;
@@ -2418,14 +2859,18 @@ namespace OceanDrive
                     if (exe != null) { store.Set("game_exe", Path.GetFullPath(exe)); store.Save(); }
                 }
             }
+            SuspendLayout();
             Text = Brand.Title;
             Theme.StyleWindow(this);
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.None;
+            MaximizeBox = true;
+            MinimizeBox = true;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             ClientSize = new Size(1240, 820);
+            MinimumSize = new Size(980, 640);
+            WindowChrome.PaintFrameBorder(this, Theme.BorderBright);
             Panel sidebar = new Panel { BackColor = Theme.Surface, Location = Point.Empty, Size = new Size(248, 820) };
             shellSidebar = sidebar;
             PictureBox mark = new PictureBox { Image = Brand.AppIcon.ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom,
@@ -2552,8 +2997,21 @@ namespace OceanDrive
             };
             stopKillingGames.Click += delegate { Process.Start("https://www.stopkillinggames.com/"); };
             sidebar.Controls.Add(stopKillingGames);
+
+            LogoLinkCard freePalestine = new LogoLinkCard
+            {
+                Text = "Free Palestine",
+                Logo = Draw.LoadResourceImage("OceanDrive.FreePalestineLogo"),
+                AccentColor = Theme.Good,
+                Location = new Point(18, toolY + 192),
+                Size = new Size(212, 62),
+                AccessibleName = "Free Palestine \u2014 Support Palestinian Humanitarian Aid (PCRF)"
+            };
+            freePalestine.Click += delegate { Process.Start("https://www.pcrf.net/"); };
+            sidebar.Controls.Add(freePalestine);
             Label version = Theme.Label("Ocean Drive v" + Updates.Version, Theme.Small, Theme.Muted);
             version.Location = new Point(22, 778); sidebar.Controls.Add(version);
+            versionLabel = version;
             Controls.Add(sidebar);
 
             sidebarRule = new Panel { BackColor = Theme.Border, Location = new Point(248, 0), Size = new Size(1, 820) };
@@ -2565,6 +3023,21 @@ namespace OceanDrive
             pageSubtitle.Location = new Point(286, 58); Controls.Add(pageSubtitle);
             headerRule = new Panel { BackColor = Theme.Border, Location = new Point(284, 92), Size = new Size(920, 1) };
             Controls.Add(headerRule);
+
+            winCloseButton = new WindowCaptionButton(WindowCaptionKind.Close) { Location = new Point(1192, 12) };
+            winCloseButton.Click += delegate { Close(); };
+            winMaxButton = new WindowCaptionButton(WindowCaptionKind.Maximize) { Location = new Point(1152, 12) };
+            winMaxButton.Click += delegate
+            {
+                WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+            };
+            winMinButton = new WindowCaptionButton(WindowCaptionKind.Minimize) { Location = new Point(1112, 12) };
+            winMinButton.Click += delegate { WindowState = FormWindowState.Minimized; };
+            Controls.AddRange(new Control[] { winMinButton, winMaxButton, winCloseButton });
+            winMinButton.BringToFront();
+            winMaxButton.BringToFront();
+            winCloseButton.BringToFront();
+            WindowChrome.EnableDrag(this, true, this, sidebar, mark, name, byline, pageTitle, pageSubtitle);
 
             // Page 0: Home / Play
             Panel homePage = pages[0].Content;
@@ -2802,13 +3275,20 @@ namespace OceanDrive
             Shown += delegate { FirstStart(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
+                SnapPageAnim();
                 settingsPage.SaveExtra();
                 if (installingUpdate) { e.Cancel = true; status.Text = "Please wait for the update operation to finish."; }
                 else if (game != null && !quitting) { e.Cancel = true; controlsPage.SetActive(false); Hide(); }
-                else { controlsPage.StopPolling(); }
+                else
+                {
+                    controlsPage.StopPolling();
+                    if (pageAnimTimer != null) { pageAnimTimer.Dispose(); pageAnimTimer = null; }
+                }
             };
             ShowPaths();
             settingsPage.Fill();
+            ResumeLayout(true);
+            UiMotion.AttachEntrance(this, 140, 10);
         }
 
         void ShowCredits()
@@ -2817,20 +3297,43 @@ namespace OceanDrive
             else credits.Activate();
         }
 
-        protected override void OnLoad(EventArgs e)
+        void ApplyShellLayout()
         {
-            base.OnLoad(e);
-            // Scale once, then fit the shell to the actual work area. Scroll the pages,
-            // rather than hiding the Play button below a whole-window scrollbar.
+            if (shellSidebar == null || shellFooter == null || pages.Count == 0) return;
+            SnapPageAnim();
+            if (!layoutBasesCaptured)
+            {
+                layoutBasesCaptured = true;
+                pageBaseTop = pages[0].Content.Top;
+                titleBaseLeft = pageTitle.Left;
+                subBaseLeft = pageSubtitle.Left;
+            }
+            SuspendLayout();
             AutoScroll = false; AutoScrollMinSize = Size.Empty;
-            shellSidebar.Height = ClientSize.Height;
+            shellSidebar.Height = Math.Max(120, ClientSize.Height - 2);
+            shellSidebar.Top = 1;
+            if (versionLabel != null)
+                versionLabel.Top = Math.Max(80, shellSidebar.Height - Math.Max(42, versionLabel.Height * 2 + 8));
             sidebarRule.Left = shellSidebar.Right;
-            sidebarRule.Height = ClientSize.Height;
+            sidebarRule.Top = 2;
+            sidebarRule.Height = Math.Max(120, ClientSize.Height - 4);
             shellFooter.Left = sidebarRule.Right;
-            shellFooter.Top = ClientSize.Height - shellFooter.Height;
-            shellFooter.Width = ClientSize.Width - shellFooter.Left;
+            shellFooter.Top = Math.Max(80, ClientSize.Height - shellFooter.Height - 1);
+            shellFooter.Width = Math.Max(160, ClientSize.Width - shellFooter.Left - 1);
             footerRule.Width = shellFooter.Width;
             int gap = Math.Max(20, shellSidebar.Width / 7);
+            int btnGap = Math.Max(4, winCloseButton.Width / 5);
+            int capPad = Math.Max(10, winCloseButton.Width / 3);
+            winCloseButton.Top = Math.Max(8, winCloseButton.Height / 3);
+            winMaxButton.Top = winCloseButton.Top;
+            winMinButton.Top = winCloseButton.Top;
+            winCloseButton.Left = Math.Max(capPad, ClientSize.Width - capPad - winCloseButton.Width);
+            winMaxButton.Left = winCloseButton.Left - btnGap - winMaxButton.Width;
+            winMinButton.Left = winMaxButton.Left - btnGap - winMinButton.Width;
+            winMaxButton.Kind = WindowState == FormWindowState.Maximized ? WindowCaptionKind.Restore : WindowCaptionKind.Maximize;
+
+            int headerRightLimit = Math.Max(200, winMinButton.Left - gap / 2);
+            pageTitle.MaximumSize = new Size(Math.Max(120, headerRightLimit - pageTitle.Left), 0);
             playButton.Left = shellFooter.Width - gap - playButton.Width;
             status.Width = Math.Max(40, playButton.Left - status.Left - gap);
             headerRule.Width = Math.Max(160, ClientSize.Width - headerRule.Left - gap);
@@ -2840,13 +3343,138 @@ namespace OceanDrive
                 entry.Content.Width = Math.Max(160, ClientSize.Width - entry.Content.Left - gap);
             }
             pageSubtitle.AutoSize = false; pageSubtitle.AutoEllipsis = true;
-            pageSubtitle.Size = new Size(pages[0].Content.Width, Math.Max(24, gap));
+            pageSubtitle.Size = new Size(Math.Max(120, Math.Min(pages[0].Content.Width, headerRightLimit - pageSubtitle.Left)), Math.Max(24, gap));
             shellSidebar.AutoScroll = true;
+            ResumeLayout(true);
+            Invalidate();
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            // Scale once, then fit the shell to the actual work area. Scroll the pages,
+            // rather than hiding the Play button below a whole-window scrollbar.
+            ApplyShellLayout();
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            ApplyShellLayout();
         }
 
         static void BuildChangelog(Panel page)
         {
             string[][] releases = new string[][] {
+                new string[] {
+                    "v0.9.41",
+                    "Free Palestine Sidebar Link & Shader Safety Promotion (Stable Release)",
+                    "- Launcher: Added a clickable Free Palestine card below Stop Killing Games with embedded logo linking to Palestine Children's Relief Fund (pcrf.net).\n" +
+                    "- Includes the v0.9.40 victory-shader narrow_raw_loads unreachable-block / lane-shift safety fix (f6a13e2).\n" +
+                    "- Promoted to the Stable release channel."
+                },
+                new string[] {
+                    "v0.9.40",
+                    "Shader Narrow-Load Safety Fix (Beta Release)",
+                    "- victory-shader: Fixed narrow_raw_loads (f6a13e2) to skip unreachable blocks and guard lane shifts (lane >= lane_shift[src]), eliminating potential debug underflow panics and release lane-index wraps during shader translation.\n" +
+                    "- Note: Because victory-shader was updated, first launch may re-translate affected cached shaders once. All 111 live-verified shader replacements remain intact. Published to the Beta channel (Stable remains on v0.9.39)."
+                },
+                new string[] {
+                    "v0.9.39",
+                    "Always-On Ultimate Edition (Stable Release)",
+                    "- Launcher: Always launches the game with the Ultimate Edition entitlement (VICTORY_OWNED=9PN4LLBR8RCH), excluded from the shader translation cache stamp so existing shader caches remain intact.\n" +
+                    "- GPU diagnostics: Added opt-in VICTORY_PIX_MARKERS=1 D3D12 event markers (348b728; zero overhead when unset).\n" +
+                    "- Promoted to the Stable release channel."
+                },
+                new string[] {
+                    "v0.9.38",
+                    "LDS Barrier Elision & Upstream Stability Promotion (Stable Release)",
+                    "- victory-shader: Generalized Wave64->32 LDS phase barrier elision (LdsPhase 4-state CFG lattice) and automatic own_barriers qualification, eliminating redundant group barriers across phased LDS compute shaders (up to 4.9x faster on heavy LDS compute passes) with smoother 1% lows and frame pacing.\n" +
+                    "- Includes all verified v0.9.37 upstream larp / larpcity (GPL-3.0-or-later) stability, frame-pacing, and shader ports (#5145, #4584, #4293, #4014, #4477, #4434, #4178, #4726).\n" +
+                    "- Note: Because victory-shader was updated, first launch may re-translate affected cached shaders once. All 111 live-verified shader replacements remain intact. Promoted to the Stable release channel."
+                },
+                new string[] {
+                    "v0.9.37",
+                    "Upstream Stability, Frame-Pacing & Shader Ports (Beta Release)",
+                    "- Stability & correctness (ported from upstream larp / larpcity under GPL-3.0-or-later): Clear retired staged descriptors and descriptor shifts before returning slots to the heap (#5145), honor f16 interpolation op_sel[3]/clamp/omod modifiers in v_interp_p2_f16 (#4584), refuse VALU scalar destination codes >= 128 cleanly in IR building (#4293), and preserve all four DirectStorage priority classes including realtime (#4014).\n" +
+                    "- Performance & frame-pacing (ported from upstream larp / larpcity under GPL-3.0-or-later): Replace the title's busy-wait fence spin with WaitOnAddress woken by WakeByAddressAll (#4477), deduplicate new shader compilation across host pipeline workers (#4434), and cache heap_buffers published spans while tracking unwatched copies monotonically per shadow without leaking stale snapshots (#4178, #4726).\n" +
+                    "- Note: Because victory-shader was updated, first launch may re-translate affected cached shaders once. All 111 live-verified shader replacements remain intact. Published to the Beta channel (Stable remains on v0.9.36)."
+                },
+                new string[] {
+                    "v0.9.36",
+                    "Crouch & KBM Input Fixes + Gamified Launcher Promotion (Stable Release)",
+                    "- Input & Crouch fix: Restored Crouch (Ctrl / B), left/right modifier matching (Ctrl/Shift/Alt), vehicle/aircraft context handling, radial wheel mouse/scroll navigation, and mouselook improvements.\n" +
+                    "- Includes all verified v0.9.32-v0.9.35 upgrades: shader compiler & GPU queue optimizations, frameless gamified launcher & F1 overlay, controller F1 support, resumable HTTP Range updates with automatic folder cleanup, and shareable JSON settings.\n" +
+                    "- Promoted to the Stable release channel."
+                },
+                new string[] {
+                    "v0.9.35",
+                    "Shareable JSON Settings Export & Import (Beta Release)",
+                    "- Graphics & system: Added Copy JSON, Paste JSON, Save JSON..., and Import JSON... controls (in both the launcher and the in-game F1 overlay) so players can easily share and apply settings.\n" +
+                    "- Safe portability: Exports all graphics/system options and VICTORY_* tuning switches while automatically stripping machine-local paths (game folder, Streamline, cache, saves) and validating imported values.\n" +
+                    "- Published to the Beta channel."
+                },
+                new string[] {
+                    "v0.9.34",
+                    "Frameless Gamified UI, Resumable Updates & Controller F1 Overlay (Beta Release)",
+                    "- Updater: Added HTTP Range resume and automatic retry for interrupted downloads (progress is saved so drops never restart from 0%), plus automatic cleanup of old update staging and backup folders.\n" +
+                    "- Frameless gamified chrome: Replaced stock Windows frames with in-app Minimize, Maximize/Restore, and Close controls across the main launcher, unified Play loading screen, and dialogs, with composited rendering and snappy entrance/page animations.\n" +
+                    "- In-game F1 overlay: Fixed F1 not opening when playing on controller, and redesigned the F1 overlay to match the launcher UI (Graphics & system + Controls). Published to the Beta channel."
+                },
+                new string[] {
+                    "v0.9.33",
+                    "Shader Compiler & GPU Queue Optimizations (Beta Release)",
+                    "- victory-shader: Added post-descriptor-placement raw load coalescing, skipped wave_base() LDS setup for <=32-thread groups, and enabled automatic wave_local Wave32 lowering (9ab93c2).\n" +
+                    "- victory-gpu: Tightened root signature static flags, triple-buffered swapchain with early copy-fence kickoff and behind_copies/twin_in guards, raised MOST_PENDING_CLOSES to 256, and merged redundant intra-call global barriers (9ab93c2, 58d4718).\n" +
+                    "- Keeps all 111 live-verified shader replacements untouched; first launch re-translates affected cached pipelines once. Published to the Beta channel."
+                },
+                new string[] {
+                    "v0.9.32",
+                    "Re-add Live-Verified Groups 1-5 HLSL Replacements (Beta Release)",
+                    "- Re-added the 28 live-verified Groups 1-5 HLSL shader replacements on top of the clean v0.9.31 baseline (111 active .dxil replacements total), covering DoF/tiled-light rects, cloud/water/tile classification, GI/material masks, foliage/prop/mesh G-buffer passes, and optimized RT compute (96ccb14e, 6d7fe774).\n" +
+                    "- Built with the v0.9.31 build.rs/package-ocean-drive.ps1 pruning fixes so zero stale or reverted .dxil files are included.\n" +
+                    "- Published to the Beta channel for testing while Stable remains on v0.9.31."
+                },
+                new string[] {
+                    "v0.9.31",
+                    "Fix Stale Shader-Replace Packaging & OneDrive Precheck Support (Stable Release)",
+                    "- Fixed build.rs and package-ocean-drive.ps1 so deleted shaders are automatically purged from target/shader-replace and never re-packaged into release ZIPs (shipping only the verified 85 v0.9.22 .dxil replacements).\n" +
+                    "- Fixed launcher update and pre-launch shader cleanup (Updates.cs) on Windows OneDrive folders by checking Win32 reparse tags (blocking real symlinks/junctions while allowing OneDrive Cloud Files folders).\n" +
+                    "- Updating to v0.9.31 automatically removes all leftover post-v0.9.22 .dxil files.\n" +
+                    "- Promoted to the Stable release channel."
+                },
+                new string[] {
+                    "v0.9.30",
+                    "Clean Visuals: Restore Verified v0.9.22 Shader-Replace Baseline (Stable Release)",
+                    "- Restored shaders/replace/ to the verified v0.9.22 baseline after live A/B testing on v0.9.29 confirmed that post-v0.9.22 HLSL replacements caused red silhouette bloom flares, sky tile artifacts, and missing prop geometry (such as plant pots).\n" +
+                    "- Launcher automatic stale shader-replace cleanup removes all reverted .dxil files automatically on update.\n" +
+                    "- Retains all victory-gpu architecture gains, safe victory-shader DXIL optimizations (with strict FP/legacy_mul safety), and launcher improvements.\n" +
+                    "- Promoted to the Stable release channel."
+                },
+                new string[] {
+                    "v0.9.29",
+                    "Fix HDR NaN/Inf Bloom Squares & Pink Specular Fireflies (Stable Release)",
+                    "- Disabled unsafe FAST_MUL_LEGACY (256) and FAST_FP (512) default flags in victory-shader so v_mul_legacy_f32 (0 * Inf/NaN -> 0), med3 NaN, and strict IEEE FP guards are always preserved on translated shaders, fixing pink/magenta specular fireflies and dark-magenta/black bloom squares on glass, water, and bright highlights.\n" +
+                    "- Kept all safe bitcode::opt::ALL DXIL optimization passes enabled (FAST_MUL_LEGACY and FAST_FP remain opt-in via VICTORY_SHADER_OPT).\n" +
+                    "- Note: first launch re-translates cached shaders once due to the updated default shader flags.\n" +
+                    "- Promoted to the Stable release channel."
+                },
+                new string[] {
+                    "v0.9.28",
+                    "Hotfix: Remove Blocky Sky, Volumetric Light & Shadow Shader Regressions (Stable Release)",
+                    "- Removed the five v0.9.27 compute shader replacements (776d835da5ffa646, e71c92f2a86c8760, 6697dff15287e544, 888af37a584acf98, 47608b6c13152cd1) that caused blocky/noisy night sky and clouds, blocky distant streetlights, and fast-movement shadow artifacts.\n" +
+                    "- Kept the launcher automatic stale shader-replace cleanup so updating to v0.9.28 automatically removes those five .dxil files.\n" +
+                    "- Kept Milestone 1A branchless listed_shift and DXIL compiler optimizations in victory-shader.\n" +
+                    "- Promoted to the Stable release channel."
+                },
+                new string[] {
+                    "v0.9.27",
+                    "Stale Shader-Replace Cleanup & Native HLSL / DXIL Performance (Stable Release)",
+                    "- Automatic stale shader-replace cleanup in the launcher: both in-app updates and launcher startup/play now remove obsolete shader-replace files (and emptied legacy shader-replace folders) not listed in SHA256SUMS.txt.\n" +
+                    "- Added Milestone 1A branchless listed_shift lowering and safe DXIL optimization passes in victory-shader (+1.00 FPS / -0.68 ms at 4K native).\n" +
+                    "- Added verified native HLSL shader replacements for 888af37a, 776d835d, Batch B passes, and factored volumetric_froxel_march / 6697dff15287e544 (116 active replacements).\n" +
+                    "- Promoted to the Stable release channel."
+                },
                 new string[] {
                     "v0.9.26",
                     "Foliage Meshlet Fix, Upload Stability & DXIL Performance (Stable Release)",
@@ -2985,8 +3613,23 @@ namespace OceanDrive
             }
         }
 
+        void SnapPageAnim()
+        {
+            if (pageAnimTimer != null) pageAnimTimer.Stop();
+            if (layoutBasesCaptured)
+            {
+                if (animPage != null) animPage.Top = pageBaseTop;
+                pageTitle.Left = titleBaseLeft;
+                pageSubtitle.Left = subBaseLeft;
+            }
+            animPage = null;
+        }
+
         void SelectPage(int selected)
         {
+            bool changed = selected != currentPage;
+            currentPage = selected;
+            if (layoutBasesCaptured) SnapPageAnim();
             for (int i = 0; i < pages.Count; i++)
             {
                 bool active = i == selected;
@@ -2998,6 +3641,35 @@ namespace OceanDrive
             pageSubtitle.Text = pages[selected].Subtitle;
             AcceptButton = pages[selected].Key == "updates" ? (IButtonControl)checkUpdates : playButton;
             if (controlsPage != null) controlsPage.SetActive(pages[selected].Key == "controls");
+
+            if (Visible && changed && layoutBasesCaptured)
+            {
+                const int DurationMs = 115;
+                const int SlideY = 14;
+                const int SlideX = 10;
+                animPage = pages[selected].Content;
+                animPage.Top = pageBaseTop + SlideY;
+                pageTitle.Left = titleBaseLeft + SlideX;
+                pageSubtitle.Left = subBaseLeft + SlideX;
+                if (pageAnimTimer == null)
+                {
+                    pageAnimTimer = new System.Windows.Forms.Timer { Interval = 15 };
+                    pageAnimTimer.Tick += delegate
+                    {
+                        if (IsDisposed || animPage == null) { if (pageAnimTimer != null) pageAnimTimer.Stop(); return; }
+                        double t = Math.Min(1.0, pageAnimClock.Elapsed.TotalMilliseconds / DurationMs);
+                        double e = UiMotion.EaseOutCubic(t);
+                        animPage.Top = pageBaseTop + (int)Math.Round(SlideY * (1.0 - e));
+                        int dx = (int)Math.Round(SlideX * (1.0 - e));
+                        pageTitle.Left = titleBaseLeft + dx;
+                        pageSubtitle.Left = subBaseLeft + dx;
+                        if (t >= 1.0) SnapPageAnim();
+                    };
+                }
+                pageAnimClock.Reset();
+                pageAnimClock.Start();
+                pageAnimTimer.Start();
+            }
         }
 
         void RefreshDashboard()
@@ -3204,6 +3876,12 @@ namespace OceanDrive
                 status.Text = "victory.exe is not beside this launcher. Keep the files of the release together.";
                 return;
             }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { Updates.PruneStaleShaderReplacements(here); } catch { }
+                Thread.Sleep(1500);
+                try { Updates.CleanupOldUpdateFolders(); } catch { }
+            });
             bool hasGame = File.Exists(store.Get("game_exe", ""));
             if (!hasGame)
             {
@@ -3400,6 +4078,7 @@ namespace OceanDrive
             }
             settingsPage.SaveExtra();
             if (!File.Exists(Victory)) { status.Text = "victory.exe is not beside this launcher."; return; }
+            try { Updates.PruneStaleShaderReplacements(here); } catch { }
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
             string memory = MemoryCheck.Warning();
@@ -3801,8 +4480,11 @@ namespace OceanDrive
             window = IntPtr.Zero;
             status.Text = text;
             settingsPage.Fill();
+            Opacity = 1.0;
             Show();
             Activate();
+            ApplyShellLayout();
+            WindowChrome.ForceFullRepaint(this);
         }
 
         // The last "Error: ..." line the game wrote, with a space in front; "" if none.
@@ -3891,15 +4573,18 @@ namespace OceanDrive
                 menu.Back += CloseMenu;
                 menu.Changed += delegate(Opt o)
                 {
-                    if (o.Key == "priority") SetPriority();
+                    if (o != null && o.Key == "priority") SetPriority();
                 };
                 menu.Restart += delegate { RestartGame(); };
                 menu.Quit += delegate { quitting = true; EndGame(); };
             }
-            menu.Refill();
+            bool firstShow = !menu.IsHandleCreated;
+            menu.PrepareOpen();
+            if (firstShow) menu.Opacity = 0.0;
             PlaceMenu();
             menu.Show();
             menu.Activate();
+            WindowChrome.ForceFullRepaint(menu);
         }
 
         void PlaceMenu()
@@ -3910,14 +4595,22 @@ namespace OceanDrive
 
         void CloseMenu()
         {
-            if (menu != null) menu.Hide();
+            if (menu != null)
+            {
+                menu.OnHide();
+                menu.Hide();
+            }
             if (window != IntPtr.Zero) Native.SetForegroundWindow(window);
         }
 
         // Asks the window to close, then ends the process (the title has no way out of its own).
         void EndGame()
         {
-            if (menu != null) menu.Hide();
+            if (menu != null)
+            {
+                menu.OnHide();
+                menu.Hide();
+            }
             Process p = game;
             if (p == null) return;
             try

@@ -391,3 +391,13 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
     table[2] = release as *const ();
     table
 }
+
+// Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+pub(crate) unsafe fn add_ref_alive(this: This) -> bool {
+    // SAFETY: `this` is a boxed object protected by a lookup table lock across release.
+    unsafe { &*this }
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n > 0).then(|| n + 1))
+        .is_ok()
+}
+

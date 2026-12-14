@@ -1550,15 +1550,22 @@ enum Wave {
 // shortcut: `v_readfirstlane` of a value that differs between lanes is taken as it is (this
 // host wave's first lane), and a guarded write of a plain value over a wave-dependent one is
 // the only mix of old and new lanes that is looked at.
-pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
+pub(super) fn wave_local(
+    p: &Program,
+    st: &Structured,
+    native: &crate::native::NativeProgram,
+) -> Result<(), (usize, &'static str)> {
+    wave_local_with(p, st, own_barriers_lds(p, st, native).is_some())
+}
+
+fn wave_local_with(p: &Program, st: &Structured, lds_counter: bool) -> Result<(), (usize, &'static str)> {
     use super::wave::{Op, Shape};
     const FIRST: Why = "a wave's first-lane number used as data";
     const TOTAL: Why = "a count or sum over the wave used as data";
     const PREFIX: Why = "a count or sum over the lanes below used without a reserved base";
     const MIXED: Why = "a value that depends on the wave on some paths only";
     const EFFECT: Why = "a write by the wave's first lane other than its reservation";
-    // by hash ([`super::by_hash::OWN_BARRIERS`]): the reservation may be on a counter in LDS
-    let lds_counter = super::by_hash::current_lowering().own_barriers.is_some();
+    let _ = lds_counter;
     fn of(kind: &HashMap<Value, Wave>, v: Option<Value>) -> Wave {
         v.and_then(|v| kind.get(&v).copied()).unwrap_or(Wave::Plain)
     }
@@ -2019,21 +2026,55 @@ struct Meetings {
 /// ([`lds_left_out`]).
 #[derive(Default)]
 struct LdsLeft {
-    /// LDS reads in blocks every lane runs, by (IR block, instruction).
-    reads: HashSet<(usize, usize)>,
+    /// LDS accesses in blocks every lane runs whose preceding barrier is skipped, by (IR block, instruction).
+    skipped: HashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
     start: Vec<bool>,
     exit: Vec<bool>,
 }
 
 /// What an instruction is to the order of LDS accesses ([`lds_left_out`]).
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LdsUse {
     Read,
+    /// Commutative, associative non-returning LDS RMW (`ds_add_u32`, bitwise/min/max).
+    PureAtomic,
     Write,
     /// The program's own `s_barrier`.
     Barrier,
     None,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsPhase {
+    Clean,
+    ReadOnly,
+    AtomicOnly,
+    Dirty,
+}
+
+impl LdsPhase {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Clean, x) | (x, Self::Clean) => x,
+            (a, b) if a == b => a,
+            _ => Self::Dirty,
+        }
+    }
+}
+
+fn is_pure_lds_atomic(name: &str) -> bool {
+    matches!(
+        name,
+        "ds_add_u32"
+            | "ds_or_b32"
+            | "ds_and_b32"
+            | "ds_xor_b32"
+            | "ds_min_i32"
+            | "ds_min_u32"
+            | "ds_max_i32"
+            | "ds_max_u32"
+    )
 }
 
 fn lds_use(inst: &Inst) -> LdsUse {
@@ -2042,6 +2083,7 @@ fn lds_use(inst: &Inst) -> LdsUse {
         Fields::Ds { .. } if name.starts_with("ds_swizzle") || name.contains("permute") => LdsUse::None,
         // (as `lds_meetings` and `Lower::inst` tell them)
         Fields::Ds { .. } if name.starts_with("ds_read") => LdsUse::Read,
+        Fields::Ds { .. } if is_pure_lds_atomic(name) => LdsUse::PureAtomic,
         Fields::Ds { .. } => LdsUse::Write,
         // (a load into LDS, which the lowering refuses: taken to write all the same)
         Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => LdsUse::Write,
@@ -2050,12 +2092,112 @@ fn lds_use(inst: &Inst) -> LdsUse {
     }
 }
 
+/// Static CFG phase analysis proving a console wave64 compute program needs only its own
+/// `s_barrier`s under `LOCAL_WAVES`: every LDS phase between all-lane `s_barrier`s is purely
+/// read-only or purely atomic (non-returning commutative/associative atomics, plus
+/// `ds_add_rtn_u32` when `wave_local_with(..., true)` verifies the allocation idiom), with no
+/// non-atomic `ds_write` and room inside the 8192-dword LDS cap for `wave_base` (and `gone`).
+pub(super) fn auto_own_barriers(p: &Program, st: &Structured, lds_dwords: u32, group: u32) -> bool {
+    if lds_dwords == 0 || group <= 32 {
+        return false;
+    }
+    let extra = 1 + if crate::ir::gone_on() && !crate::ir::left(p).is_empty() { group.div_ceil(32) } else { 0 };
+    if lds_dwords.saturating_add(extra) > 8192 {
+        return false;
+    }
+    let (Some(all), Some(tests)) = (all_lane_blocks(st), own_loop_tests(st)) else {
+        return false;
+    };
+    let n = p.blocks.len().min(st.exits.len()).min(all.len());
+    if n == 0 || (0..n).any(|b| matches!(st.exits[b], LaneExit::Indirect)) {
+        return false;
+    }
+    let has_rtn_add = p.blocks.iter().take(n).flat_map(|b| &b.insts).any(|i| i.name() == "ds_add_rtn_u32");
+    if has_rtn_add && wave_local_with(p, st, true).is_err() {
+        return false;
+    }
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let step_block = |b: usize, mut state: LdsPhase| -> Option<LdsPhase> {
+        let sync_ok = all[b] && !tests.get(b).copied().unwrap_or(false);
+        for inst in &p.blocks[b].insts {
+            state = match lds_use(inst) {
+                LdsUse::None => state,
+                LdsUse::Barrier => {
+                    if sync_ok {
+                        LdsPhase::Clean
+                    } else {
+                        state
+                    }
+                }
+                LdsUse::Read => state.join(LdsPhase::ReadOnly),
+                LdsUse::PureAtomic => state.join(LdsPhase::AtomicOnly),
+                LdsUse::Write if has_rtn_add && inst.name() == "ds_add_rtn_u32" => state.join(LdsPhase::AtomicOnly),
+                LdsUse::Write => return None,
+            };
+            if state == LdsPhase::Dirty {
+                return None;
+            }
+        }
+        Some(state)
+    };
+    let mut phase_in = vec![LdsPhase::Clean; n];
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            let Some(out) = step_block(b, phase_in[b]) else {
+                return false;
+            };
+            if out == LdsPhase::Clean {
+                continue;
+            }
+            for t in succ(b) {
+                if t < n {
+                    let next = phase_in[t].join(out);
+                    if next == LdsPhase::Dirty {
+                        return false;
+                    }
+                    if next != phase_in[t] {
+                        phase_in[t] = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return true;
+        }
+    }
+}
+
+pub(super) fn own_barriers_lds(
+    p: &Program,
+    st: &Structured,
+    native: &crate::native::NativeProgram,
+) -> Option<u32> {
+    if let Some(own) = super::by_hash::current_lowering().own_barriers {
+        return Some(own);
+    }
+    let StageIo::Cs(cs) = native.io else {
+        return None;
+    };
+    if !native.wave64 || !super::host_uses_wave32() {
+        return None;
+    }
+    let lds_dwords = cs.lds_bytes() / 4;
+    let group = cs.threads.iter().product::<u32>();
+    auto_own_barriers(p, st, lds_dwords, group).then_some(lds_dwords)
+}
+
 /// The LDS meetings of a split program left out:
-/// a meeting not before a write, where no LDS write lies after the last meeting kept on any way
-/// from the program's entry. The two host waves met there, or since the entry neither wrote; no
-/// write lies between that meeting and the next one kept either (a write's own meeting, and the
-/// one before a region that writes, always stay), so leaving it out joins two stretches between
-/// meetings that hold only reads, which need no order between the halves.
+/// a meeting where no conflicting write/atomic/read hazard exists since the last kept meeting
+/// along any path from entry (allowing consecutive `ReadOnly` reads, consecutive commutative
+/// `PureAtomic`s, and the first `Write` in a `Clean` phase to skip redundant host barriers).
 ///
 /// `all`: the blocks every lane runs, where each LDS access gets its meeting (with `meet` `None`,
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
@@ -2081,50 +2223,84 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
-    // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
-    // state at its exit; with `left`, the meetings left out on the way are noted.
-    let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
+    // Through block `b` entered in `state`: the phase at its exit; with `left`, the skipped
+    // barriers/meetings on the way are recorded.
+    let walk = |b: usize, mut state: LdsPhase, mut left: Option<&mut LdsLeft>| -> LdsPhase {
         let m = meet_at(b);
         if m.start {
-            if !dirty && let Some(l) = left.as_deref_mut() {
-                l.start[b] = true;
+            if matches!(state, LdsPhase::Clean | LdsPhase::ReadOnly) {
+                if let Some(l) = left.as_deref_mut() {
+                    l.start[b] = true;
+                }
+            } else {
+                state = LdsPhase::Clean;
             }
-            dirty = false;
         }
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
-                LdsUse::Write => dirty = true,
                 LdsUse::Read if lowered && own(b) => {
-                    if !dirty && let Some(l) = left.as_deref_mut() {
-                        l.reads.insert((b, i));
+                    if matches!(state, LdsPhase::Clean | LdsPhase::ReadOnly)
+                        && let Some(l) = left.as_deref_mut()
+                    {
+                        l.skipped.insert((b, i));
                     }
-                    dirty = false;
+                    state = LdsPhase::ReadOnly;
                 }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
-                _ => {}
+                LdsUse::Read => state = state.join(LdsPhase::ReadOnly),
+                LdsUse::PureAtomic if lowered && own(b) => {
+                    if matches!(state, LdsPhase::Clean | LdsPhase::AtomicOnly)
+                        && let Some(l) = left.as_deref_mut()
+                    {
+                        l.skipped.insert((b, i));
+                    }
+                    state = LdsPhase::AtomicOnly;
+                }
+                LdsUse::PureAtomic => state = state.join(LdsPhase::AtomicOnly),
+                LdsUse::Write if lowered && own(b) => {
+                    if state == LdsPhase::Clean
+                        && let Some(l) = left.as_deref_mut()
+                    {
+                        l.skipped.insert((b, i));
+                    }
+                    state = LdsPhase::Dirty;
+                }
+                LdsUse::Write => state = LdsPhase::Dirty,
+                LdsUse::Barrier if lowered && all[b] => state = LdsPhase::Clean,
+                LdsUse::Barrier | LdsUse::None => {}
             }
         }
         if m.exit {
-            if !dirty && !m.exit_writes && let Some(l) = left.as_deref_mut() {
-                l.exit[b] = true;
+            let skip = if m.exit_writes {
+                state == LdsPhase::Clean
+            } else {
+                matches!(state, LdsPhase::Clean | LdsPhase::ReadOnly)
+            };
+            if skip {
+                if let Some(l) = left.as_deref_mut() {
+                    l.exit[b] = true;
+                }
+            } else {
+                state = LdsPhase::Clean;
             }
-            dirty = false;
         }
-        dirty
+        state
     };
-    // to the fixpoint: a block's entry is dirty if the exit of a block before it is
-    let mut dirty_in = vec![false; n];
+    let mut phase_in = vec![LdsPhase::Clean; n];
     loop {
         let mut changed = false;
         for b in 0..n {
-            if !walk(b, dirty_in[b], None) {
+            let out = walk(b, phase_in[b], None);
+            if out == LdsPhase::Clean {
                 continue;
             }
             for t in succ(b) {
-                if t < n && !dirty_in[t] {
-                    dirty_in[t] = true;
-                    changed = true;
+                if t < n {
+                    let next = phase_in[t].join(out);
+                    if next != phase_in[t] {
+                        phase_in[t] = next;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -2132,9 +2308,9 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             break;
         }
     }
-    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
+    let mut left = LdsLeft { skipped: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
     for b in 0..n {
-        walk(b, dirty_in[b], Some(&mut left));
+        walk(b, phase_in[b], Some(&mut left));
     }
     left
 }
@@ -2823,12 +2999,12 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
-            // by hash: the LDS the program's own arrays take, short of what the console allocates
-            let own_barriers = super::by_hash::current_lowering().own_barriers;
+            // by hash or static phase proof: the LDS the program's own arrays take
+            let own_barriers = own_barriers_lds(p, x.st, x.native);
             if let Some(own) = own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
             }
-            // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
+            // each host wave on its own, with no barrier but the console's
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
@@ -2978,7 +3154,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            if wave == 32 && x.native.wave64 {
+            if wave == 32 && x.native.wave64 && group > 32 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -5088,7 +5264,8 @@ impl<'a> Lower<'a> {
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        max_min_f32(&mut self.s, self.cur, max, a, b, false)
+        let fast = self.fast_fp();
+        max_min_f32(&mut self.s, self.cur, max, a, b, fast)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -5123,7 +5300,7 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        if rtz {
+        if self.fast_fp() || rtz {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -5223,14 +5400,8 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
-        // Two finite constants: DXIL `saturate(NaN) = 0` and `fmin(fmax(NaN, lo), hi) = lo`,
-        // matching RDNA2 `v_med3_f32(NaN, lo, hi) = min(lo, hi)` exactly; dynamic triples keep
-        // the explicit NaN -> min guard.
-        let finite_consts = [a, b, third]
-            .into_iter()
-            .filter(|&v| self.s.m.f32_value(v).is_some_and(f32::is_finite))
-            .count();
-        med3_f32(&mut self.s, self.cur, a, b, third, finite_consts >= 2)
+        let fast = self.fast_fp();
+        med3_f32(&mut self.s, self.cur, a, b, third, fast)
     }
 
     /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
@@ -5363,6 +5534,11 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
+        if self.fast_fp() {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let zero = self.s.m.f32(0);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
@@ -5409,13 +5585,6 @@ impl<'a> Lower<'a> {
             .is_some_and(|bits| bits & 0x7FFF_FFFF == 0)
     }
 
-    fn is_normal_finite_f32_const(&self, v: V) -> bool {
-        self.s
-            .m
-            .float_bits(v)
-            .is_some_and(|bits| f32::from_bits(bits).is_normal())
-    }
-
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
@@ -5424,10 +5593,14 @@ impl<'a> Lower<'a> {
         if self.is_zero_f32_const(a) || self.is_zero_f32_const(b) {
             return self.s.m.f32(0);
         }
-        // Only skip the 0 * Inf/NaN -> 0 guard when one operand is a known
-        // normal finite constant; buffer/texture loads and deeper chains can
-        // carry NaNs/Infs that would otherwise leak into lighting/GI.
-        let fast = self.is_normal_finite_f32_const(a) || self.is_normal_finite_f32_const(b);
+        let class_checked = inst
+            .writes
+            .iter()
+            .any(|&(_, v)| self.class_check_values.contains(&v));
+        let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
+            && !class_checked
+            && !self.s.m.may_be_non_finite(a, 3)
+            && !self.s.m.may_be_non_finite(b, 3);
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
 
@@ -7451,8 +7624,8 @@ impl<'a> Lower<'a> {
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
-            // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            // (not before an access where static phase analysis proves no conflicting LDS hazard)
+            let left = self.lds_left.skipped.contains(&(b, i));
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
@@ -9602,44 +9775,6 @@ impl<'a> Lower<'a> {
     /// by the heap slot the handle is made from, in the current block. None
     /// for root views (their bias is [`Self::root_bias`]) and constant
     /// descriptors.
-    fn propagate_block_caches(&mut self, from: usize, to: usize) {
-        let extra_handles: Vec<_> = self
-            .handles
-            .iter()
-            .filter(|(k, _)| k.0 == from)
-            .map(|(k, &v)| ((to, k.1, k.2, k.3, k.4), v))
-            .collect();
-        self.handles.extend(extra_handles);
-        let extra_hi: Vec<_> = self
-            .heap_indices
-            .iter()
-            .filter(|(k, _)| k.0 == from)
-            .map(|(k, &v)| ((to, k.1, k.2, k.3), v))
-            .collect();
-        self.heap_indices.extend(extra_hi);
-        let extra_strides: Vec<_> = self
-            .strides
-            .iter()
-            .filter(|(k, _)| k.0 == from)
-            .map(|(k, &v)| ((to, k.1, k.2), v))
-            .collect();
-        self.strides.extend(extra_strides);
-        let extra_shifts: Vec<_> = self
-            .shifts
-            .iter()
-            .filter(|(k, _)| k.0 == from)
-            .map(|(k, &v)| ((to, k.1, k.2), v))
-            .collect();
-        self.shifts.extend(extra_shifts);
-        let extra_const: Vec<_> = self
-            .constants
-            .iter()
-            .filter(|(k, _)| k.0 == from)
-            .map(|(k, &v)| ((to, k.1, k.2), v))
-            .collect();
-        self.constants.extend(extra_const);
-    }
-
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
@@ -9674,21 +9809,10 @@ impl<'a> Lower<'a> {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
-        let fast_block = self.s.m.new_block();
-        let slow_block = self.s.m.new_block();
-        let merge_block = self.s.m.new_block();
-        let entry = self.cur;
-        self.s.m.terminate(entry, Term::CondBr(in_heap, fast_block, slow_block));
-        self.s.m.terminate(fast_block, Term::Br(merge_block));
-        self.cur = slow_block;
-        let shift = self.shift_at(index);
-        let slow_end = self.cur;
-        self.s.m.terminate(slow_end, Term::Br(merge_block));
-        self.cur = merge_block;
-        self.propagate_block_caches(entry, merge_block);
-        let phi = self.s.m.phi(merge_block, self.s.t.i32);
-        self.s.m.set_phi(phi, vec![(offset, fast_block), (shift, slow_end)]);
-        phi
+        let zero = self.s.m.i32(0);
+        let clamped_idx = self.s.m.select(self.cur, in_heap, zero, index);
+        let shift = self.shift_at(clamped_idx);
+        self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -12621,9 +12745,30 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    // omod, then clamp, before the one rounding to 16 bits (as
+                    // `valu16_op` does); op_sel[3] picks the destination half and
+                    // the other half is kept.
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let Fields::Valu(v) = &inst.fields else {
+                        unreachable!()
+                    };
+                    if v.omod != 0 {
+                        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
+                        let k = self.s.m.f32(factor.to_bits());
+                        f = self.s.m.bin(c, Bin::Mul, f, k);
+                    }
+                    if v.clamp {
+                        f = self.unary(7, f);
+                    }
                     let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    if v.opsel >> 3 & 1 == 0 {
+                        // The low half: the shared write below, keeping the
+                        // emitted bytes (and so drivers' caches) as before.
+                        self.low_half(inst, reg, lo)
+                    } else {
+                        // A pixel interpolates in every lane; guards only hide inactive ones.
+                        return self.write_half(inst, lo, None);
+                    }
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -15520,9 +15665,8 @@ mod int_image_load_tests {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
 
-    /// Extract symbol and named-struct strings from a DXIL bitcode stream
-    /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    /// Visit unabbreviated LLVM 3.7 bitcode records produced by `emit::bitcode::Module`.
+    fn dxil_records(dxil: &[u8], mut f: impl FnMut(Option<u64>, u64, &[u64])) {
         let start = dxil
             .windows(4)
             .position(|w| w == b"BC\xc0\xde")
@@ -15565,7 +15709,6 @@ mod int_image_load_tests {
         }
         let mut b = Bits { data: bc, pos: 0 };
         let mut stack: Vec<(u64, usize)> = Vec::new();
-        let mut names = Vec::new();
         while b.pos + 2 <= bc.len() * 8 {
             let width = stack.last().map_or(2, |s| s.1);
             let abbrev = b.read(width);
@@ -15590,19 +15733,171 @@ mod int_image_load_tests {
                     for _ in 0..n {
                         ops.push(b.vbr(6));
                     }
-                    let blk = stack.last().map(|s| s.0);
-                    if blk == Some(14) && code == 1 && ops.len() > 1 {
-                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
-                        names.push(s);
-                    } else if blk == Some(17) && code == 19 && !ops.is_empty() {
-                        let s: String = ops.iter().map(|&c| c as u8 as char).collect();
-                        names.push(s);
-                    }
+                    f(stack.last().map(|s| s.0), code, &ops);
                 }
                 _ => break,
             }
         }
+    }
+
+    /// Extract symbol and named-struct strings from a DXIL bitcode stream
+    /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
+    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(14) && code == 1 && ops.len() > 1 {
+                let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                names.push(s);
+            } else if blk == Some(17) && code == 19 && !ops.is_empty() {
+                let s: String = ops.iter().map(|&c| c as u8 as char).collect();
+                names.push(s);
+            }
+        });
         names
+    }
+
+    /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the
+    /// perspective center: i and j in v0 and v1) into a half of v3, whose old value is
+    /// v1, and writes v3 to its target. `opsel`, `clamp` and `omod` are the
+    /// `v_interp_p2_f16`'s VOP3 fields.
+    fn emit_interp_f16_ps(opsel: u8, clamp: bool, omod: u8) -> Vec<u8> {
+        // v_mov_b32 v3, v1
+        // v_interp_p1ll_f16 v2, v0, attr0.x
+        // v_interp_p2_f16 v3, v1, attr0.x, v2 (op_sel, clamp, omod)
+        // exp mrt0 v3, v3, v3, v3 done vm
+        let mut words = vec![vop1(0x001, 3, 256 + 1)];
+        words.extend_from_slice(&vop3(0x342, 2, 0, 256, 0));
+        let mut p2 = vop3(0x35a, 3, 0, 256 + 1, 256 + 2);
+        p2[0] |= u32::from(clamp) << 15 | u32::from(opsel & 0xF) << 11;
+        p2[1] |= u32::from(omod & 3) << 27;
+        words.extend_from_slice(&p2);
+        words.extend_from_slice(&[0xF800_180F, 0x0303_0303, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: vec![crate::native::PsInput {
+                    usage: crate::native::Usage::Generic,
+                    row: 0,
+                    mask: 1,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                }],
+                // PERSP_CENTER_ENA: i and j in v0 and v1.
+                input_addr: 1 << 1,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let element = |name: &str, kind, interp, usage| super::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        };
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: vec![element("TEXCOORD", 0, 2, 1)],
+            outputs: vec![element("SV_Target", 16, 0, 15)],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    /// The integer constants of the emitted module (CONSTANTS_BLOCK `CST_CODE_INTEGER`
+    /// records, signed VBR), as their low 32 bits.
+    fn dxil_int_constants(dxil: &[u8]) -> Vec<u32> {
+        let mut ks = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(11) && code == 4 && !ops.is_empty() {
+                let v = ops[0] >> 1;
+                ks.push(if ops[0] & 1 != 0 { v.wrapping_neg() } else { v } as u32);
+            }
+        });
+        ks
+    }
+
+    /// The binary operations of the emitted function with LLVM opcode `op` (7 `shl`).
+    fn dxil_binops(dxil: &[u8], op: u64) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, ops| {
+            n += usize::from(blk == Some(12) && code == 2 && ops.get(2) == Some(&op));
+        });
+        n
+    }
+
+    /// The calls of the emitted function (FUNCTION_BLOCK `INST_CALL` records).
+    fn dxil_calls(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 34));
+        n
+    }
+
+    #[test]
+    fn interp_p2_f16_op_sel_writes_the_high_half_and_keeps_the_low() {
+        // op_sel[3] of `v_interp_p2_f16` puts the f16 result in the destination's high
+        // half and keeps its low half, as every other 16-bit VOP3 result does
+        // (`write_half`). It used to be ignored: the result always went to the low half
+        // and the high half was kept, so both forms translated alike.
+        let (low, high) = (emit_interp_f16_ps(0, false, 0), emit_interp_f16_ps(8, false, 0));
+        assert_ne!(low, high, "op_sel[3] changes nothing");
+        let (kl, kh) = (dxil_int_constants(&low), dxil_int_constants(&high));
+        // The low half written: the old value's high half kept (`& 0xFFFF0000`).
+        assert!(kl.contains(&0xFFFF_0000), "low: {kl:x?}");
+        // The high half written: the old value's low half kept (`& 0xFFFF`), the result
+        // moved up 16 bits, and no mask that keeps the old high half.
+        assert!(!kh.contains(&0xFFFF_0000), "high: {kh:x?}");
+        assert!(kh.contains(&0xFFFF) && kh.contains(&16), "high: {kh:x?}");
+        let shl = |d: &[u8]| dxil_binops(d, 7);
+        assert_eq!(
+            shl(&high),
+            shl(&low) + 1,
+            "`shl`s: high {}, low {}",
+            shl(&high),
+            shl(&low)
+        );
+    }
+
+    #[test]
+    fn interp_p2_f16_clamp_and_omod_apply_before_the_rounding() {
+        // clamp saturates the f32 sum before it is rounded to 16 bits (one
+        // `dx.op.unary.f32` saturate call); omod scales it first (one `fmul` more).
+        let plain = emit_interp_f16_ps(0, false, 0);
+        let clamped = emit_interp_f16_ps(0, true, 0);
+        assert!(!dxil_names(&plain).iter().any(|n| n == "dx.op.unary.f32"));
+        assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
+        assert_eq!(dxil_calls(&clamped), dxil_calls(&plain) + 1);
+        // FMul is LLVM binop 2 on floats (the same code as `mul`).
+        let doubled = emit_interp_f16_ps(0, false, 1);
+        assert_eq!(dxil_binops(&doubled, 2), dxil_binops(&plain, 2) + 1);
+        // Clamp and the high half together.
+        let both = emit_interp_f16_ps(8, true, 0);
+        assert_eq!(dxil_calls(&both), dxil_calls(&plain) + 1);
+        assert!(!dxil_int_constants(&both).contains(&0xFFFF_0000));
     }
 
     #[test]
@@ -15721,6 +16016,112 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod lds_phase_tests {
+    use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    use crate::{ir, structure};
+
+    const fn ds_inst(op: u16, vdst: u8, addr: u8, data0: u8) -> [u32; 2] {
+        [
+            0x36 << 26 | (op as u32 & 0xFF) << 18,
+            (vdst as u32) << 24 | (data0 as u32) << 8 | addr as u32,
+        ]
+    }
+
+    const fn s_cmp_eq_u32(src0: u8, src1: u8) -> u32 {
+        0xBF00_0000 | 0x06 << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+
+    const fn s_cbranch_scc0(rel_dwords: i16) -> u32 {
+        0xBF80_0000 | 0x04 << 16 | (rel_dwords as u16) as u32
+    }
+
+    fn build_lds_cs(words: &[u32], lds_bytes: u32, group_x: u32) -> (NativeProgram, ir::Program, structure::Structured) {
+        let mut code_words = words.to_vec();
+        code_words.push(0xBF81_0000); // s_endpgm
+        let rsrc2 = (7 << 1) | ((lds_bytes.div_ceil(512) & 0x1FF) << 15);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2, threads: [group_x, 1, 1] }),
+            code: code_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        (native, p, st)
+    }
+
+    #[test]
+    fn lds_left_out_phase_skips_safe_barriers_and_keeps_hazards() {
+        let mut words = Vec::new();
+        words.extend_from_slice(&ds_inst(0x000, 0, 0, 1)); // (0,0) ds_add_u32 -> Clean->AtomicOnly (skip)
+        words.extend_from_slice(&ds_inst(0x00a, 0, 0, 1)); // (0,1) ds_or_b32 -> AtomicOnly (skip)
+        words.push(0xBF8A_0000); // (0,2) s_barrier -> Clean
+        words.extend_from_slice(&ds_inst(0x036, 2, 0, 0)); // (0,3) ds_read_b32 -> Clean->ReadOnly (skip)
+        words.extend_from_slice(&ds_inst(0x036, 3, 0, 0)); // (0,4) ds_read_b32 -> ReadOnly (skip)
+        words.push(0xBF8A_0000); // (0,5) s_barrier -> Clean
+        words.extend_from_slice(&ds_inst(0x00d, 0, 0, 1)); // (0,6) ds_write_b32 -> Clean->Dirty (skip)
+        words.extend_from_slice(&ds_inst(0x00d, 0, 0, 2)); // (0,7) ds_write_b32 -> Dirty (keep!)
+        words.extend_from_slice(&ds_inst(0x036, 4, 0, 0)); // (0,8) ds_read_b32 -> Dirty->ReadOnly (keep!)
+        words.extend_from_slice(&ds_inst(0x000, 0, 0, 1)); // (0,9) ds_add_u32 -> ReadOnly->AtomicOnly (keep!)
+        words.extend_from_slice(&ds_inst(0x036, 5, 0, 0)); // (0,10) ds_read_b32 -> AtomicOnly->ReadOnly (keep!)
+        let (_, p, st) = build_lds_cs(&words, 1024, 64);
+        let all = super::all_lane_blocks(&st).expect("all");
+        let left = super::lds_left_out(&p, &st, &all, None);
+        for idx in [0, 1, 3, 4, 6] {
+            assert!(left.skipped.contains(&(0, idx)), "expected inst {idx} barrier skipped");
+        }
+        for idx in [7, 8, 9, 10] {
+            assert!(!left.skipped.contains(&(0, idx)), "expected inst {idx} barrier kept");
+        }
+
+        // Loop with ds_write_b32 and no s_barrier inside must NOT skip the write barrier on fixpoint.
+        let mut loop_words = vec![0x7E00_0200]; // v_mov_b32 v0, v0 (preheader before loop block)
+        loop_words.extend_from_slice(&ds_inst(0x00d, 0, 0, 1));
+        loop_words.push(s_cmp_eq_u32(0, 128));
+        loop_words.push(s_cbranch_scc0(-4));
+        let (_, lp, lst) = build_lds_cs(&loop_words, 1024, 64);
+        let lall = super::all_lane_blocks(&lst).expect("loop all");
+        let lleft = super::lds_left_out(&lp, &lst, &lall, None);
+        let write_pos = lp
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, blk)| blk.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
+            .find(|(_, _, inst)| inst.name() == "ds_write_b32")
+            .map(|(b, i, _)| (b, i))
+            .expect("ds_write_b32 in loop");
+        assert!(!lleft.skipped.contains(&write_pos), "loop write barrier must stay");
+    }
+
+    #[test]
+    fn auto_own_barriers_accepts_phased_atomics_and_rejects_hazards() {
+        let mut ok_words = Vec::new();
+        ok_words.extend_from_slice(&ds_inst(0x000, 0, 0, 1));
+        ok_words.extend_from_slice(&ds_inst(0x00a, 0, 0, 1));
+        ok_words.push(0xBF8A_0000);
+        ok_words.extend_from_slice(&ds_inst(0x036, 2, 0, 0));
+        let (_, p, st) = build_lds_cs(&ok_words, 1024, 64);
+        assert!(super::auto_own_barriers(&p, &st, 256, 64));
+        assert!(!super::auto_own_barriers(&p, &st, 8192, 64));
+        assert!(!super::auto_own_barriers(&p, &st, 256, 32));
+
+        let mut mixed_words = Vec::new();
+        mixed_words.extend_from_slice(&ds_inst(0x000, 0, 0, 1));
+        mixed_words.extend_from_slice(&ds_inst(0x036, 2, 0, 0));
+        let (_, mp, mst) = build_lds_cs(&mixed_words, 1024, 64);
+        assert!(!super::auto_own_barriers(&mp, &mst, 256, 64));
+
+        let mut write_words = Vec::new();
+        write_words.extend_from_slice(&ds_inst(0x00d, 0, 0, 1));
+        let (_, wp, wst) = build_lds_cs(&write_words, 1024, 64);
+        assert!(!super::auto_own_barriers(&wp, &wst, 256, 64));
     }
 }
 

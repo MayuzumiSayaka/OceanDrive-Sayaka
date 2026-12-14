@@ -29,11 +29,13 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[path = "adaptive.rs"]
+pub(crate) mod adaptive;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -52,6 +54,8 @@ pub(crate) struct Pending {
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
+    // Startup selection: 2 previously used, 1 depth-only, 0 ordinary.
+    preload: AtomicU8,
     warmed: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
@@ -79,6 +83,7 @@ impl Pending {
             reloaded: AtomicPtr::new(std::ptr::null_mut()),
             key,
             asked: AtomicU64::new(u64::MAX),
+            preload: AtomicU8::new(0),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -98,6 +103,7 @@ impl Pending {
             reloaded: AtomicPtr::new(std::ptr::null_mut()),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            preload: AtomicU8::new(0),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -149,7 +155,8 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let preload = warming && adaptive::retain(self);
+        let (mut made, passed) = super::blobs::unless_on_disk(warming && !preload, host);
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,7 +176,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || preload || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -206,6 +213,16 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// the shared container (never freed), and the low bit for a quad mask
+    /// variant's pixel stage, which is a program of its own.
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders
+            .iter()
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -364,10 +381,49 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        // Record first request, not pipeline creation: the title creates variants it never dispatches.
+        if let [cs] = p.shaders.as_slice() && cs.stage == "compute" {
+            let pass = match cs.hash.as_str() {
+                "0f0b95cf52ddeb26" => Some("ResetShadowMaskScreenBounds"),
+                "3cfb50ada169b379" => Some("ComputeShadowMaskVTableOffsets"),
+                "e22a5d3d6857a2f5" => Some("ClearShadowMask"),
+                "bc76c37f9fa3672b" => Some("GenerateShadowMasks"),
+                "12b0005a30bc18a9" => Some("GenerateShadowMasks_Raytraced"),
+                "208e39fafbdf639d" => Some("GenerateShadowMasks_Checkerboard"),
+                "b53dd5baea7ac7da" => Some("GenerateShadowMasks_RaytracedCheckerboard"),
+                "0a5ecfee6b79e13b" => Some("GenerateShadowMasks_HairOnly"),
+                "5cf00dc39042edaf" => Some("GenerateShadowMasks_Checkerboard_NoHair"),
+                "2889c21328c69e58" => Some("GenerateShadowMasks_SampleHairScreenSpace"),
+                "47608b6c13152cd1" => Some("GenerateShadowMasksCheckerboard_SampleHairScreenSpace"),
+                "495c6013589afd60" => Some("SetShadowMaskIndirectArgs"),
+                "888af37a584acf98" => Some("GenerateShadowMasksHairOnly_SampleHairScreenSpace"),
+                "a7ea75e2653e54d1" => Some("DenoiseShadowMaskLDS"),
+                "04e36794ef6fdf63" => Some("DenoiseShadowMask"),
+                "0ea6fac38d096770" => Some("DenoiseShadowMaskLDSPacked"),
+                "b1eb5db361c10621" => Some("DenoiseShadowMaskPoissonDisc"),
+                "c07823591d4c66c0" => Some("DenoiseShadowMaskPoissonDiscPacked"),
+                "1963cfb471a3cf19" => Some("DenoiseShadowMaskPacked"),
+                "559d9f0184e15fe3" => Some("TraceShadowRays_Checkerboard"),
+                "4e816e1ef600ddcf" => Some("TraceShadowRays_Fullres"),
+                "96ccb14ef981fd85" => Some("TraceShadowRays_Eighth"),
+                "0e64f14fae060d04" => Some("TraceShadowRays_Quarter"),
+                "002e93a6cc2aa355" => Some("TraceShadowRays_Half"),
+                "07c93bfb77fecebb" => Some("TraceShadowRays_Full"),
+                "eb9a057a81d18c42" => Some("TraceShadowRays_ScreenSpaceOnlyFullRes"),
+                "dbdbf36298727135" => Some("TraceShadowRays_FullAdaptive"),
+                "e6ac855a4cddb16d" => Some("TraceShadowRays_ScreenSpaceOnlyCheckerboard"),
+                "307e048e4cdd99d4" => Some("ShadowMaskPrunePrescalarizedLightMask"),
+                _ => None,
+            };
+            if let Some(pass) = pass {
+                tracing::info!(frame, pass, hash = %cs.hash, "Local shadow pass first requested");
+            }
+        }
+        adaptive::note(p);
+        if let Some(base) = &p.base {
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -542,6 +598,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    adaptive::wait(waited);
     if waited >= Duration::from_millis(50) {
         let kind = if p.computes() {
             "compute"
@@ -1273,9 +1330,11 @@ fn listed() {
         return;
     }
     HOLD.store(true, Ordering::Relaxed);
+    wake_bulk();
     let spawned = std::thread::Builder::new().name("victory-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let mode = prewarm_mode();
+        let previous = adaptive::previous();
         let list = super::created::list();
         let containers = super::created::containers();
         let with_variant = super::created::quads();
@@ -1303,10 +1362,16 @@ fn listed() {
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
+            let tier = if previous.contains(p.key()) { 2 } else if p.graphics_state().is_some_and(GraphicsState::depth_only) { 1 } else { 0 };
+            p.preload.store(tier, Ordering::Relaxed);
             queue(&p);
             queued += 1;
             if variant {
-                queue(&shared(Pending::quad_of(&p)));
+                let quad = shared(Pending::quad_of(&p));
+                if previous.contains(quad.key()) {
+                    quad.preload.store(2, Ordering::Relaxed);
+                }
+                queue(&quad);
                 variants += 1;
             }
         }
@@ -1371,6 +1436,7 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    wake_bulk();
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1528,9 +1594,21 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
+/// whose new shaders no other worker is compiling: a material's variants
+/// run to more than 64 in the world's load (a model of the queue over its
+/// 22,882 pipelines left 441 such starts at 64, 4 at 256).
+const GRAPHICS_SCAN: usize = 256;
+
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
+    /// first pipeline with one has the driver compile it.
+    started: BTreeSet<usize>,
+    /// Of those, the ones the first pipeline is still being made with, and
+    /// by which worker: until that worker pops again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
 }
 
 impl Queue {
@@ -1538,7 +1616,14 @@ impl Queue {
         Self {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it popped last.
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1557,16 +1642,44 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    /// The next pipeline for worker `worker` to make under the queue's lock.
+    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
+        let p = requested.or_else(|| self.pop_graphics())?;
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
+    }
+
+    /// The first queued pipeline none of whose shaders another worker is
+    /// compiling for the first time, within [`GRAPHICS_SCAN`] of the front;
+    /// else the front one. Only the order changes, never what is made.
+    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        // A queued entry can have been asked for since, and claimed.
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
     }
 }
 
@@ -1596,12 +1709,20 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn wake_bulk() {
+    let _guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    AVAILABLE.notify_all();
+}
+
+fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        let limit = adaptive::capacity(!queue.requested.is_empty());
+        if BUSY.load(Ordering::Relaxed) < limit as u64 && let Some(p) = queue.pop(worker) {
+            BUSY.fetch_add(1, Ordering::Relaxed);
             return p;
         }
+        queue.done(worker);
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -1634,7 +1755,7 @@ fn workers() -> bool {
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
-                .spawn(|| {
+                .spawn(move || {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
                     unsafe {
@@ -1643,9 +1764,8 @@ fn workers() -> bool {
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next();
+                        let p = next(i);
                         let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
@@ -1707,7 +1827,62 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
-    use super::{PrewarmMode, parse_prewarm_filter, should_wait_sync};
+    use std::sync::atomic::AtomicPtr;
+    use std::sync::{Arc, OnceLock};
+
+    use super::{Pending, PrewarmMode, QUEUED, Queue, REQUESTED, Shader, parse_prewarm_filter, should_wait_sync};
+
+    fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: name.to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            reloaded: AtomicPtr::new(std::ptr::null_mut()),
+            reloaded_quad: AtomicPtr::new(std::ptr::null_mut()),
+        })
+    }
+
+    /// What worker `worker` pops, by its shaders' names.
+    fn took(queue: &mut Queue, worker: usize) -> String {
+        let p = queue.pop(worker).expect("a pipeline queued");
+        p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+    }
+
+    #[test]
+    fn graphics_lane_passes_over_a_shader_another_worker_compiles_first() {
+        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| shader("mesh", n));
+        let [pa, pb, pc, pd, pe, pf, pg] = ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
+        for p in [&a1, &a2, &b1, &c1] {
+            queue.push(p, QUEUED);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        // m1 is being compiled by worker 0: a2 waits, not compiled twice.
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // One asked for by a draw goes first all the same.
+        let asked = of(&m1, &pe);
+        queue.push(&asked, REQUESTED);
+        assert_eq!(took(&mut queue, 2), "m1+pe");
+        // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
+        assert_eq!(took(&mut queue, 0), "m1+pb");
+        assert_eq!(took(&mut queue, 1), "m3+pd");
+        // With none to pass to, the front one is made anyway.
+        let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
+        queue.push(&e1, QUEUED);
+        queue.push(&e2, QUEUED);
+        assert_eq!(took(&mut queue, 0), "m4+pf");
+        assert_eq!(took(&mut queue, 1), "m4+pg");
+        assert!(queue.pop(2).is_none());
+        // A quad mask variant shares its base's mesh program, not its pixel one.
+        let quad = Pending::quad_of(&a1);
+        let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
+        assert_eq!(base[0], variant[0]);
+        assert_ne!(base[1], variant[1]);
+    }
 
     #[test]
     fn async_geometry_skips_sync_wait_unless_forced() {

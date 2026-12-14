@@ -96,6 +96,15 @@ use crate::object::This;
 
 /// The most frames generated to one of the title's (a 4x rate).
 const MOST_GENERATED: u32 = 3;
+#[path="warp.rs"]
+pub(crate) mod warp;
+pub fn set_late_look(
+    pose: fn() -> Option<[i64; 3]>,
+    sample: fn(Option<[i64; 3]>) -> Option<[f32; 2]>,
+) {
+    let _ = warp::POSE.set(pose);
+    let _ = warp::LOOK.set(sample);
+}
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -298,6 +307,7 @@ fn asked() -> u32 {
 
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
+
     let generator = chosen();
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
@@ -396,8 +406,11 @@ fn available_dlss() -> Result<u32, String> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
-    // One until Streamline says more ([`DLSS_MOST`]).
-    Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
+    // Do not call `slDLSSGGetState` on the init thread before swapchain
+    // creation (Streamline requires it on the present thread and may report
+    // a lower cap early). Offer up to `MOST_GENERATED`; the present thread
+    // queries Streamline's exact max on the first present (`DLSS_MOST`).
+    Ok(MOST_GENERATED)
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -448,6 +461,7 @@ struct InputCopies {
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
     copies: Arc<InputCopies>,
+    for_warp: bool,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -460,6 +474,7 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    look_pose: Option<[i64; 3]>,
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
@@ -556,9 +571,8 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 {
-        return;
-    }
+    let for_warp=generated_each()==0;
+    if for_warp && !warp::available(){return}
     let _zone = victory_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
@@ -587,6 +601,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
         copies,
+        for_warp,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -598,6 +613,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        look_pose: warp::snapshot_pose(),
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);
@@ -626,7 +642,11 @@ pub(crate) fn submitted(lists: &[This]) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
+            if inputs.for_warp {
+                *held(&warp::CURRENT)=Some(inputs);
+            } else {
+                *submitted = Some(inputs);
+            }
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
@@ -1102,6 +1122,7 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
+    *held(&warp::CURRENT)=None;
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
@@ -1182,6 +1203,7 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
+    warp::begin();
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
@@ -1202,6 +1224,22 @@ pub(crate) fn present(
         if !valid_hwnd {
             window_closed();
             return false;
+        }
+        // Query Streamline's real MFG max once on the present thread after
+        // swapchain creation, even if FG starts off, so the menu shows 4x.
+        if DLSS_MOST.load(Relaxed) == 0 && crate::streamline::active() {
+            static PROBED: AtomicBool = AtomicBool::new(false);
+            if !PROBED.swap(true, Relaxed)
+                && let Some((_, _, most)) = crate::streamline::dlssg_state()
+                && most != 0
+            {
+                DLSS_MOST.store(most.clamp(1, MOST_GENERATED), Relaxed);
+                tracing::info!(
+                    most_generated = most,
+                    "DLSS frame generation: queried hardware max on present thread (up to {}x)",
+                    most.clamp(1, MOST_GENERATED) + 1
+                );
+            }
         }
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
@@ -1584,6 +1622,8 @@ fn streamline_frame(
         sl_stretched(p, window, format)
     };
     let stretch = size != window;
+    let allow_warp = warp::stable(host, reset, window);
+    let mut warped = None;
     let mut tagged = false;
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
@@ -1608,6 +1648,11 @@ fn streamline_frame(
                 }
             }
         }
+        // Warp the base colour before Streamline sees it. Keep depth and vectors in
+        // their original camera space, and compose interface planes afterwards.
+        if allow_warp && let Some(colour)=&hudless {
+            warped=warp::record(list,colour,PICTURE_REST,&inputs,&view,window,format,true);
+        }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
             frame,
@@ -1622,17 +1667,18 @@ fn streamline_frame(
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
             },
-            hudless.as_ref().map(|kept| crate::streamline::Tag {
+            warped.as_ref().map(|w| &w.output).or(hudless.as_ref()).map(|kept| crate::streamline::Tag {
                 texture: kept,
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
             }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    p.retire(Box::new((hudless.clone(), inputs.copies.clone(),warped.clone())));
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
+    warp::handoff(warped);
     crate::streamline::dlssg(true, count);
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -1643,10 +1689,13 @@ fn streamline_frame(
     // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
     // next frame), at most SL_STUCK_TRIES times until it shows more again.
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
+        warp::generated(status == 0 && presented >= 2);
         // The panel's shown rate (F9) counts the frames Streamline added to the last present.
         crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
         // What the menu offers and a count asked for is held to.
-        DLSS_MOST.store(most, Relaxed);
+        if most != 0 {
+            DLSS_MOST.store(most, Relaxed);
+        }
         static STATUS: AtomicU32 = AtomicU32::new(0);
         if STATUS.swap(status, Relaxed) != status {
             tracing::warn!(

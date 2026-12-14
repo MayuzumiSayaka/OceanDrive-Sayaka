@@ -19,11 +19,11 @@
 //! On the title's menus and map the cursor shows and points (Darner's map
 //! and fwui hooks, below; the input side is `gameinput::menumouse`): the
 //! menu item under it is selected, and the map's cursor follows it, a drag
-//! pans the map and the wheel zooms about it. Not ported: the vehicle
-//! camera's auto-centre.
+//! pans the map and the wheel zooms about it. In vehicles, auto-center is
+//! held while the mouse moves and resumes after 3 seconds of idle.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use victory_loader::callhook::{self, Regs};
 
@@ -49,6 +49,20 @@ const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c;
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2;
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
 
+/// `camFollowAutoCenter::Update` call site (`0x1407c5ee1 -> 0x140b69900`) and
+/// ECS globals for `in_vehicle` detection (v1.0.2.1, base `0x140000000`).
+const AUTO_CENTER_CALL_SITE: usize = 0x007c_5ee1;
+const AUTO_CENTER_TARGET: usize = 0x00b6_9900;
+const ENTITY_TYPE_VEHICLE: u8 = 2;
+const ENTITY_TYPE_PED: u8 = 3;
+const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
+const PED_COMP_STRIDE: usize = 0x0abb_eecc;
+const PED_COMP_MAP: usize = 0x0abb_eed8;
+const PED_COMP_POOLS: usize = 0x0abb_eee8;
+const PED_COMP_VEH_ALT: usize = 0x46;
+const PED_COMP_VEHICLE: usize = 0x47;
+const PED_IN_VEHICLE_BIT: u32 = 0x20;
+
 /// Radians per mouse count at a zoom scale of 1 (Darner's default).
 const DEFAULT_SENS: f32 = 0.0015;
 /// Counts older than this when the look runs again are dropped: the
@@ -58,14 +72,30 @@ const STALE_US: u64 = 100_000;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static LOOK_HOOKED: AtomicBool = AtomicBool::new(false);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
+static AUTO_CENTER_AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// Cumulative raw mouse counts received while captured and out of the wheel,
+/// the cursor already consumed by `take_delta`, and the snapshot baked into
+/// the last frame built at `frameheap_flip` (tagged by `CAPTURE_GEN`).
+static TOTAL_RAW_X: AtomicI64 = AtomicI64::new(0);
+static TOTAL_RAW_Y: AtomicI64 = AtomicI64::new(0);
+static CONSUMED_RAW_X: AtomicI64 = AtomicI64::new(0);
+static CONSUMED_RAW_Y: AtomicI64 = AtomicI64::new(0);
+static CAPTURE_GEN: AtomicI64 = AtomicI64::new(1);
+static BUILT_POSE_X: AtomicI64 = AtomicI64::new(0);
+static BUILT_POSE_Y: AtomicI64 = AtomicI64::new(0);
+static BUILT_POSE_GEN: AtomicI64 = AtomicI64::new(0);
 /// When the look last ran (µs since start), and the block and counts it
 /// took: a second camera blending in within 1.5 ms gets the same counts.
+// Vehicle orbit is not a rotation about the eye. Don't predict it with a pure view rotation.
+static VEHICLE_UNTIL_US: AtomicU64 = AtomicU64::new(0);
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// When the mouse last moved. In a vehicle the camera stays where the mouse put it,
+/// then swings back behind the vehicle once the mouse has been still this long.
+static LAST_MOVE_US: AtomicU64 = AtomicU64::new(0);
+const AUTO_CENTER_IDLE_US: u64 = 3_000_000;
 static LATCH: std::sync::Mutex<(usize, u64, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0));
 /// The window raw input was registered for.
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
@@ -73,6 +103,18 @@ static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     /// Active `look_pull` calls on this thread: (real return, block).
     static LOOK_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    /// Active `camFollowAutoCenter::Update` calls bypassed on this thread.
+    static AUTO_CENTER_CALLS: RefCell<Vec<(u64, u64, f32, f32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks a mouse movement for the vehicle auto-center idle timer.
+pub(crate) fn note_mouse_move() {
+    LAST_MOVE_US.store(now_us().max(1), Ordering::Relaxed);
+}
+
+fn mouse_idle_us() -> u64 {
+    let last = LAST_MOVE_US.load(Ordering::Relaxed);
+    if last == 0 { u64::MAX } else { now_us().saturating_sub(last) }
 }
 
 fn now_us() -> u64 {
@@ -82,6 +124,10 @@ fn now_us() -> u64 {
 
 fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
+}
+
+fn ptr_ok_u16(at: u64) -> bool {
+    at >= 0x1_0000 && (at >> 47) == 0 && (at & 1) == 0
 }
 
 /// The look hook is in: the mouse aims 1:1.
@@ -127,6 +173,7 @@ pub fn install_for(blake3_hex: &str, base: usize) {
 pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool) {
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
+    victory_gpu::dlssfg::set_late_look(built_pose, late_look);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
     let stub = match callhook::after_stub(look_returned) {
         Ok(stub) => stub,
@@ -150,6 +197,25 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
             // SAFETY: as this function.
             if menus {
                 unsafe { install_menus(base) };
+            }
+            if let Ok(ac_stub) = callhook::after_stub(auto_center_after) {
+                AUTO_CENTER_AFTER.store(ac_stub, Ordering::Relaxed);
+                match unsafe {
+                    callhook::redirect_call(
+                        base + AUTO_CENTER_CALL_SITE,
+                        base + AUTO_CENTER_TARGET,
+                        auto_center_before,
+                    )
+                } {
+                    Ok(()) => tracing::info!(
+                        site = format_args!("{:#x}", PREFERRED + AUTO_CENTER_CALL_SITE),
+                        "vehicle camera auto-center bypass installed"
+                    ),
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "vehicle camera auto-center bypass skipped"
+                    ),
+                }
             }
         }
         Err(e) => {
@@ -192,6 +258,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
                 if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
             };
             let (sx, sy) = (zoom(0x30), zoom(0x34));
+            ZOOM_X.store(sx.to_bits(), Ordering::Relaxed);
+            ZOOM_Y.store(sy.to_bits(), Ordering::Relaxed);
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
@@ -210,13 +278,228 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
+unsafe fn in_vehicle() -> bool {
+    if menu_or_paused().is_some() {
+        return false;
+    }
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    unsafe {
+        let local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(local_player) || ((local_player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return false;
+        }
+        let ped_handle = ((local_player + 0x9c) as *const u32).read_unaligned();
+        if (ped_handle & 0x003e_0000) != 0x0006_0000 {
+            return false;
+        }
+        let ent_idx = (ped_handle & INVALID_HANDLE_IDX) as usize;
+        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        if ent_idx == INVALID_HANDLE_IDX as usize
+            || !(1..=512).contains(&stride)
+            || !ptr_ok_u16(map)
+            || !ptr_ok(pools)
+        {
+            return false;
+        }
+        let ecs_comp = |comp_id: usize| -> Option<u64> {
+            if comp_id >= stride {
+                return None;
+            }
+            let slot = (map as *const u16).add(ent_idx * stride + comp_id).read_unaligned();
+            if slot == 0xffff {
+                return None;
+            }
+            let pool_base = ((pools + (comp_id * 16) as u64) as *const u64).read_unaligned();
+            let elem_size = ((pools + (comp_id * 16 + 8) as u64) as *const u64).read_unaligned();
+            if !ptr_ok(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
+                return None;
+            }
+            let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
+            ptr_ok(comp).then_some(comp)
+        };
+        if let Some(comp47) = ecs_comp(PED_COMP_VEHICLE) {
+            let flags = ((comp47 + 0x10) as *const u32).read_unaligned();
+            let veh = ((comp47 + 0x898) as *const u64).read_unaligned();
+            if (flags & PED_IN_VEHICLE_BIT) != 0
+                && ptr_ok(veh)
+                && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE
+            {
+                return true;
+            }
+        }
+        if let Some(comp46) = ecs_comp(PED_COMP_VEH_ALT)
+            && (((comp46 + 0xdb2) as *const u8).read() & 1) != 0
+        {
+            let veh = ((comp46 + 0xda0) as *const u64).read_unaligned();
+            if ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+unsafe fn reset_spring(spring: *mut u8, val: f32) {
+    unsafe {
+        spring.cast::<f32>().write_unaligned(val);
+        spring.add(0x04).cast::<f32>().write_unaligned(0.0);
+        spring.add(0x10).cast::<f32>().write_unaligned(val);
+        spring.add(0x18).cast::<f32>().write_unaligned(1.0);
+    }
+}
+
+unsafe fn apply_auto_center_hold(ac: u64, cur_h: f32, cur_p: f32) {
+    if !ptr_ok(ac) {
+        return;
+    }
+    let out = [cur_h, cur_p, 0.0f32, 0.0f32];
+    unsafe {
+        let out_ptr = ((ac + 0xe8) as *const u64).read_unaligned();
+        if ptr_ok(out_ptr) {
+            (out_ptr as *mut [f32; 4]).write_unaligned(out);
+        }
+        let ac_ptr = ac as *mut u8;
+        ac_ptr.add(0xf0).cast::<[f32; 4]>().write_unaligned(out);
+        reset_spring(ac_ptr.add(0x48), 0.0);
+        reset_spring(ac_ptr.add(0x64), 0.0);
+        reset_spring(ac_ptr.add(0x80), cur_h);
+        reset_spring(ac_ptr.add(0x9c), cur_p);
+        ac_ptr.add(0x178).cast::<f32>().write_unaligned(0.0);
+    }
+}
+
+unsafe extern "C" fn auto_center_before(regs: *mut Regs) {
+    let regs = unsafe { &mut *regs };
+    if (regs.rdx & 0xff) != 0 || !unsafe { in_vehicle() } {
+        return;
+    }
+    VEHICLE_UNTIL_US.store(now_us().saturating_add(500_000), Ordering::Relaxed);
+    // Still for 3 seconds: let the game's own auto-center bring the camera back.
+    if mouse_idle_us() >= AUTO_CENTER_IDLE_US {
+        return;
+    }
+    let ac = regs.rcx;
+    if !ptr_ok(ac) {
+        return;
+    }
+    let after = AUTO_CENTER_AFTER.load(Ordering::Relaxed);
+    if after == 0 {
+        return;
+    }
+    let (cur_h, cur_p) = unsafe {
+        let h_ptr = ((ac + 0xd8) as *const u64).read_unaligned();
+        let p_ptr = ((ac + 0xe0) as *const u64).read_unaligned();
+        if !ptr_ok(h_ptr) || !ptr_ok(p_ptr) {
+            return;
+        }
+        (
+            (h_ptr as *const f32).read_unaligned(),
+            (p_ptr as *const f32).read_unaligned(),
+        )
+    };
+    if !cur_h.is_finite() || !cur_p.is_finite() {
+        return;
+    }
+    AUTO_CENTER_CALLS.with(|c| c.borrow_mut().push((regs.ret, ac, cur_h, cur_p)));
+    regs.ret = after as u64;
+}
+
+unsafe extern "C" fn auto_center_after(_rax: u64, slot: *mut u64) {
+    let Some((ret, ac, cur_h, cur_p)) = AUTO_CENTER_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    unsafe { *slot = ret };
+    let _ = std::panic::catch_unwind(|| {
+        unsafe { apply_auto_center_hold(ac, cur_h, cur_p) };
+    });
+}
+
+static ZOOM_X: AtomicU32=AtomicU32::new(1f32.to_bits());
+static ZOOM_Y: AtomicU32=AtomicU32::new(1f32.to_bits());
+
+/// Snapshots the consumed look pose baked into the frame the update thread
+/// just finished building (called at `frameheap_flip`, while the render thread
+/// is idle between frames).
+pub fn frame_built() {
+    if !installed() || !captured() || radial_wheel_active() {
+        BUILT_POSE_GEN.store(0, Ordering::Release);
+        return;
+    }
+    let epoch = CAPTURE_GEN.load(Ordering::Acquire);
+    BUILT_POSE_X.store(CONSUMED_RAW_X.load(Ordering::Acquire), Ordering::Relaxed);
+    BUILT_POSE_Y.store(CONSUMED_RAW_Y.load(Ordering::Acquire), Ordering::Relaxed);
+    BUILT_POSE_GEN.store(epoch, Ordering::Release);
+}
+
+fn built_pose() -> Option<[i64; 3]> {
+    let epoch = BUILT_POSE_GEN.load(Ordering::Acquire);
+    if epoch == 0 || epoch != CAPTURE_GEN.load(Ordering::Acquire) {
+        return None;
+    }
+    Some([
+        BUILT_POSE_X.load(Ordering::Relaxed),
+        BUILT_POSE_Y.load(Ordering::Relaxed),
+        epoch,
+    ])
+}
+
+fn reset_look_tracking() {
+    BUILT_POSE_GEN.store(0, Ordering::Release);
+    CAPTURE_GEN.fetch_add(1, Ordering::Release);
+    CONSUMED_RAW_X.store(TOTAL_RAW_X.load(Ordering::Acquire), Ordering::Release);
+    CONSUMED_RAW_Y.store(TOTAL_RAW_Y.load(Ordering::Acquire), Ordering::Release);
+}
+
+// Presentation thread: only atomic snapshots, never consume the game's input.
+// Uses the frame's baked look pose so later ticks consuming mouse input never
+// wipe the delta still owed to this in-flight frame.
+fn late_look(frame_pose: Option<[i64; 3]>) -> Option<[f32; 2]> {
+    if now_us() < VEHICLE_UNTIL_US.load(Ordering::Relaxed) {
+        return None;
+    }
+    if !installed()
+        || !captured()
+        || radial_wheel_active()
+        || now_us().saturating_sub(LAST_LOOK_US.load(Ordering::Relaxed)) > STALE_US
+    {
+        return None;
+    }
+    let cur_gen = CAPTURE_GEN.load(Ordering::Acquire);
+    let (px, py) = match frame_pose {
+        Some([x, y, epoch]) => {
+            if epoch != cur_gen {
+                return None;
+            }
+            (x, y)
+        }
+        None => (
+            CONSUMED_RAW_X.load(Ordering::Acquire),
+            CONSUMED_RAW_Y.load(Ordering::Acquire),
+        ),
+    };
+    let dx = TOTAL_RAW_X.load(Ordering::Acquire).saturating_sub(px);
+    let dy = TOTAL_RAW_Y.load(Ordering::Acquire).saturating_sub(py);
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    let load = |v: &AtomicU32| f32::from_bits(v.load(Ordering::Relaxed));
+    let sens = load(&SENS_BITS);
+    let x = dx as f32 * sens * load(&ZOOM_X);
+    let y = dy as f32 * sens * load(&ZOOM_Y);
+    Some([x, if INVERT_Y.load(Ordering::Relaxed) { y } else { -y }])
+}
+
 /// The counts for one run of the look on `block`.
 fn take_delta(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     if !CAPTURED.load(Ordering::Relaxed) || radial_wheel_active() || now.saturating_sub(last) > STALE_US {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        reset_look_tracking();
         return (0, 0);
     }
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -224,8 +507,13 @@ fn take_delta(block: usize) -> (i32, i32) {
     if last_block != 0 && block != last_block && now.saturating_sub(last_us) < 1_500 {
         return (last_dx, last_dy);
     }
-    let dx = RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = RAW_DY.swap(0, Ordering::AcqRel);
+    victory_gpu::reflex::input_sample();
+    let tx = TOTAL_RAW_X.load(Ordering::Acquire);
+    let ty = TOTAL_RAW_Y.load(Ordering::Acquire);
+    let cx = CONSUMED_RAW_X.swap(tx, Ordering::AcqRel);
+    let cy = CONSUMED_RAW_Y.swap(ty, Ordering::AcqRel);
+    let dx = (tx - cx).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let dy = (ty - cy).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -244,8 +532,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        reset_look_tracking();
         if was {
             // SAFETY: releases the clip.
             unsafe { ClipCursor(std::ptr::null()) };
@@ -321,9 +608,14 @@ fn raw_input(lparam: isize) {
     // SAFETY: a mouse's input.
     let mouse = unsafe { &raw.data.mouse };
     // Relative motion only (a tablet's absolute positions are left out).
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0
+        && CAPTURED.load(Ordering::Relaxed)
+        && !radial_wheel_active()
+        && (mouse.lLastX != 0 || mouse.lLastY != 0)
+    {
+        note_mouse_move();
+        TOTAL_RAW_X.fetch_add(i64::from(mouse.lLastX), Ordering::Release);
+        TOTAL_RAW_Y.fetch_add(i64::from(mouse.lLastY), Ordering::Release);
     }
 }
 
@@ -1234,5 +1526,49 @@ unsafe fn install_menus(base: usize) {
             Ok(()) => tracing::info!("menu mouse: hover-to-select on the title's menus hooked"),
             Err(e) => tracing::warn!("menu mouse: no hover-to-select ({e})"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_look_survives_next_tick_consuming_input() {
+        LOOK_HOOKED.store(true, Ordering::Release);
+        CAPTURED.store(true, Ordering::Release);
+        INVERT_Y.store(false, Ordering::Relaxed);
+        SENS_BITS.store(0.01f32.to_bits(), Ordering::Relaxed);
+        ZOOM_X.store(1.0f32.to_bits(), Ordering::Relaxed);
+        ZOOM_Y.store(1.0f32.to_bits(), Ordering::Relaxed);
+        VEHICLE_UNTIL_US.store(0, Ordering::Relaxed);
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        reset_look_tracking();
+
+        // Tick T consumes +5 X, -2 Y and builds Frame T.
+        TOTAL_RAW_X.fetch_add(5, Ordering::Release);
+        TOTAL_RAW_Y.fetch_add(-2, Ordering::Release);
+        assert_eq!(take_delta(0x1000), (5, -2));
+        frame_built();
+        let frame_t_pose = built_pose().expect("pose snapshotted for Frame T");
+
+        // While Frame T is in flight, mouse moves +8 X, -3 Y and Tick T+1 consumes it.
+        TOTAL_RAW_X.fetch_add(8, Ordering::Release);
+        TOTAL_RAW_Y.fetch_add(-3, Ordering::Release);
+        assert_eq!(take_delta(0x1000), (8, -3));
+
+        // Another +7 X arrives right before Frame T presents.
+        TOTAL_RAW_X.fetch_add(7, Ordering::Release);
+
+        // Frame T must see the full +15 X, -3 Y (not just +7 X).
+        let delta = late_look(Some(frame_t_pose)).expect("non-zero late delta");
+        assert!((delta[0] - 0.15).abs() < 1e-5, "got {:?}", delta);
+        assert!((delta[1] - 0.03).abs() < 1e-5, "got {:?}", delta);
+
+        // A capture reset (menu/stale) invalidates Frame T's stale pose.
+        reset_look_tracking();
+        assert!(late_look(Some(frame_t_pose)).is_none());
+        LOOK_HOOKED.store(false, Ordering::Release);
+        CAPTURED.store(false, Ordering::Release);
     }
 }

@@ -911,38 +911,76 @@ fn native_action_pad(
     confirm: bool,
     mnk_pad: Option<PadState>,
     radial_wheel: bool,
+    driving: bool,
+    fly: bool,
 ) -> PadState {
     let digit = |down: bool| f32::from(u8::from(down));
-    let (
-        [forward, back, walk_left, walk_right, fire, _aim, melee, sprint, loot, jump],
-        wheel,
-        focus,
-        context,
-    ) = action_keys::native_pad_controls(keys.iter().map(|k| k.virtual_key));
-    let wheel_open = wheel || radial_wheel;
+    let c = action_keys::native_pad_controls(keys.iter().map(|k| k.virtual_key));
+    let wheel_open = c.wheel || radial_wheel;
+    let radio_menu = driving && radial_wheel && !c.wheel;
     let held = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    // One button bound to both fire and melee (left click by default): the
+    // click is melee / item use, and fire only while aim is held.
+    let fire_down = c.fire_dedicated || (c.shared_click && c.aim);
+    // In the wheel, left click is the right trigger (equip); X only from a key
+    // that is melee alone. In aircraft X and B are rudder, not melee/duck.
+    let melee_down = !fly
+        && if wheel_open {
+            c.melee_dedicated
+        } else {
+            c.melee_dedicated || (c.shared_click && !c.aim)
+        };
+    // Mouse wheel notches while aiming zoom binoculars and scopes (D-pad up/down).
+    let scroll = if c.aim && !wheel_open { mnk::scroll_pulse() } else { None };
+    // The wheel's WEAPONS / ITEMS switch and held-item actions (Drink) read RB on
+    // the pad. Not while driving outside the weapon wheel, where RB is a vehicle attack.
+    let rb_down = (!driving || c.wheel) && c.rb_button;
+    let b_down = !fly && c.b_button;
     PadState {
-        buttons: (if confirm || jump { A } else { 0 })
-            | (if wheel { LEFT_SHOULDER } else { 0 })
+        buttons: (if confirm || c.jump { A } else { 0 })
+            | (if c.wheel { LEFT_SHOULDER } else { 0 })
             | dpad
-            | (if melee && (!fire || wheel_open) { X } else { 0 })
-            | (if context { RIGHT } else { 0 })
-            | (if loot { Y } else { 0 })
-            | (if sprint || focus { LEFT_STICK } else { 0 })
-            | (if focus { RIGHT_STICK } else { 0 }),
-        left_x: digit(walk_right) - digit(walk_left),
-        left_y: digit(forward) - digit(back),
+            | (match scroll { Some(true) => UP, Some(false) => DOWN, None => 0 })
+            | (if melee_down { X } else { 0 })
+            | (if rb_down { RIGHT_SHOULDER } else { 0 })
+            | (if b_down { B } else { 0 })
+            | (if c.context { RIGHT } else { 0 })
+            | (if c.loot { Y } else { 0 })
+            | (if c.sprint || c.focus { LEFT_STICK } else { 0 })
+            | (if c.focus { RIGHT_STICK } else { 0 }),
+        left_x: digit(c.walk_right) - digit(c.walk_left),
+        // W / S are throttle in aircraft, not pitch (Num 8 / 2 are), and move
+        // rows in the vehicle radio menu just as I / K do.
+        left_y: if fly || radio_menu {
+            0.0
+        } else {
+            digit(c.forward) - digit(c.back)
+        },
         right_x: if radial_wheel {
             mnk_pad.map_or(0.0, |p| p.right_x)
         } else {
             digit(held(b'L')) - digit(held(b'J'))
         },
         right_y: if radial_wheel {
-            mnk_pad.map_or(0.0, |p| p.right_y)
+            let rows = if radio_menu {
+                digit(c.forward) - digit(c.back)
+            } else {
+                0.0
+            };
+            (mnk_pad.map_or(0.0, |p| p.right_y) + rows).clamp(-1.0, 1.0)
         } else {
             digit(held(b'I')) - digit(held(b'K'))
         },
-        right_trigger: digit(fire && !wheel_open),
+        right_trigger: digit(if wheel_open {
+            c.fire_dedicated || c.shared_click
+        } else {
+            fire_down
+        }),
+        // Aim is also LT outside native look for prompts, but not while driving,
+        // where LT is the brake.
+        left_trigger: digit(
+            c.aim && (wheel_open || (!driving && !crate::mouselook::native_aim_active())),
+        ),
         ..PadState::default()
     }
 }
@@ -968,10 +1006,32 @@ fn poll_action_keys(mut keys: Vec<KeyState>, mnk_pad: Option<PadState>) -> (PadS
         confirm |= routed;
         !routed
     });
+    let driving = action_keys::vehicle_active();
+    let fly = action_keys::fly_active();
+    let radial_wheel = crate::mouselook::radial_wheel_active();
+    let wheel_held = keys.iter().any(|k| action_keys::pad_wheel_key(k.virtual_key));
+    let radio_menu = driving && radial_wheel && !wheel_held;
     if !menu_open {
-        action_keys::sample_host_keys(keys.iter().map(|k| k.virtual_key));
+        // D-pad left/right and the Radio key while driving go through the pad
+        // path alone so holds (radio wheel) and taps (indicator) have one source.
+        let world = ui == menumouse::UiMode::None;
+        let pad_only = |vk: u8| {
+            world && {
+                let dirs = action_keys::pad_phone_keys(vk);
+                dirs[2]
+                    || dirs[3]
+                    || (driving && !wheel_held && action_keys::pad_radio_key(vk))
+                    || (radio_menu && action_keys::is_forward_or_back_key(vk))
+            }
+        };
+        action_keys::sample_host_keys(keys.iter().map(|k| k.virtual_key).filter(|vk| !pad_only(*vk)));
     }
-    let dpad = keys.iter().fold(0u32, |buttons, key| {
+    let radio_left = if driving && !wheel_held && keys.iter().any(|k| action_keys::pad_radio_key(k.virtual_key)) {
+        LEFT
+    } else {
+        0
+    };
+    let dpad = radio_left | keys.iter().fold(0u32, |buttons, key| {
         let dirs = action_keys::pad_phone_keys(key.virtual_key);
         buttons
             | dirs
@@ -982,7 +1042,7 @@ fn poll_action_keys(mut keys: Vec<KeyState>, mnk_pad: Option<PadState>) -> (PadS
     });
     let digit = |down: bool| f32::from(u8::from(down));
     let mut action_pad = if action_keys::title_mod() {
-        native_action_pad(&keys, dpad, confirm, mnk_pad, crate::mouselook::radial_wheel_active())
+        native_action_pad(&keys, dpad, confirm, mnk_pad, radial_wheel, driving, fly)
     } else {
         let wheel = keys.iter().any(|k| action_keys::pad_wheel_key(k.virtual_key));
         let focus = keys.iter().any(|k| action_keys::pad_focus_key(k.virtual_key));
@@ -1693,31 +1753,111 @@ mod tests {
     }
 
     #[test]
-    fn native_action_pad_maps_wheel_heal_to_x_instead_of_rt() {
+    fn native_action_pad_maps_lmb_wheel_and_vehicle_modes() {
+        let _guard = action_keys::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         action_keys::read_pad_keys("");
 
-        // Tab (0x09) + X (b'X') -> LEFT_SHOULDER | X, RT == 0.0
-        let pad_tab_x = native_action_pad(&[key(0x09), key(b'X')], 0, false, None, false);
+        // LMB (0x7c) alone on foot -> melee / put down item (X), no fire.
+        let pad_lmb = native_action_pad(&[key(0x7c)], 0, false, None, false, false, false);
+        assert_eq!(pad_lmb.buttons & X, X);
+        assert_eq!(pad_lmb.right_trigger, 0.0);
+
+        // RMB (0x7d) + LMB -> fire (RT), no X.
+        let pad_aim_fire =
+            native_action_pad(&[key(0x7d), key(0x7c)], 0, false, None, false, false, false);
+        assert_eq!(pad_aim_fire.buttons & X, 0);
+        assert_eq!(pad_aim_fire.right_trigger, 1.0);
+        assert_eq!(pad_aim_fire.left_trigger, 1.0);
+
+        // C alone hip-fires (RT); X + C sends both X and RT.
+        let pad_c = native_action_pad(&[key(b'C')], 0, false, None, false, false, false);
+        assert_eq!(pad_c.buttons & X, 0);
+        assert_eq!(pad_c.right_trigger, 1.0);
+
+        let pad_xc = native_action_pad(&[key(b'X'), key(b'C')], 0, false, None, false, false, false);
+        assert_eq!(pad_xc.buttons & X, X);
+        assert_eq!(pad_xc.right_trigger, 1.0);
+
+        // Q on foot -> RB (Drink/Cover); Ctrl (0xa2) / Backspace (0x08) -> B.
+        let pad_q_foot = native_action_pad(&[key(b'Q')], 0, false, None, false, false, false);
+        assert_eq!(pad_q_foot.buttons & RIGHT_SHOULDER, RIGHT_SHOULDER);
+        let pad_ctrl = native_action_pad(&[key(0xa2)], 0, false, None, false, false, false);
+        assert_eq!(pad_ctrl.buttons & B, B);
+        let pad_bs = native_action_pad(&[key(0x08)], 0, false, None, false, false, false);
+        assert_eq!(pad_bs.buttons & B, B);
+
+        // Wheel open (Tab 0x09): X -> X (heal), LMB -> RT (equip), Q -> RB (Weapons/Items).
+        let pad_tab_x =
+            native_action_pad(&[key(0x09), key(b'X')], 0, false, None, false, false, false);
         assert_eq!(pad_tab_x.buttons & (LEFT_SHOULDER | X), LEFT_SHOULDER | X);
         assert_eq!(pad_tab_x.right_trigger, 0.0);
 
-        // Tab (0x09) + LMB (0x7c) -> LEFT_SHOULDER | X, RT == 0.0
-        let pad_tab_lmb = native_action_pad(&[key(0x09), key(0x7c)], 0, false, None, false);
-        assert_eq!(pad_tab_lmb.buttons & (LEFT_SHOULDER | X), LEFT_SHOULDER | X);
-        assert_eq!(pad_tab_lmb.right_trigger, 0.0);
+        let pad_tab_lmb =
+            native_action_pad(&[key(0x09), key(0x7c)], 0, false, None, false, false, false);
+        assert_eq!(pad_tab_lmb.buttons & (LEFT_SHOULDER | X), LEFT_SHOULDER);
+        assert_eq!(pad_tab_lmb.right_trigger, 1.0);
 
-        // LMB (0x7c) without Tab/wheel -> RT == 1.0 without X
-        let pad_lmb = native_action_pad(&[key(0x7c)], 0, false, None, false);
-        assert_eq!(pad_lmb.buttons & X, 0);
-        assert_eq!(pad_lmb.right_trigger, 1.0);
+        let pad_tab_q =
+            native_action_pad(&[key(0x09), key(b'Q')], 0, false, None, false, false, false);
+        assert_eq!(
+            pad_tab_q.buttons & (LEFT_SHOULDER | RIGHT_SHOULDER),
+            LEFT_SHOULDER | RIGHT_SHOULDER
+        );
+
+        // Driving: Q does not send RB, RMB does not send LT; radio menu maps W/S to right_y.
+        let pad_drive_q =
+            native_action_pad(&[key(b'Q'), key(0x7d)], 0, false, None, false, true, false);
+        assert_eq!(pad_drive_q.buttons & RIGHT_SHOULDER, 0);
+        assert_eq!(pad_drive_q.left_trigger, 0.0);
+
+        let pad_radio = native_action_pad(
+            &[key(b'Q'), key(b'W')],
+            LEFT,
+            false,
+            None,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(pad_radio.buttons & RIGHT_SHOULDER, 0);
+        assert_eq!(pad_radio.left_y, 0.0);
+        assert_eq!(pad_radio.right_y, 1.0);
+
+        // Weapon wheel inside a vehicle (Tab held): RB works and W/S stay on left_y.
+        let pad_car_wheel = native_action_pad(
+            &[key(0x09), key(b'Q'), key(b'W')],
+            0,
+            false,
+            None,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(pad_car_wheel.buttons & RIGHT_SHOULDER, RIGHT_SHOULDER);
+        assert_eq!(pad_car_wheel.left_y, 1.0);
+        assert_eq!(pad_car_wheel.right_y, 0.0);
+
+        // Flying: W/S zero left_y, and X / LMB / Ctrl do not send X or B rudder conflicts.
+        let pad_fly = native_action_pad(
+            &[key(b'W'), key(b'X'), key(0x7c), key(0xa2)],
+            0,
+            false,
+            None,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(pad_fly.left_y, 0.0);
+        assert_eq!(pad_fly.buttons & (X | B), 0);
     }
 
     #[test]
     fn native_action_pad_maps_h_to_both_sticks_for_focus_mode() {
+        let _guard = action_keys::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         action_keys::read_pad_keys("");
 
         // H (b'H') alone -> LEFT_STICK | RIGHT_STICK for Focus Mode.
-        let pad_h = native_action_pad(&[key(b'H')], 0, false, None, false);
+        let pad_h = native_action_pad(&[key(b'H')], 0, false, None, false, false, false);
         assert_eq!(pad_h.buttons & (LEFT_STICK | RIGHT_STICK), LEFT_STICK | RIGHT_STICK);
     }
 }

@@ -119,20 +119,124 @@ namespace OceanDrive
             ms.Position = 0;
             return ms;
         }
+
+        public static MemoryStream BuildJumpscareSting()
+        {
+            const int sampleRate = 44100;
+            const double durationSec = 1.65;
+            const double hitTime = 0.58;
+            int totalSamples = (int)(sampleRate * durationSec);
+            int dataBytes = totalSamples * 4;
+
+            MemoryStream ms = new MemoryStream(44 + dataBytes);
+            BinaryWriter w = new BinaryWriter(ms, Encoding.ASCII);
+
+            w.Write(Encoding.ASCII.GetBytes("RIFF"));
+            w.Write(36 + dataBytes);
+            w.Write(Encoding.ASCII.GetBytes("WAVE"));
+            w.Write(Encoding.ASCII.GetBytes("fmt "));
+            w.Write(16);
+            w.Write((short)1);
+            w.Write((short)2);
+            w.Write(sampleRate);
+            w.Write(sampleRate * 4);
+            w.Write((short)4);
+            w.Write((short)16);
+            w.Write(Encoding.ASCII.GetBytes("data"));
+            w.Write(dataBytes);
+
+            double[] padFreqs = { 110.00, 164.81, 220.00, 261.63, 329.63 };
+            double[] shriekFreqs = { 622.25, 659.25, 932.33, 1318.51 };
+            uint noiseState = 0x9E3779B9u;
+
+            for (int i = 0; i < totalSamples; i++)
+            {
+                double t = (double)i / sampleRate;
+                double left = 0.0;
+                double right = 0.0;
+
+                if (t < hitTime)
+                {
+                    // Calm synthwave fake-out before the cut
+                    double envIn = Math.Min(1.0, t / 0.075);
+                    double padL = 0.0, padR = 0.0;
+                    for (int n = 0; n < padFreqs.Length; n++)
+                    {
+                        double f = padFreqs[n];
+                        padL += 0.08 * WarmSaw(2.0 * Math.PI * (f - 0.5) * t);
+                        padR += 0.08 * WarmSaw(2.0 * Math.PI * (f + 0.5) * t);
+                    }
+                    double bell = 0.16 * (SynthBell(t, 0.03, 440.0) + SynthBell(t, 0.25, 523.25));
+                    left = envIn * (0.16 * Math.Sin(2.0 * Math.PI * 55.0 * t) + padL) + bell;
+                    right = envIn * (0.16 * Math.Sin(2.0 * Math.PI * 55.0 * t) + padR) + bell;
+                    left = Math.Tanh(left * 0.65) * 0.45;
+                    right = Math.Tanh(right * 0.65) * 0.45;
+                }
+                else
+                {
+                    double dt = t - hitTime;
+                    double attack = Math.Min(1.0, dt / 0.004);
+                    double decay = dt > 0.67 ? Math.Max(0.0, Math.Exp(-(dt - 0.67) * 5.2)) : Math.Exp(-dt * 1.15);
+
+                    // Heavy sub-bass thump dropping 55 Hz -> 28 Hz
+                    double subFreq = 28.0 + 27.0 * Math.Exp(-dt * 8.0);
+                    double impact = Math.Sin(2.0 * Math.PI * subFreq * dt) * Math.Exp(-dt * 3.5);
+
+                    // Dissonant minor-second / tritone FM shriek
+                    double shriekL = 0.0, shriekR = 0.0;
+                    for (int k = 0; k < shriekFreqs.Length; k++)
+                    {
+                        double f = shriekFreqs[k];
+                        double mod = 2.8 * Math.Sin(2.0 * Math.PI * (f * 1.414) * dt);
+                        shriekL += 0.28 * Math.Sin(2.0 * Math.PI * (f - 4.0) * dt + mod);
+                        shriekR += 0.28 * Math.Sin(2.0 * Math.PI * (f + 4.0) * dt - mod);
+                    }
+
+                    // Deterministic filtered white-noise burst
+                    noiseState = noiseState * 1664525u + 1013904223u;
+                    double n1 = ((noiseState >> 16) & 0xFFFF) / 32768.0 - 1.0;
+                    noiseState = noiseState * 1664525u + 1013904223u;
+                    double n2 = ((noiseState >> 16) & 0xFFFF) / 32768.0 - 1.0;
+                    double burst = Math.Exp(-dt * 4.5);
+
+                    double rawL = attack * decay * (0.65 * impact + shriekL + 0.55 * burst * n1);
+                    double rawR = attack * decay * (0.65 * impact + shriekR + 0.55 * burst * n2);
+                    left = Math.Tanh(rawL * 1.4) * 0.82;
+                    right = Math.Tanh(rawR * 1.4) * 0.82;
+                }
+
+                short sl = (short)Math.Max(-32767, Math.Min(32767, (int)(left * 32767.0)));
+                short sr = (short)Math.Max(-32767, Math.Min(32767, (int)(right * 32767.0)));
+                w.Write(sl);
+                w.Write(sr);
+            }
+
+            w.Flush();
+            ms.Position = 0;
+            return ms;
+        }
     }
 
     class IntroSplashForm : ScaledForm
     {
         const double DurationMs = 1550.0;
+        const double ScareAtMs = 580.0;
         readonly Stopwatch clock = Stopwatch.StartNew();
         readonly Timer frameTimer = new Timer();
         readonly Font titleFont;
         readonly Font subFont;
         readonly Image appMark;
+        readonly bool jumpscare;
+        readonly Random rng = new Random();
+        Point baseLocation;
+        bool baseCaptured;
         double progress;
 
-        public IntroSplashForm()
+        public IntroSplashForm() : this(false) { }
+
+        public IntroSplashForm(bool jumpscare)
         {
+            this.jumpscare = jumpscare;
             Text = Brand.Name;
             Icon = Brand.AppIcon;
             FormBorderStyle = FormBorderStyle.None;
@@ -154,7 +258,7 @@ namespace OceanDrive
 
             frameTimer.Interval = 16;
             frameTimer.Tick += delegate { OnTick(); };
-            Shown += delegate { frameTimer.Start(); };
+            Shown += delegate { baseLocation = Location; baseCaptured = true; frameTimer.Start(); };
             FormClosing += delegate { frameTimer.Stop(); };
         }
 
@@ -166,12 +270,25 @@ namespace OceanDrive
 
         void OnTick()
         {
+            if (!baseCaptured) { baseLocation = Location; baseCaptured = true; }
             double elapsed = clock.Elapsed.TotalMilliseconds;
             progress = Math.Min(1.0, elapsed / DurationMs);
 
-            if (elapsed < 160.0) Opacity = Math.Min(1.0, elapsed / 160.0);
-            else if (elapsed > DurationMs - 240.0) Opacity = Math.Max(0.0, (DurationMs - elapsed) / 240.0);
-            else Opacity = 1.0;
+            if (jumpscare && elapsed >= ScareAtMs)
+            {
+                if (elapsed > DurationMs - 120.0) Opacity = Math.Max(0.0, (DurationMs - elapsed) / 120.0);
+                else Opacity = 1.0;
+
+                double scareRatio = Math.Max(0.2, 1.0 - (elapsed - ScareAtMs) / (DurationMs - ScareAtMs));
+                int amp = Math.Max(2, (int)(18.0 * scareRatio));
+                Location = new Point(baseLocation.X + rng.Next(-amp, amp + 1), baseLocation.Y + rng.Next(-amp, amp + 1));
+            }
+            else
+            {
+                if (elapsed < 160.0) Opacity = Math.Min(1.0, elapsed / 160.0);
+                else if (elapsed > DurationMs - 240.0) Opacity = Math.Max(0.0, (DurationMs - elapsed) / 240.0);
+                else Opacity = 1.0;
+            }
 
             Invalidate();
             if (elapsed >= DurationMs) Skip();
@@ -192,12 +309,140 @@ namespace OceanDrive
             return Color.FromArgb(r, g, b);
         }
 
+        void PaintJumpscare(Graphics g, int w, int h, double scareT)
+        {
+            int frame = (int)(scareT * 60.0);
+            Color bg = Color.FromArgb(8, 3, 6);
+            if (scareT < 0.14)
+                bg = (frame % 3 == 0) ? Color.FromArgb(245, 235, 235) : (frame % 2 == 0) ? Color.FromArgb(145, 8, 22) : Color.FromArgb(6, 2, 4);
+            else if (frame % 7 == 0)
+                bg = Color.FromArgb(52, 4, 12);
+
+            using (SolidBrush fill = new SolidBrush(bg))
+                g.FillRectangle(fill, 0, 0, w, h);
+
+            // Chromatic horizontal VHS tear bars
+            for (int i = 0; i < 12; i++)
+            {
+                int sy = rng.Next(0, Math.Max(1, h - 8));
+                int sh = rng.Next(2, 11);
+                Color tear = (i % 2 == 0) ? Color.FromArgb(90, 255, 25, 70) : Color.FromArgb(75, Theme.Cyan);
+                using (SolidBrush tb = new SolidBrush(tear))
+                    g.FillRectangle(tb, rng.Next(-20, 25), sy, w, sh);
+            }
+
+            // Lunging gaunt face
+            double lunge = EaseOutCubic(Math.Min(1.0, scareT * 3.8));
+            double scale = 0.68 + 0.78 * lunge;
+            float cx = w * 0.5f + rng.Next(-6, 7);
+            float cy = h * 0.50f + rng.Next(-6, 7);
+            float headW = (float)(200.0 * scale);
+            float headH = (float)(260.0 * scale);
+
+            using (GraphicsPath headPath = new GraphicsPath())
+            {
+                PointF[] pts = {
+                    new PointF(cx - headW * 0.48f, cy - headH * 0.34f),
+                    new PointF(cx,                 cy - headH * 0.54f),
+                    new PointF(cx + headW * 0.48f, cy - headH * 0.34f),
+                    new PointF(cx + headW * 0.40f, cy + headH * 0.24f),
+                    new PointF(cx + headW * 0.20f, cy + headH * 0.54f),
+                    new PointF(cx - headW * 0.20f, cy + headH * 0.54f),
+                    new PointF(cx - headW * 0.40f, cy + headH * 0.24f)
+                };
+                headPath.AddClosedCurve(pts, 0.35f);
+                using (PathGradientBrush faceBrush = new PathGradientBrush(headPath))
+                {
+                    faceBrush.CenterColor = Color.FromArgb(228, 224, 218);
+                    faceBrush.SurroundColors = new Color[] { Color.FromArgb(145, 28, 34) };
+                    g.FillPath(faceBrush, headPath);
+                }
+                using (Pen outline = new Pen(Color.FromArgb(180, 15, 5, 10), 3f))
+                    g.DrawPath(outline, headPath);
+            }
+
+            // Hollow black eye sockets with crimson-white pinpricks
+            float eyeY = cy - headH * 0.12f;
+            float eyeSep = headW * 0.22f;
+            float eyeW = headW * 0.23f;
+            float eyeH = headH * 0.17f;
+            for (int side = -1; side <= 1; side += 2)
+            {
+                float ex = cx + side * eyeSep - eyeW * 0.5f;
+                float ey = eyeY - eyeH * 0.5f;
+                using (SolidBrush sock = new SolidBrush(Color.FromArgb(250, 4, 2, 4)))
+                    g.FillEllipse(sock, ex, ey, eyeW, eyeH);
+
+                float glowR = Math.Max(4f, eyeW * 0.28f);
+                float gx = ex + eyeW * 0.5f - glowR * 0.5f + rng.Next(-2, 3);
+                float gy = ey + eyeH * 0.5f - glowR * 0.5f + rng.Next(-2, 3);
+                using (SolidBrush redIris = new SolidBrush(Color.FromArgb(240, 255, 24, 52)))
+                    g.FillEllipse(redIris, gx, gy, glowR, glowR);
+                float dot = Math.Max(2f, glowR * 0.42f);
+                using (SolidBrush pin = new SolidBrush(Color.White))
+                    g.FillEllipse(pin, gx + (glowR - dot) * 0.5f, gy + (glowR - dot) * 0.5f, dot, dot);
+            }
+
+            // Nasal cavity slits
+            using (SolidBrush nose = new SolidBrush(Color.FromArgb(240, 10, 4, 8)))
+            {
+                g.FillEllipse(nose, cx - headW * 0.055f, cy + headH * 0.02f, headW * 0.042f, headH * 0.07f);
+                g.FillEllipse(nose, cx + headW * 0.013f, cy + headH * 0.02f, headW * 0.042f, headH * 0.07f);
+            }
+
+            // Screaming jaw + jagged teeth
+            float mouthW = headW * 0.46f;
+            float mouthH = headH * (0.28f + 0.08f * (float)Math.Sin(scareT * 50.0));
+            float mx = cx - mouthW * 0.5f;
+            float my = cy + headH * 0.15f;
+            RectangleF mouthRect = new RectangleF(mx, my, mouthW, mouthH);
+            using (SolidBrush abyss = new SolidBrush(Color.FromArgb(252, 4, 0, 2)))
+                g.FillEllipse(abyss, mouthRect);
+
+            const int teeth = 7;
+            float tw = mouthW / teeth;
+            using (SolidBrush toothBrush = new SolidBrush(Color.FromArgb(238, 232, 222)))
+            {
+                for (int t = 0; t < teeth; t++)
+                {
+                    float tx = mx + t * tw;
+                    float th = mouthH * 0.30f;
+                    PointF[] upper = {
+                        new PointF(tx + 1f, my + mouthH * 0.10f),
+                        new PointF(tx + tw - 1f, my + mouthH * 0.10f),
+                        new PointF(tx + tw * 0.5f, my + mouthH * 0.10f + th)
+                    };
+                    PointF[] lower = {
+                        new PointF(tx + 1f, my + mouthH * 0.90f),
+                        new PointF(tx + tw - 1f, my + mouthH * 0.90f),
+                        new PointF(tx + tw * 0.5f, my + mouthH * 0.90f - th)
+                    };
+                    g.FillPolygon(toothBrush, upper);
+                    g.FillPolygon(toothBrush, lower);
+                }
+            }
+
+            // Glitched red/cyan title overlay + border
+            Rectangle titleRect = new Rectangle(rng.Next(-8, 9), h - 78 + rng.Next(-4, 5), w, 54);
+            TextRenderer.DrawText(g, "OCEAN DRIVE", titleFont, titleRect,
+                Color.FromArgb(240, 255, 28, 72),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            using (Pen border = new Pen(Color.FromArgb(255, 24, 64), 2.5f))
+                g.DrawRectangle(border, 0, 0, w - 1, h - 1);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             int w = ClientSize.Width;
             int h = ClientSize.Height;
+            double elapsed = clock.Elapsed.TotalMilliseconds;
+            if (jumpscare && elapsed >= ScareAtMs)
+            {
+                PaintJumpscare(g, w, h, Math.Max(0.0, (elapsed - ScareAtMs) / (DurationMs - ScareAtMs)));
+                return;
+            }
             Rectangle full = new Rectangle(0, 0, w - 1, h - 1);
 
             // Deep night-drive gradient sky
@@ -332,11 +577,14 @@ namespace OceanDrive
                 }
             }
 
+            bool forceScare = Environment.GetEnvironmentVariable("OCEANDRIVE_FORCE_JUMPSCARE") == "1";
+            bool jumpscare = forceScare || (new Random().Next(10) == 0);
+
             SoundPlayer player = null;
             MemoryStream wav = null;
             try
             {
-                wav = IntroAudio.BuildSynthwaveSting();
+                wav = jumpscare ? IntroAudio.BuildJumpscareSting() : IntroAudio.BuildSynthwaveSting();
                 player = new SoundPlayer(wav);
                 player.Play();
             }
@@ -347,7 +595,7 @@ namespace OceanDrive
 
             try
             {
-                using (IntroSplashForm splash = new IntroSplashForm())
+                using (IntroSplashForm splash = new IntroSplashForm(jumpscare))
                 {
                     splash.ShowDialog();
                 }

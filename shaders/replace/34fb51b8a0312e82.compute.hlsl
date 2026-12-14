@@ -114,6 +114,11 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
         dot(select(pos, gB, 0.0f), w));
 }
 
+float3 decodeHistory655(uint v)
+{
+    return float3(v & 63u, (v >> 6u) & 31u, (v >> 11u) & 31u) / float3(63,31,31);
+}
+
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -383,7 +388,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float2 halfOmf = 1.0f - halfF;
                 float invSafeZ2 = 1.0f / max(0.00100000005f, linearZ);
 
-                float4 halfPass = select(abs(gHalfZ - linearZ) * invSafeZ2 < 0.0500000007f, 1.0f, 0.0f);
+                float4 halfPass = saturate(1.0f - abs(gHalfZ - linearZ) * invSafeZ2 * 20.0f);
+                halfPass *= halfPass;
                 float4 hw = halfPass * float4(
                     halfF.y * halfOmf.x,
                     halfF.x * halfF.y,
@@ -391,7 +397,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     halfOmf.x * halfOmf.y);
 
                 float halfAo = 1.0f;
-                if (any(hw > 0.0f))
+                if (hw.x + hw.y + hw.z + hw.w > 1e-6f)
                 {
                     float4 gHalfAo = halfDepthAoTex.GatherRed(s1, uv);
                     halfAo = dot(gHalfAo, hw) / (hw.x + hw.y + hw.z + hw.w);
@@ -572,19 +578,25 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         if ((saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
         {
-            uint2 prevHalfPix = uint2(round(prevPixF * 0.5f));
+            // The producer stores samples at even pixel coordinates. Decode before interpolation.
             Texture2D<float4> prevHalfTex = ResourceDescriptorHeap[min(tab1_256.z, NULL_VIEW_SLOT)];
-            uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);
-            float3 p = float3(
-                saturate((float)(prev16 & 63u) * 0.0158730168f),
-                saturate((float)((prev16 >> 6u) & 31u) * 0.0322580636f),
-                saturate((float)((prev16 >> 11u) & 31u) * 0.0322580636f));
+            uint w,h;
+            prevHalfTex.GetDimensions(w,h);
+            int2 last = max(int2(w,h),1) - 1;
+            float2 hp = clamp(prevPixF * 0.5f, 0.0f, float2(last));
+            int2 a = int2(floor(hp)), b = min(a+1,last);
+            float2 fHist = frac(hp);
+            float3 p00 = decodeHistory655(asuint(prevHalfTex.Load(int3(a,0)).x));
+            float3 p10 = decodeHistory655(asuint(prevHalfTex.Load(int3(b.x,a.y,0)).x));
+            float3 p01 = decodeHistory655(asuint(prevHalfTex.Load(int3(a.x,b.y,0)).x));
+            float3 p11 = decodeHistory655(asuint(prevHalfTex.Load(int3(b,0)).x));
+            float3 p = lerp(lerp(p00,p10,fHist.x),lerp(p01,p11,fHist.x),fHist.y);
             c = lerp(c, p, blendFactor);
         }
 
-        uint p0 = (uint)(63.0f * saturate(c.x));
-        uint p1 = (uint)(31.0f * saturate(c.y));
-        uint p2 = (uint)(31.0f * saturate(c.z));
+        uint p0 = (uint)round(63.0f * saturate(c.x));
+        uint p1 = (uint)round(31.0f * saturate(c.y));
+        uint p2 = (uint)round(31.0f * saturate(c.z));
         uint packed16 = p0 | (p1 << 6u) | (p2 << 11u);
 
         RWTexture2D<float4> outHalfTex = ResourceDescriptorHeap[min(tab1_768.z, NULL_VIEW_SLOT)];

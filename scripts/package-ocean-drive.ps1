@@ -186,19 +186,21 @@ try {
     if (Test-Path -LiteralPath $sdl3License) {
         Copy-Item -LiteralPath $sdl3License -Destination (Join-Path $package 'D3D12')
     }
+    $shaderSourceDir = Join-Path $buildRepo 'shaders\replace'
+    $expectedShaderNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($srcFile in (Get-ChildItem -LiteralPath $shaderSourceDir -File)) {
+        if ($srcFile.Name -match '^([0-9a-f]{16}\.(compute|pixel|vertex|mesh))\.(hlsl|views|interface)$') {
+            $outExt = if ($matches[3] -eq 'hlsl') { 'dxil' } else { $matches[3] }
+            [void]$expectedShaderNames.Add("$($matches[1]).$outExt")
+        }
+    }
     $shaderReplaceSrc = Join-Path $buildRepo 'target\shader-replace'
     if (-not (Test-Path -LiteralPath $shaderReplaceSrc -PathType Container)) {
         throw "Compiled shader-replace directory missing: $shaderReplaceSrc"
     }
-    $activeShaders = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    Get-ChildItem -LiteralPath (Join-Path $buildRepo 'shaders\replace') -File -Filter '*.hlsl' | ForEach-Object {
-        [void]$activeShaders.Add([System.IO.Path]::GetFileNameWithoutExtension($_.Name))
-    }
-    $shaderFiles = @(Get-ChildItem -LiteralPath $shaderReplaceSrc -File | Where-Object {
-        $_.Name -match '^([0-9a-f]{16}\.(compute|pixel|vertex|mesh))\.(dxil|views|interface)$' -and $activeShaders.Contains($Matches[1])
-    })
-    if ($shaderFiles.Count -eq 0) {
-        throw "No compiled replacement shaders found in $shaderReplaceSrc"
+    $shaderFiles = @(Get-ChildItem -LiteralPath $shaderReplaceSrc -File | Where-Object { $expectedShaderNames.Contains($_.Name) })
+    if ($shaderFiles.Count -eq 0 -or $shaderFiles.Count -ne $expectedShaderNames.Count) {
+        throw "Compiled replacement shaders mismatch in $shaderReplaceSrc (expected $($expectedShaderNames.Count), found $($shaderFiles.Count))"
     }
     $shaderReplaceDst = Join-Path $package 'D3D12\shader-replace'
     New-Item -ItemType Directory -Path $shaderReplaceDst -Force | Out-Null

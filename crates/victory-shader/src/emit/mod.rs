@@ -215,8 +215,10 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
-/// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// `VICTORY_SHADER_OPT`'s value; every safe optimization pass
+/// (`bitcode::opt::ALL`) when unset or unreadable, keeping
+/// `FAST_MUL_LEGACY` and `FAST_FP` opt-in so IEEE NaN/signed-zero and
+/// `v_mul_legacy_f32` (`0 * Inf/NaN -> 0`) guards stay intact.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -225,14 +227,14 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
-    parsed.map_or(all, |n| n & all)
+    parsed.map_or(bitcode::opt::ALL, |n| n & all)
 }
 
 #[cfg(test)]
 #[test]
-fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
-    assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
+fn fast_legacy_mul_is_off_by_default_and_can_be_enabled() {
+    assert_eq!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
+    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
     assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("256")), FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("0")), 0);
@@ -241,9 +243,9 @@ fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
 
 #[cfg(test)]
 #[test]
-fn fast_fp_is_on_by_default_and_can_be_disabled() {
-    assert_ne!(parse_shader_opt(None) & FAST_FP, 0);
-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
+fn fast_fp_is_off_by_default_and_can_be_enabled() {
+    assert_eq!(parse_shader_opt(None) & FAST_FP, 0);
+    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
     assert_eq!(parse_shader_opt(Some("0x200")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);
@@ -680,11 +682,11 @@ fn emit_forms(
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
-    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
+    if matches!(by_hash::rule(c), None | Some(by_hash::Rule::LocalWaves))
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
-        && lower::wave_local(p, st).is_ok()
+        && lower::wave_local(p, st, native).is_ok()
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
@@ -721,10 +723,7 @@ fn emit_forms(
         // that is exact. Other programs are taken the same way last of all,
         // each half-wave giving its own results (approximate: a tile-wide
         // result becomes two half-tile ones).
-        let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
-            Ok(()) => true,
-            Err(_) => false,
-        };
+        let idiom = |p: &ir::Program, st: &structure::Structured| lower::wave_local(p, st, native).is_ok();
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
         let form = |p: Option<ir::Program>| {

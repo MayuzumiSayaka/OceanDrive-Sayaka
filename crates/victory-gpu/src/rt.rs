@@ -31,10 +31,9 @@
 //! quad's) is a host buffer in the structures' state (reserved, below), and the title is
 //! given its card address ([`block`]); the title's own allocator hands out ranges of the
 //! arena's block as offsets from that address. So a structure the title allocates is named
-//! by its card address: a build's or a copy's destination is used as it is, inside the block
-//! it lies in, and an update is in place. A build or copy is refused, and counted, when the host's size is
-//! larger than the range the title gave it (the arena's size entry for a range it handed out,
-//! the block's size for a block) or when the address is in no such range ([`range_at`]). The
+//! by its card address. Oversized bottom levels use a leased slab range, resolved by
+//! the same instance table as streamed meshes. Top levels still require their original
+//! range, and unknown or freed addresses are refused ([`range_at`]). The
 //! title's free (`xmem_free_bvh`, [`freed`]) of an arena range ends the layer's record of the
 //! structure there and lets the arena have it back; of a block, releases the buffer once the
 //! submissions in flight have run, and every record in it ends. The title's order (the fills
@@ -1786,14 +1785,18 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
     Some((block.resource.clone(), range, block.sparse.clone().map(|s| (s, dest - base))))
 }
 
-/// Where a build or copy of the title's at `dest` goes: its block's buffer, when the host's
-/// size `need` fits the range the title gave it ([`range_at`]), with the span of its `need`
-/// bytes in a reserved block: taken here, so that they are mapped before the list that writes
-/// them runs (a chunk is mapped before the first build into it: mapping a tile into an
-/// acceleration structure invalidates its contents). Else refused, counted, and the record at
-/// `dest` ends (the title's structure there is not built); refused too where no heap memory can
-/// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+enum Placement {
+    Block(ID3D12Resource, Option<Arc<Span>>),
+    Slab,
+}
+
+// Only bottom-level addresses are translated by the instance table.
+fn needs_slab(top: bool, range: u64, need: u64) -> bool {
+    !top && range != 0 && need > range
+}
+
+/// Validate ownership before allocating. Never extend a write into a neighbour's range.
+fn placed(dest: u64, need: u64, what: &'static str, top: bool) -> Option<Placement> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -1803,6 +1806,13 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
     };
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
+        Some((_, range, _)) if needs_slab(top, range, need) => {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(host = need, range, what, "host ray tracing: oversized BLAS routed to slab");
+            }
+            Some(Placement::Slab)
+        }
         Some((_, range, _)) if need > range => {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1817,9 +1827,9 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some((block, None)),
+        Some((block, _, None)) => Some(Placement::Block(block, None)),
         Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)))),
+            Some(span) => Some(Placement::Block(block, Some(Arc::new(span)))),
             None => refuse(None),
         },
     }
@@ -2266,10 +2276,13 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
+            let Some(place) = placed(dest, need, what, job.top) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
-            job.block = Some(block);
-            job.span = span.map(|s| (s, need));
+            // None uses record_jobs' existing leased placement path.
+            if let Placement::Block(block, span) = place {
+                job.block = Some(block);
+                job.span = span.map(|s| (s, need));
+            }
             job.scratch = Some(scratch);
             jobs.push(job);
         }
@@ -2442,16 +2455,25 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 n
             })
             .flatten();
-        (compact, compact.unwrap_or(from.size))
+        (compact, compact.unwrap_or(from.size), from.top)
     });
-    let Some((compact, size)) = sized else {
+    let Some((compact, size, source_top)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
         return;
     };
-    // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
-        return;
+    let what = if compact.is_some() { "a compaction copy" } else { "a copy" };
+    let (resource, gpu, span, lease) = match placed(dest, size, what, source_top) {
+        None => return,
+        Some(Placement::Block(block, span)) => (block, dest, span, None),
+        Some(Placement::Slab) => {
+            let Some(l) = Lease::take(size) else {
+                map().as_mut().and_then(|m| gone(m, dest));
+                tracing::warn!(size, "host ray tracing: oversized BLAS allocation failed");
+                return;
+            };
+            (l.resource.clone(), l.gpu, None, Some(Arc::new(l)))
+        }
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         let mut m = map();
@@ -2482,7 +2504,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
-        let (resource, gpu) = (block, dest);
+        // Keep both suballocations live through the copy fence, even after a title free.
+        for held in [&from.lease, &lease].into_iter().flatten() {
+            l.hold(Box::new(held.clone()));
+        }
         // Non-updatable source ranges are immutable after build, so sharing
         // `from_range` avoids allocating and running the COPY shader; `own` below
         // guards with `Arc::strong_count == 1` before reusing a range in place.
@@ -2563,7 +2588,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 resource,
                 gpu,
                 size,
-                lease: None,
+                lease,
                 span,
                 top,
                 updatable,
@@ -3208,7 +3233,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if decoded > 0
         && let Some((out, out_uav)) = take_transient(l, decoded, "ray tracing decoded inputs")
     {
-        // Always order prior GPU work (including earlier command lists in the same batch).
+        // A fresh list may still follow title UAV writes in the same submission.
         // SAFETY: an open list.
         unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
         l.note_gpu_work();
@@ -3375,7 +3400,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
     // (one taken by a structure skipped below stays unused).
     let post = {
-        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
+        let compactable = jobs
+            .iter()
+            .filter(|j| (j.flags & ALLOW_COMPACTION != 0) || !j.posts.is_empty())
+            .count() as u64;
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
     let mut slots = 0u32;
@@ -3424,6 +3452,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // enough (the console's rehydrate is in place too, at the same address), else into
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
+                // An update must always use the existing address, including a compacted
+                // leased BLAS smaller than the full build's prebuild estimate.
+                _ if updating && mapped.as_ref().is_some_and(|s| s.5.is_some()) => {
+                    mapped.map(|s| (s.3, s.4, s.5))
+                }
                 Some(block) => Some((block.clone(), job.dest, None)),
                 None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
                     Some(s) => {
@@ -5436,6 +5469,18 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod indexed_table_tests {
+    #[test]
+    fn oversized_meshes_use_slab_only_for_live_bottom_levels() {
+        for (host, range) in [(13440, 9472), (683008, 603904), (523008, 455936), (51456, 31488),
+                              (304896, 224512), (62464, 39424), (277376, 245248), (62464, 39936)] {
+            assert!(super::needs_slab(false, range, host));
+            assert!(!super::needs_slab(true, range, host));
+            assert!(!super::needs_slab(false, 0, host));
+            assert!(!super::needs_slab(false, host, host));
+            assert!(!super::needs_slab(false, host, range));
+        }
+    }
+
     use super::next_indexed;
 
     #[test]
@@ -5622,4 +5667,72 @@ mod triangles_shader_tests {
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a DXR device"]
+fn native_slab_clone() {
+    use std::time::{Duration, Instant};
+    let h = host().unwrap();
+    let device = h.device.cast::<ID3D12Device5>().unwrap();
+    let list = h.new_list().unwrap();
+    let cmd = list.list.cast::<ID3D12GraphicsCommandList4>().unwrap();
+    let (vertices, ptr) = list.upload(h, 36).unwrap();
+    // SAFETY: all allocations and descriptors remain live until the queue fence completes.
+    unsafe {
+        ptr.cast::<[f32; 9]>().write_unaligned([0.,0.,0.,1.,0.,0.,0.,1.,0.]);
+        let geometry = [D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    VertexCount: 3,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: vertices.GetGPUVirtualAddress(),
+                        StrideInBytes: 12,
+                    },
+                    ..Default::default()
+                },
+            },
+        }];
+        let inputs = host_inputs(false, 0, 1, &geometry, 0);
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+        let bytes = info.ResultDataMaxSizeInBytes;
+        assert!(bytes>0);
+        let src = Lease::take(bytes).unwrap();
+        let dst = Lease::take(bytes).unwrap();
+        assert!(src.gpu.abs_diff(dst.gpu)>=bytes);
+        let scratch = buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "test scratch").unwrap();
+        let post = post_build(2).unwrap();
+        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: src.gpu, Inputs: inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+        };
+        cmd.BuildRaytracingAccelerationStructure(&desc,None);
+        cmd.ResourceBarrier(&[uav_barrier()]);
+        cmd.CopyRaytracingAccelerationStructure(dst.gpu,src.gpu,D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+        cmd.ResourceBarrier(&[uav_barrier()]);
+        let sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            DestBuffer:post.resource.GetGPUVirtualAddress(),
+            InfoType:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
+        };
+        cmd.EmitRaytracingAccelerationStructurePostbuildInfo(&sizes,&[src.gpu,dst.gpu]);
+        list.close();
+        let fence:ID3D12Fence=h.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
+        h.run_own(&list.list,&fence,1).unwrap();
+        let start=Instant::now();
+        while fence.GetCompletedValue()==0 {
+            assert!(start.elapsed()<Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(fence.GetCompletedValue(),1);
+        let values=post.data.cast::<[u64;2]>().read_unaligned();
+        println!("DXR slab triangle and clone sizes {values:?} within {bytes}");
+        assert!(values[0]>0 && values[0]<=bytes && values[0]==values[1]);
+    }
+    list.release();
 }

@@ -23,12 +23,14 @@ namespace OceanDrive
         {
             Text = "Update server unavailable"; Theme.StyleWindow(this);
             BackColor = Theme.Back; ClientSize = new Size(580, 330);
-            FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false;
+            WindowChrome.AttachDialogChrome(this, false, delegate { DialogResult = DialogResult.Cancel; Close(); });
             StartPosition = FormStartPosition.CenterParent;
             Label title = Theme.Label("We couldn't reach the update server", Theme.Head, Theme.Text);
             title.Location = new Point(24, 22);
+            title.MaximumSize = new Size(495, 0);
             Label detail = new Label { Text = "Check your connection, or enter the new Ocean Drive domain.\nThe update and log-upload paths stay the same.",
                 Font = Theme.Body, ForeColor = Theme.Dim, Location = new Point(24, 68), Size = new Size(530, 46) };
+            WindowChrome.EnableDrag(this, false, title, detail);
             domain = new TextBox { Text = new Uri(current).GetLeftPart(UriPartial.Authority), Font = Theme.Body,
                 BackColor = Theme.Panel, ForeColor = Theme.Text, Location = new Point(24, 130), Size = new Size(530, 28), AccessibleName = "Ocean Drive domain" };
             error = new Label { Text = problem, Font = Theme.Small, ForeColor = Theme.Dim, Location = new Point(24, 172), Size = new Size(530, 62) };
@@ -162,12 +164,15 @@ namespace OceanDrive
         {
             this.store = store; this.card = card;
             Text = "Send diagnostic logs"; Theme.StyleWindow(this); BackColor = Theme.Back;
-            ClientSize = new Size(620, 470); FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false; MinimizeBox = false; StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(620, 470);
+            WindowChrome.AttachDialogChrome(this, false, delegate { Close(); });
+            StartPosition = FormStartPosition.CenterParent;
             Label heading = Theme.Label("Help improve Ocean Drive", Theme.Head, Theme.Text);
             heading.Location = new Point(24, 22);
+            heading.MaximumSize = new Size(535, 0);
             Label description = new Label { Text = "Choose a run and describe the problem. Only the selected log, preparation\nlog, launcher version, Windows version and GPU name are sent.",
                 Font = Theme.Body, ForeColor = Theme.Dim, Location = new Point(24, 65), Size = new Size(572, 48) };
+            WindowChrome.EnableDrag(this, false, heading, description);
             files = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(24, 126), Width = 572,
                 Font = Theme.Body, BackColor = Theme.Panel, ForeColor = Theme.Text, AccessibleName = "Game run to report" };
             if (Directory.Exists(Store.LogDir))

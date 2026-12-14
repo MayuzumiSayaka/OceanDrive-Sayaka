@@ -108,6 +108,10 @@ impl GraphicsState {
             && self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.targets.NumRenderTargets > 0
     }
+    pub(crate) fn depth_only(&self) -> bool {
+        self.targets.NumRenderTargets == 0 && self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN
+    }
+
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.
@@ -848,7 +852,6 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
-        let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
         // stages of a graphics pipeline declare one, share a single root
@@ -971,8 +974,7 @@ impl HostPipeline {
                         // scratch chunks), `DATA_STATIC_WHILE_SET_AT_EXECUTE`
                         // lets NVIDIA Ampere use uniform constant-cache loads.
                         let range_flags = if uav {
-                            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                         } else {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
                                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE

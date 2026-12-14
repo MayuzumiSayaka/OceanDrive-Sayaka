@@ -113,6 +113,7 @@ enum Kind {
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    InputSample = 6,
 }
 
 struct Api {
@@ -415,6 +416,16 @@ pub fn tick_begin() {
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
+}
+
+/// The update thread sampled mouse input for the current game tick.
+pub fn input_sample() {
+    let frame = TICK.load(Relaxed);
+    if frame != 0
+        && let Some(api) = api()
+    {
+        mark(api, frame, Kind::InputSample);
+    }
 }
 
 /// The game tick [`tick_begin`] opened has returned.

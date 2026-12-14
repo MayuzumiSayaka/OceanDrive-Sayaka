@@ -1,8 +1,19 @@
-# Ocean Drive (MayuzumiSayaka Fork — v0.9.26-shadows-fix2)
+# Ocean Drive (MayuzumiSayaka Fork — OceanDrive0.9.41-Sayaka)
 
-> **Modified fork notice (2026-12-10, GPL-3.0-or-later):** This repository is a modified fork of [SpaYco/OceanDrive](https://oceanport.site/SpaYco/OceanDrive) based on upstream `v0.9.26` (`a16b0f4726`). It keeps all `v0.9.24`–`v0.9.26` performance upgrades (DXR/VODKA shaders, command-list coalescing, Phase A1 DXIL passes, foliage meshlet fixes, 1.0x native/DLAA scaling) while fixing missing character and vehicle ray-traced shadows on RT Ultra (preserving `ALLOW_COMPACTION` across dynamic BLAS updates until compacted), eliminating black `NaN` shadow/surface smudges, restoring RT barrier/descriptor safety, and pruning the 48 deleted `v0.9.23` ghost `.dxil` files that were accidentally packaged into official `v0.9.26`. Ready-to-run Windows packages are published under [GitHub Releases](https://github.com/MayuzumiSayaka/OceanDrive-ShadowsFix/releases).
->
-> **Important when updating an existing Ocean Drive folder:** Delete your existing `D3D12\shader-replace` folder first before extracting/copying the new files — merging over official `0.9.23`–`0.9.26` leaves broken deleted `.dxil` shaders behind.
+> **Modified fork notice (2026-12-14, GPL-3.0-or-later):** This repository is a modified fork of [SpaYco/OceanDrive](https://oceanport.site/SpaYco/OceanDrive) based on upstream `v0.9.41`. It keeps all upstream `0.9.41` improvements while upgrading the DLSS 4.5 / Frame Generation / Ray Reconstruction / Reflex 2 pipeline and fixing RT Ultra shadows and sub-resolution shadow/lighting passes. Ready-to-run Windows packages are published under [GitHub Releases](https://github.com/MayuzumiSayaka/OceanDrive-Sayaka/releases).
+
+### What's changed in `OceanDrive0.9.41-Sayaka`
+
+#### DLSS 4.5, Frame Generation (MFG), Ray Reconstruction & Reflex 2
+- **DLSS 4.5 Super Resolution:** Uses NVIDIA's per-mode Transformer presets by default (**K** for DLAA / Ultra Quality / Quality / Balanced, **M** for Performance, **L** for Ultra Performance; `VICTORY_DLSS_PRESET` still overrides all modes) and wires the engine's real reactive mask into `DLSS.Input.Bias.Current.Color.Mask` (with proper UAV-to-SRV resource transitions).
+- **DLSS 4.5 Ray Reconstruction (Preset F):** Combines the engine's reactive mask with an exposure-normalized HDR luma fallback (`inv_pre_exposure`) in the G-buffer conversion pass and fixes the `OCT24` unwritten/sky-pixel check to inspect `.gba` (encoded normals) rather than `.rgb` (gloss).
+- **DLSS Frame Generation / Multi-Frame Generation (Streamline 2.14):** Unifies Streamline and NGX project IDs, removes the init-thread `slDLSSGGetState` thread warning and 3× startup cap, and queries the hardware MFG ceiling on the present thread so **4×** unlocks immediately on RTX 50-series GPUs.
+- **Reflex 2 Frame Warp (NGX Feature 15) & Reflex:** Fixes the wiped mouse-delta bug by snapshotting each frame's consumed look pose at `frameheap_flip` (invalidated cleanly across menus/wheel/capture resets), raises the default non-FG warp range from 2 px to **16 px** (FG **4 px**, overridable via `VICTORY_FRAME_WARP_MAX_PX`), binds real `MotionVectors` + `Latewarp.MV.Subrect.*`, removes a redundant full-res copy when swapchain format matches, relaxes FG Frame Warp pacing to 40 ms with `+128 MiB` VRAM hysteresis recovery, and emits Reflex `InputSample` (`Kind = 6`) markers.
+
+#### Shadow & RT Ultra Fixes
+- **RT Ultra runtime fixes:** Preserves `ALLOW_COMPACTION` across dynamic BLAS updates until compacted (`rt.rs`), restores `DATA_VOLATILE` descriptor safety (`pipeline/host.rs`), depth-twin barrier sync (`barriers.rs`), `quad_translated` (`pipeline.rs`), removes `ALLOW_RECIPROCAL` NaN/precision drift (`lower.rs`), and adds the ScreenSpaceOnly linear shadow atlas pass (`opt.rs` / `shader.rs`).
+- **RT Ultra local-light shadows:** Rebuilds the 6 RT-Ultra local-light shadow compute shaders (`002e`, `07c9`, `0e64`, `96cc`, `b1eb`, `dbdb` + `shadow_history.hlsli`) so character, vehicle, and interior RT shadows render cleanly without smudging or missing casters.
+- **Native-resolution shader upgrades (all 19 remaining sub-res passes):** Upgrades all 19 remaining sub-resolution shadow, AO, and lighting replacement shaders in `shaders/replace/` to native resolution, fixing the sky-edge depth=0 raytrace bug and the single-phase tile classification/penumbra bug across all 12 `OneOver{2,4,8}RPP` directional sun RT shadow shaders.
 
 ---
 

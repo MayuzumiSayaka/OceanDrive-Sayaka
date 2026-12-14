@@ -6,6 +6,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -142,6 +143,11 @@ namespace OceanDrive
 
         static HttpWebResponse Open(string address)
         {
+            return Open(address, 0);
+        }
+
+        static HttpWebResponse Open(string address, long rangeFrom)
+        {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Uri next = Https(address);
             for (int i = 0; i < 6; i++)
@@ -150,7 +156,8 @@ namespace OceanDrive
                 request.AllowAutoRedirect = false;
                 request.UserAgent = "OceanDrive/" + Version;
                 request.Timeout = 20000;
-                request.ReadWriteTimeout = 30000;
+                request.ReadWriteTimeout = 45000;
+                if (rangeFrom > 0) request.AddRange(rangeFrom);
                 HttpWebResponse response = (HttpWebResponse)request.GetResponse();
                 int code = (int)response.StatusCode;
                 if (code < 300 || code > 399) return response;
@@ -243,9 +250,10 @@ namespace OceanDrive
             ValidateStage(stage);
         }
 
-        public static string[] ValidateStage(string stage)
+        static readonly string[] ShaderReplaceFolders = new string[] { "shader-replace", "D3D12\\shader-replace" };
+
+        static Dictionary<string, string> ParseChecksums(string sums)
         {
-            string sums = Path.Combine(stage, "SHA256SUMS.txt");
             if (!File.Exists(sums) || new FileInfo(sums).Length > 1024 * 1024)
                 throw new InvalidDataException("The release is missing its checksum list.");
             Dictionary<string, string> expected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -257,6 +265,12 @@ namespace OceanDrive
                 if (expected.ContainsKey(name)) throw new InvalidDataException("The release checksum list contains duplicates.");
                 expected.Add(name, m.Groups[1].Value);
             }
+            return expected;
+        }
+
+        public static string[] ValidateStage(string stage)
+        {
+            Dictionary<string, string> expected = ParseChecksums(Path.Combine(stage, "SHA256SUMS.txt"));
             string[] files = Directory.GetFiles(stage, "*", SearchOption.AllDirectories);
             if (files.Length != expected.Count + 1) throw new InvalidDataException("The release's files do not match its checksum list.");
             foreach (string file in files)
@@ -275,19 +289,240 @@ namespace OceanDrive
             return files;
         }
 
+        static bool IsMatchingRangeHeader(string contentRange, long offset)
+        {
+            if (string.IsNullOrEmpty(contentRange)) return true;
+            return contentRange.Trim().StartsWith("bytes " + offset.ToString(System.Globalization.CultureInfo.InvariantCulture) + "-", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static void SleepWithCancel(int totalMs, long offset, Action<long> progress)
+        {
+            int remaining = totalMs;
+            while (remaining > 0)
+            {
+                int slice = Math.Min(250, remaining);
+                Thread.Sleep(slice);
+                remaining -= slice;
+                if (progress != null) progress(offset);
+            }
+        }
+
+        static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (File.Exists(path) && !IsSymbolicLinkOrJunction(path))
+                    File.Delete(path);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        static void TryDeleteDirectory(string path)
+        {
+            try
+            {
+                if (Directory.Exists(path) && !IsSymbolicLinkOrJunction(path))
+                    Directory.Delete(path, true);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        public static int CleanupOldUpdateFolders()
+        {
+            return CleanupOldUpdateFolders(null);
+        }
+
+        static int CleanupOldUpdateFolders(string keepFolder)
+        {
+            return CleanupOldUpdateFoldersIn(Path.Combine(Store.Dir, "updates"), keepFolder);
+        }
+
+        static int CleanupOldUpdateFoldersIn(string updatesRoot, string keepFolder)
+        {
+            if (string.IsNullOrEmpty(updatesRoot) || !Directory.Exists(updatesRoot) || IsSymbolicLinkOrJunction(updatesRoot))
+                return 0;
+
+            string currentExeDir = null;
+            try
+            {
+                currentExeDir = Path.GetDirectoryName(Path.GetFullPath(Application.ExecutablePath));
+                if (currentExeDir != null) currentExeDir = currentExeDir.TrimEnd(Path.DirectorySeparatorChar);
+            }
+            catch (Exception) { }
+
+            string keepFull = null;
+            if (!string.IsNullOrEmpty(keepFolder))
+                keepFull = Path.GetFullPath(keepFolder).TrimEnd(Path.DirectorySeparatorChar);
+
+            int removed = 0;
+            foreach (string dir in Directory.GetDirectories(updatesRoot))
+            {
+                string name = Path.GetFileName(dir);
+                if (!Regex.IsMatch(name ?? "", "\\A[0-9a-fA-F]{32}\\z")) continue;
+                if (IsSymbolicLinkOrJunction(dir)) continue;
+                string fullDir = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar);
+                if (keepFull != null && string.Equals(fullDir, keepFull, StringComparison.OrdinalIgnoreCase)) continue;
+                if (currentExeDir != null && string.Equals(fullDir, currentExeDir, StringComparison.OrdinalIgnoreCase)) continue;
+                TryDeleteDirectory(fullDir);
+                if (!Directory.Exists(fullDir)) removed++;
+            }
+
+            DateTime staleCutoff = DateTime.UtcNow.AddDays(-3);
+            foreach (string file in Directory.GetFiles(updatesRoot, "partial-*.zip"))
+            {
+                try
+                {
+                    if (!IsSymbolicLinkOrJunction(file) && File.GetLastWriteTimeUtc(file) < staleCutoff)
+                        TryDeleteFile(file);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return removed;
+        }
+
+        static void DownloadArchive(ReleaseUpdate release, string partialPath, Action<long> progress)
+        {
+            if (IsSymbolicLinkOrJunction(partialPath))
+                throw new IOException("Refusing to write update archive through a symbolic link.");
+
+            const int MaxConsecutiveFailures = 12;
+            long offset = 0;
+            if (File.Exists(partialPath))
+            {
+                long existing = new FileInfo(partialPath).Length;
+                if (existing > release.size)
+                    TryDeleteFile(partialPath);
+                else if (existing > 0)
+                    offset = existing;
+            }
+            if (offset > 0 && progress != null)
+                progress(offset);
+
+            byte[] buffer = new byte[65536];
+            int failures = 0;
+            Exception lastError = null;
+            while (offset < release.size)
+            {
+                long sessionBytes = 0;
+                HttpWebResponse response = null;
+                try
+                {
+                    response = Open(release.url, offset);
+                    bool resumeAppend = offset > 0 &&
+                        response.StatusCode == HttpStatusCode.PartialContent &&
+                        IsMatchingRangeHeader(response.Headers["Content-Range"], offset);
+                    if (offset > 0 && !resumeAppend)
+                    {
+                        TryDeleteFile(partialPath);
+                        offset = 0;
+                    }
+                    FileMode mode = resumeAppend ? FileMode.Append : FileMode.Create;
+                    using (Stream input = response.GetResponseStream())
+                    using (FileStream output = new FileStream(partialPath, mode, FileAccess.Write, FileShare.None))
+                    {
+                        int read;
+                        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            offset += read;
+                            sessionBytes += read;
+                            if (offset > release.size)
+                            {
+                                TryDeleteFile(partialPath);
+                                throw new InvalidDataException("The download is larger than expected.");
+                            }
+                            output.Write(buffer, 0, read);
+                            if (progress != null) progress(offset);
+                        }
+                        output.Flush();
+                    }
+                    if (offset >= release.size) break;
+                    lastError = new IOException("Connection closed before the download finished.");
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (InvalidDataException)
+                {
+                    throw;
+                }
+                catch (WebException error)
+                {
+                    HttpWebResponse errResp = error.Response as HttpWebResponse;
+                    if (errResp != null)
+                    {
+                        if (errResp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                        {
+                            TryDeleteFile(partialPath);
+                            offset = 0;
+                        }
+                        errResp.Close();
+                    }
+                    lastError = error;
+                }
+                catch (IOException error)
+                {
+                    lastError = error;
+                }
+                finally
+                {
+                    if (response != null) response.Close();
+                }
+
+                if (sessionBytes > 0)
+                    failures = 0;
+                else
+                    failures++;
+
+                if (failures >= MaxConsecutiveFailures)
+                {
+                    long pct = release.size > 0 ? (offset * 100 / release.size) : 0;
+                    throw new IOException("Download interrupted at " + pct + "%. Progress has been saved; click Download again to resume.", lastError);
+                }
+                SleepWithCancel(Math.Min(5000, 1000 * Math.Max(1, failures)), offset, progress);
+            }
+        }
+
         public static string Download(ReleaseUpdate release, Action<long> progress)
         {
-            string work = Path.Combine(Path.Combine(Store.Dir, "updates"), Guid.NewGuid().ToString("N"));
+            string updatesRoot = Path.Combine(Store.Dir, "updates");
+            Directory.CreateDirectory(updatesRoot);
+            string expectedHash = release.sha256.ToLowerInvariant();
+            string partialName = "partial-" + expectedHash + ".zip";
+            string partialPath = Path.Combine(updatesRoot, partialName);
+            bool hadExistingPartial = File.Exists(partialPath) && new FileInfo(partialPath).Length > 0;
+
+            DownloadArchive(release, partialPath, progress);
+            if (new FileInfo(partialPath).Length != release.size ||
+                !string.Equals(Hash(partialPath), release.sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDeleteFile(partialPath);
+                if (hadExistingPartial)
+                {
+                    hadExistingPartial = false;
+                    DownloadArchive(release, partialPath, progress);
+                }
+                if (!File.Exists(partialPath) ||
+                    new FileInfo(partialPath).Length != release.size ||
+                    !string.Equals(Hash(partialPath), release.sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDeleteFile(partialPath);
+                    throw new InvalidDataException("The download failed verification. Your installed version is unchanged; try downloading again.");
+                }
+            }
+
+            CleanupOldUpdateFolders(null);
+            string work = Path.Combine(updatesRoot, Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(work);
             string archive = Path.Combine(work, "release.zip");
             try
             {
-                using (HttpWebResponse response = Open(release.url))
-                using (Stream input = response.GetResponseStream())
-                using (Stream output = new FileStream(archive, FileMode.CreateNew, FileAccess.Write))
-                    CopyLimited(input, output, release.size, progress);
-                if (new FileInfo(archive).Length != release.size || !string.Equals(Hash(archive), release.sha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("The download failed verification. Your installed version is unchanged; try downloading again.");
+                File.Move(partialPath, archive);
+                foreach (string leftover in Directory.GetFiles(updatesRoot, "partial-*.zip"))
+                    TryDeleteFile(leftover);
                 string stage = Path.Combine(work, "package");
                 Extract(archive, stage);
                 if (AssemblyName.GetAssemblyName(Path.Combine(stage, "OceanDrive.exe")).Version != new System.Version(release.version + (release.version.Split('.').Length == 3 ? ".0" : "")))
@@ -302,12 +537,53 @@ namespace OceanDrive
             }
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct WIN32_FIND_DATA
+        {
+            public uint dwFileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATA lpFindFileData);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool FindClose(IntPtr hFindFile);
+
+        static bool IsSymbolicLinkOrJunction(string path)
+        {
+            if (!File.Exists(path) && !Directory.Exists(path)) return false;
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0) return false;
+            WIN32_FIND_DATA data;
+            string trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            IntPtr handle = FindFirstFileW(trimmed, out data);
+            if (handle == new IntPtr(-1)) return true;
+            try
+            {
+                return data.dwReserved0 == 0xA000000Cu || data.dwReserved0 == 0xA0000003u;
+            }
+            finally
+            {
+                FindClose(handle);
+            }
+        }
+
         static void NoLinks(string root, string destination)
         {
             string at = destination;
             while (at != null)
             {
-                if ((File.Exists(at) || Directory.Exists(at)) && (File.GetAttributes(at) & FileAttributes.ReparsePoint) != 0)
+                if (IsSymbolicLinkOrJunction(at))
                     throw new IOException("Move Ocean Drive to a regular folder before updating; an install path is a symbolic link.");
                 if (string.Equals(at, root, StringComparison.OrdinalIgnoreCase)) return;
                 at = Path.GetDirectoryName(at);
@@ -336,14 +612,88 @@ namespace OceanDrive
             }
         }
 
+        static bool HasExpectedShaderInFolder(HashSet<string> expectedFiles, string folder)
+        {
+            string prefix = folder + Path.DirectorySeparatorChar;
+            foreach (string entry in expectedFiles)
+                if (entry.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            return false;
+        }
+
+        static List<string> FindStaleShaderFiles(string target, HashSet<string> expectedFiles)
+        {
+            List<string> stale = new List<string>();
+            foreach (string folder in ShaderReplaceFolders)
+            {
+                string dir = Path.Combine(target, folder);
+                if (!Directory.Exists(dir)) continue;
+                NoLinks(target, dir);
+                foreach (string file in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                {
+                    string name = Relative(file.Substring(target.Length + 1));
+                    if (!expectedFiles.Contains(name)) stale.Add(name);
+                }
+            }
+            return stale;
+        }
+
+        static void RemoveEmptyDirIfUnused(string target, string folder, HashSet<string> expectedFiles)
+        {
+            if (HasExpectedShaderInFolder(expectedFiles, folder)) return;
+            string dir = Path.Combine(target, folder);
+            if (!Directory.Exists(dir) || IsSymbolicLinkOrJunction(dir)) return;
+            NoLinks(target, dir);
+            string[] subdirs = Directory.GetDirectories(dir, "*", SearchOption.AllDirectories);
+            Array.Sort(subdirs, delegate(string a, string b) { return b.Length.CompareTo(a.Length); });
+            foreach (string subdir in subdirs)
+                if (!IsSymbolicLinkOrJunction(subdir) &&
+                    Directory.GetFileSystemEntries(subdir).Length == 0)
+                    Directory.Delete(subdir, false);
+            if (Directory.GetFileSystemEntries(dir).Length == 0)
+                Directory.Delete(dir, false);
+        }
+
+        public static int PruneStaleShaderReplacements(string target)
+        {
+            target = Path.GetFullPath(target).TrimEnd(Path.DirectorySeparatorChar);
+            string sums = Path.Combine(target, "SHA256SUMS.txt");
+            if (!File.Exists(sums) || IsSymbolicLinkOrJunction(sums)) return 0;
+            Dictionary<string, string> expected = ParseChecksums(sums);
+            HashSet<string> expectedFiles = new HashSet<string>(expected.Keys, StringComparer.OrdinalIgnoreCase);
+            bool anyExpectedShaderFolder = false;
+            foreach (string folder in ShaderReplaceFolders)
+                if (HasExpectedShaderInFolder(expectedFiles, folder)) { anyExpectedShaderFolder = true; break; }
+            if (!anyExpectedShaderFolder) return 0;
+            int removed = 0;
+            foreach (string name in FindStaleShaderFiles(target, expectedFiles))
+            {
+                string destination = Path.Combine(target, name);
+                NoLinks(target, destination);
+                if (File.Exists(destination))
+                {
+                    File.Delete(destination);
+                    removed++;
+                }
+            }
+            foreach (string folder in ShaderReplaceFolders)
+                RemoveEmptyDirIfUnused(target, folder, expectedFiles);
+            return removed;
+        }
+
         public static void ApplyFiles(string stage, string target, string backupFolder)
         {
+            target = Path.GetFullPath(target).TrimEnd(Path.DirectorySeparatorChar);
             List<string> changed = new List<string>();
             HashSet<string> existed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool replacing = false;
             try
             {
                 string[] files = ValidateStage(stage);
+                HashSet<string> stagedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string file in files)
+                    stagedNames.Add(Relative(file.Substring(stage.Length + 1)));
+                List<string> staleShaders = FindStaleShaderFiles(target, stagedNames);
                 // Preflight all destination paths and copy all backups before replacing anything.
                 foreach (string file in files)
                 {
@@ -358,6 +708,15 @@ namespace OceanDrive
                         existed.Add(name);
                     }
                 }
+                foreach (string name in staleShaders)
+                {
+                    string destination = Path.Combine(target, name);
+                    NoLinks(target, destination);
+                    string backup = Path.Combine(backupFolder, name);
+                    Directory.CreateDirectory(Path.GetDirectoryName(backup));
+                    File.Copy(destination, backup, false);
+                    existed.Add(name);
+                }
                 replacing = true;
                 foreach (string file in files)
                 {
@@ -369,6 +728,14 @@ namespace OceanDrive
                     changed.Add(name);
                     File.Copy(file, destination, true);
                 }
+                foreach (string name in staleShaders)
+                {
+                    string destination = Path.Combine(target, name);
+                    changed.Add(name);
+                    if (File.Exists(destination)) File.Delete(destination);
+                }
+                foreach (string folder in ShaderReplaceFolders)
+                    RemoveEmptyDirIfUnused(target, folder, stagedNames);
             }
             catch (Exception error)
             {
@@ -378,7 +745,11 @@ namespace OceanDrive
                         try
                         {
                             string name = changed[i], destination = Path.Combine(target, name);
-                            if (existed.Contains(name)) File.Copy(Path.Combine(backupFolder, name), destination, true);
+                            if (existed.Contains(name))
+                            {
+                                Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                                File.Copy(Path.Combine(backupFolder, name), destination, true);
+                            }
                             else if (File.Exists(destination)) File.Delete(destination);
                         }
                         catch (Exception restore) { failures.AppendLine(restore.Message); }
@@ -419,7 +790,11 @@ namespace OceanDrive
                                 throw new IOException("Close the game and other Ocean Drive windows, then try the update again.");
                 ApplyFiles(plan.stage, plan.target, plan.backup);
                 installed = true;
-                File.WriteAllText(Path.Combine(work, "result.txt"), "Installed successfully. Previous files: " + plan.backup);
+                TryDeleteDirectory(plan.stage);
+                TryDeleteFile(Path.Combine(work, "release.zip"));
+                TryDeleteDirectory(plan.backup);
+                CleanupOldUpdateFolders(work);
+                File.WriteAllText(Path.Combine(work, "result.txt"), "Installed successfully. Previous files: cleaned");
                 Process.Start(new ProcessStartInfo(Path.Combine(plan.target, "OceanDrive.exe")) { WorkingDirectory = plan.target });
             }
             catch (Exception error)

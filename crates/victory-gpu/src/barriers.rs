@@ -753,8 +753,41 @@ fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) 
     (emit_global, copy)
 }
 
-/// Deduplicates exact duplicate `Global` barriers in place and collapses the
-/// slice to `[FULL]` when `FULL` is already present.
+fn expand_sync(s: u32) -> u32 {
+    let mut bits = s;
+    if s & 0x2 != 0 {
+        bits |= 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        bits |= 0x8 | 0x10 | SYNC_COMPUTE_SHADING;
+    }
+    bits
+}
+
+fn sync_covers(a: u32, b: u32) -> bool {
+    a & SYNC_ALL != 0 || {
+        let ea = expand_sync(a);
+        let eb = expand_sync(b);
+        (ea & eb) == eb
+    }
+}
+
+fn access_covers(a: u32, b: u32) -> bool {
+    a == b
+        || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
+        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && (a & b) == b)
+}
+
+fn merge_access(a: u32, b: u32) -> Option<u32> {
+    if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
+        return None;
+    }
+    Some(if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b })
+}
+
+/// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers in
+/// place within a single `Barrier()` call, and collapses to `[FULL]` when `FULL`
+/// is already present.
 fn dedup_globals(kept: &mut Vec<Global>) {
     if kept.len() <= 1 {
         return;
@@ -764,15 +797,42 @@ fn dedup_globals(kept: &mut Vec<Global>) {
         kept.push(FULL);
         return;
     }
-    let mut write = 0;
-    for read in 0..kept.len() {
-        let g = kept[read];
-        if !kept[..write].contains(&g) {
-            kept[write] = g;
-            write += 1;
+    // 1. Merge entries with identical sync masks when neither uses NO_ACCESS
+    //    and the combined access pair still satisfies `Global::global_takes()`.
+    let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
+    for &g in kept.iter() {
+        let mut combined = false;
+        for prev in &mut merged {
+            if prev.sync == g.sync
+                && let (Some(a0), Some(a1)) = (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+            {
+                let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                if candidate.global_takes() {
+                    *prev = candidate;
+                    combined = true;
+                    break;
+                }
+            }
+        }
+        if !combined {
+            merged.push(g);
         }
     }
-    kept.truncate(write);
+    // 2. Drop entries strictly subsumed by another entry in the same call.
+    kept.clear();
+    for (i, &g) in merged.iter().enumerate() {
+        let covered = merged.iter().enumerate().any(|(j, &other)| {
+            i != j
+                && !(g == other && i < j)
+                && sync_covers(other.sync[0], g.sync[0])
+                && sync_covers(other.sync[1], g.sync[1])
+                && access_covers(other.access[0], g.access[0])
+                && access_covers(other.access[1], g.access[1])
+        });
+        if !covered {
+            kept.push(g);
+        }
+    }
 }
 
 impl Read {
@@ -1856,4 +1916,60 @@ mod tests {
         dedup_globals(&mut single);
         assert_eq!(single, vec![a]);
     }
+
+    #[test]
+    fn dedup_globals_merges_same_sync_and_prunes_subsumed_safely() {
+        let g1 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let g2 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE] };
+        let g3 = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let no_acc = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let incompatible = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE] };
+
+        // Same-sync compatible accesses merge into one barrier.
+        let mut mergeable = vec![g1, g2];
+        dedup_globals(&mut mergeable);
+        assert_eq!(
+            mergeable,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            }]
+        );
+
+        // `ACCESS_NO_ACCESS` and incompatible layouts are preserved separately.
+        let mut preserve = vec![g1, no_acc, incompatible];
+        dedup_globals(&mut preserve);
+        assert_eq!(preserve, vec![g1, no_acc, incompatible]);
+
+        // Broader sync + same/broader access subsumes narrower entry.
+        let mut subsumed = vec![g1, g3];
+        dedup_globals(&mut subsumed);
+        assert_eq!(subsumed, vec![g3]);
+    }
 }
+
+// Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+pub(crate) fn srv_to_uav_around(texture: &ID3D12Resource) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.as_raw();
+    let sub = [u32::MAX, 0, 0, 0, 0, 0];
+    [
+        Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            resource,
+            sub,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            resource,
+            sub,
+            flags: 0,
+        },
+    ]
+}
+

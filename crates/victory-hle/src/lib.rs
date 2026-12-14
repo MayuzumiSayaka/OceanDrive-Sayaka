@@ -33,6 +33,7 @@ pub use victory_gpu::console;
 pub use victory_gpu::copyback;
 pub use victory_gpu::descriptor::translate_as_host;
 pub use victory_gpu::reflex;
+pub use victory_gpu::fence::{opt_fence_wait, wait_on_address};
 pub use victory_gpu::nvprofile;
 pub use modules::xmem::alias_pool_pages;
 pub use victory_gpu::title_wc_heap;

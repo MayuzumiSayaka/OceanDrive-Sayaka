@@ -152,9 +152,7 @@ float3 eval_probe_sh(ByteAddressBuffer shBuf, uint shBase, int probeIdx, SHBasis
     return max(0.0f, acc);
 }
 
-[WaveSize(32)]
-[numthreads(8, 4, 1)]
-void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+void shadePhase(uint3 gid, uint3 gtid, uint phase)
 {
     const uint groupId = gid.x + ud[1].z;
     const uint t0Base  = (ud[1].x >> 5u) << 2u;
@@ -177,7 +175,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint localX = ((groupId << 3u) & 8u) + gtid.x;
     uint localY = ((groupId & maskAmt) << 1u) + gtid.y;
     uint pixX   = (tileWord & 65535u) + localX;
-    uint pixY   = (tileWord >> 16u) + select(checkerboardMode != 0u, ((tileWord + localX) & 1u) + (localY << 1u), localY);
+    uint pixY   = (tileWord >> 16u) + select(checkerboardMode != 0u, (((tileWord + localX) & 1u) ^ phase) + (localY << 1u), localY);
     const uint2 pix = uint2(pixX, pixY);
 
     float4 screenParams = asfloat(cbMain.Load4(min(cbMainBase + 16u, RAW_MAX_OFFSET)));
@@ -737,10 +735,23 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float c0 = saturate((float)(p16 & 63u) * 0.0158730168f);
         float c1 = saturate((float)((p16 >> 6u) & 31u) * 0.0322580636f);
         float c2 = saturate((float)((p16 >> 11u) & 31u) * 0.0322580636f);
-        c0 = saturate(mad(invRange, c0, dz) / invRange);
+        if (abs(invRange) > 1e-8f) c0 = saturate(mad(invRange, c0, dz) / invRange);
 
-        uint packed16 = (uint)(63.0f * c0) | ((uint)(31.0f * c1) << 6u) | ((uint)(31.0f * c2) << 11u);
+        uint packed16 = (uint)round(63.0f * c0) | ((uint)round(31.0f * c1) << 6u) | ((uint)round(31.0f * c2) << 11u);
         RWTexture2D<float4> outHalfTex = ResourceDescriptorHeap[min(tab1_448.z, NULL_VIEW_SLOT)];
         outHalfTex[pix >> 1u] = asfloat(packed16).xxxx;
     }
+}
+
+[WaveSize(32)]
+[numthreads(8, 4, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    // Preserve the host tile list. Each checkerboard lane also shades its paired row.
+    uint t1Base = (ud[1].y >> 5u) << 2u;
+    uint cbMainBase;
+    ByteAddressBuffer cbMain = open_cbv_word(table_word_at(t1Base, 576u), cbMainBase);
+    uint mode = cbMain.Load4(min(cbMainBase + 496u, RAW_MAX_OFFSET)).z;
+    [loop] for (uint phase = 0u; phase < (mode != 0u ? 2u : 1u); ++phase)
+        shadePhase(gid, gtid, phase);
 }

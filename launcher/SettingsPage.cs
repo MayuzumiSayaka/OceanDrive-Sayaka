@@ -4,6 +4,10 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 namespace OceanDrive
@@ -303,6 +307,13 @@ namespace OceanDrive
         readonly PillBadge inspectValue;
         readonly TextBox inspectBody;
         readonly Label inspectTiming;
+        readonly Label shareStatus;
+
+        static readonly string[] BlockedTuningKeys = new string[] {
+            "VICTORY_GAME_DIR", "VICTORY_DATA_DIR", "VICTORY_CACHE_DIR",
+            "VICTORY_DSTORAGE_LOG", "VICTORY_CONTROLS_FILE", "VICTORY_ACTION_KEYS_FILE",
+            "VICTORY_PC_TEXTURES", "VICTORY_PC_GEOMETRY", "VICTORY_RECORD"
+        };
 
         int activeCategory;
         bool filling;
@@ -455,7 +466,7 @@ namespace OceanDrive
             inspectBody = new TextBox
             {
                 Location = new Point(20, 174),
-                Size = new Size(286, 294),
+                Size = new Size(286, 196),
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
@@ -470,18 +481,63 @@ namespace OceanDrive
             Panel footRule = new Panel
             {
                 BackColor = Theme.Border,
-                Location = new Point(20, 480),
+                Location = new Point(20, 378),
                 Size = new Size(286, 1)
             };
             inspectCard.Controls.Add(footRule);
 
             inspectTiming = Theme.Label("", Theme.Small, Theme.Accent);
-            inspectTiming.Location = new Point(20, 492);
+            inspectTiming.Location = new Point(20, 386);
+            inspectTiming.Size = new Size(286, 20);
             inspectCard.Controls.Add(inspectTiming);
 
-            Label navTip = Theme.Label("Use < / > or Left / Right keys", Theme.Small, Theme.Muted);
-            navTip.Location = new Point(20, 512);
-            inspectCard.Controls.Add(navTip);
+            Panel shareRule = new Panel
+            {
+                BackColor = Theme.Border,
+                Location = new Point(20, 412),
+                Size = new Size(286, 1)
+            };
+            inspectCard.Controls.Add(shareRule);
+
+            Label shareLabel = Theme.Label("SHARE SETTINGS (JSON)", Theme.Kicker, Theme.Cyan);
+            shareLabel.Location = new Point(20, 420);
+            inspectCard.Controls.Add(shareLabel);
+
+            Button copyJson = Theme.Button("Copy JSON", false);
+            copyJson.Location = new Point(20, 442);
+            copyJson.Size = new Size(138, 30);
+            copyJson.Click += delegate { CopySettingsJson(); };
+            inspectCard.Controls.Add(copyJson);
+
+            Button pasteJson = Theme.Button("Paste JSON", false);
+            pasteJson.Location = new Point(168, 442);
+            pasteJson.Size = new Size(138, 30);
+            pasteJson.Click += delegate { PasteSettingsJson(); };
+            inspectCard.Controls.Add(pasteJson);
+
+            Button saveJson = Theme.Button("Save JSON...", false);
+            saveJson.Location = new Point(20, 478);
+            saveJson.Size = new Size(138, 30);
+            saveJson.Click += delegate { SaveSettingsJsonFile(); };
+            inspectCard.Controls.Add(saveJson);
+
+            Button importJson = Theme.Button("Import JSON...", false);
+            importJson.Location = new Point(168, 478);
+            importJson.Size = new Size(138, 30);
+            importJson.Click += delegate { ImportSettingsJsonFile(); };
+            inspectCard.Controls.Add(importJson);
+
+            shareStatus = new Label
+            {
+                Location = new Point(20, 512),
+                Size = new Size(286, 18),
+                Font = Theme.Small,
+                ForeColor = Theme.Muted,
+                BackColor = Theme.Panel,
+                AutoEllipsis = true,
+                Text = "Use < / > or Left / Right keys"
+            };
+            inspectCard.Controls.Add(shareStatus);
 
             page.Controls.Add(inspectCard);
             page.AutoScrollMinSize = new Size(0, listCard.Bottom + 12);
@@ -642,6 +698,303 @@ namespace OceanDrive
             Fill();
             Inspect(o);
             if (Changed != null) Changed(o);
+        }
+
+        static bool IsBlockedTuningKey(string key)
+        {
+            for (int i = 0; i < BlockedTuningKeys.Length; i++)
+                if (string.Equals(BlockedTuningKeys[i], key, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            return false;
+        }
+
+        static string FormatJson(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "{}";
+            StringBuilder sb = new StringBuilder(raw.Length * 2);
+            int indent = 0;
+            bool inString = false;
+            bool escaped = false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char ch = raw[i];
+                if (inString)
+                {
+                    sb.Append(ch);
+                    if (escaped) escaped = false;
+                    else if (ch == '\\') escaped = true;
+                    else if (ch == '"') inString = false;
+                    continue;
+                }
+                if (ch == '"')
+                {
+                    inString = true;
+                    sb.Append(ch);
+                }
+                else if (ch == '{' || ch == '[')
+                {
+                    sb.Append(ch);
+                    int next = i + 1;
+                    while (next < raw.Length && char.IsWhiteSpace(raw[next])) next++;
+                    char close = ch == '{' ? '}' : ']';
+                    if (next < raw.Length && raw[next] == close)
+                    {
+                        sb.Append(close);
+                        i = next;
+                    }
+                    else
+                    {
+                        indent++;
+                        sb.AppendLine();
+                        sb.Append(' ', indent * 2);
+                    }
+                }
+                else if (ch == '}' || ch == ']')
+                {
+                    indent = Math.Max(0, indent - 1);
+                    sb.AppendLine();
+                    sb.Append(' ', indent * 2);
+                    sb.Append(ch);
+                }
+                else if (ch == ',')
+                {
+                    sb.Append(ch);
+                    sb.AppendLine();
+                    sb.Append(' ', indent * 2);
+                }
+                else if (ch == ':')
+                {
+                    sb.Append(": ");
+                }
+                else if (!char.IsWhiteSpace(ch))
+                {
+                    sb.Append(ch);
+                }
+            }
+            return sb.ToString();
+        }
+
+        public string ExportJson()
+        {
+            SaveExtra();
+            Dictionary<string, string> settingsMap = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (Opt o in allOptions)
+                settingsMap[o.Key] = store.Get(o.Key, o.Otherwise);
+
+            Dictionary<string, string> tuningMap = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (string raw in store.Get("extra", "").Split('\n'))
+            {
+                string trimmed = raw.Trim();
+                if (trimmed.Length == 0 || trimmed.StartsWith("#")) continue;
+                int eq = trimmed.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = trimmed.Substring(0, eq).Trim();
+                string val = trimmed.Substring(eq + 1).Trim();
+                if (!Regex.IsMatch(key, "\\A[A-Za-z0-9_]+\\z")) continue;
+                if (!key.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) key = "VICTORY_" + key;
+                key = key.ToUpperInvariant();
+                if (IsBlockedTuningKey(key)) continue;
+                tuningMap[key] = val;
+            }
+
+            Dictionary<string, object> root = new Dictionary<string, object>(StringComparer.Ordinal);
+            root["format"] = "oceandrive-settings-v1";
+            root["launcherVersion"] = Updates.Version;
+            root["settings"] = settingsMap;
+            root["tuning"] = tuningMap;
+
+            JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 262144 };
+            return FormatJson(json.Serialize(root));
+        }
+
+        public int ImportJson(string jsonText, out int tuningApplied, out int skipped)
+        {
+            tuningApplied = 0;
+            skipped = 0;
+            if (string.IsNullOrEmpty(jsonText) || jsonText.Length > 262144)
+                throw new InvalidDataException("Settings JSON is empty or too large.");
+
+            JavaScriptSerializer serializer = new JavaScriptSerializer { MaxJsonLength = 262144 };
+            Dictionary<string, object> root = serializer.DeserializeObject(jsonText.Trim()) as Dictionary<string, object>;
+            if (root == null)
+                throw new InvalidDataException("Clipboard or file does not contain a JSON settings object.");
+
+            Dictionary<string, object> settingsObj = root;
+            if (root.ContainsKey("settings"))
+            {
+                settingsObj = root["settings"] as Dictionary<string, object>;
+                if (settingsObj == null)
+                    throw new InvalidDataException("Invalid \"settings\" section in JSON.");
+            }
+
+            int applied = 0;
+            foreach (KeyValuePair<string, object> pair in settingsObj)
+            {
+                if (string.IsNullOrEmpty(pair.Key) ||
+                    string.Equals(pair.Key, "format", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(pair.Key, "launcherVersion", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(pair.Key, "tuning", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (pair.Key.StartsWith("extra:", StringComparison.OrdinalIgnoreCase)) { skipped++; continue; }
+
+                Opt opt;
+                if (!byKey.TryGetValue(pair.Key, out opt))
+                {
+                    skipped++;
+                    continue;
+                }
+                string rawVal = pair.Value == null ? "" : Convert.ToString(pair.Value, System.Globalization.CultureInfo.InvariantCulture);
+                string matched = null;
+                for (int i = 0; i < opt.Values.Length; i++)
+                {
+                    if (string.Equals(opt.Values[i], rawVal, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = opt.Values[i];
+                        break;
+                    }
+                }
+                if (matched == null)
+                {
+                    skipped++;
+                    continue;
+                }
+                store.Set(opt.Key, matched);
+                applied++;
+            }
+
+            object rawTuningObj;
+            if (root.TryGetValue("tuning", out rawTuningObj))
+            {
+                Dictionary<string, object> tuningObj = rawTuningObj as Dictionary<string, object>;
+                if (tuningObj == null)
+                    throw new InvalidDataException("Invalid \"tuning\" section in JSON.");
+
+                List<string> lines = new List<string>();
+                foreach (KeyValuePair<string, object> pair in tuningObj)
+                {
+                    string key = (pair.Key ?? "").Trim();
+                    string val = pair.Value == null ? "" : Convert.ToString(pair.Value, System.Globalization.CultureInfo.InvariantCulture).Trim();
+                    if (!Regex.IsMatch(key, "\\A[A-Za-z0-9_]+\\z") || val.IndexOf('\n') >= 0 || val.IndexOf('\r') >= 0)
+                    {
+                        skipped++;
+                        continue;
+                    }
+                    if (!key.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) key = "VICTORY_" + key;
+                    key = key.ToUpperInvariant();
+                    if (IsBlockedTuningKey(key))
+                    {
+                        skipped++;
+                        continue;
+                    }
+                    lines.Add(key + "=" + val);
+                    tuningApplied++;
+                }
+                store.Set("extra", string.Join("\n", lines.ToArray()));
+            }
+
+            if (applied == 0 && tuningApplied == 0)
+                throw new InvalidDataException("No recognized Ocean Drive settings were found in that JSON.");
+
+            store.Save();
+            Fill();
+            if (Changed != null) Changed(null);
+            return applied;
+        }
+
+        void SetShareStatus(string text, Color color)
+        {
+            shareStatus.Text = text;
+            shareStatus.ForeColor = color;
+        }
+
+        void ApplyImportedJson(string text, string sourceLabel)
+        {
+            try
+            {
+                int tuning, skipped;
+                int count = ImportJson(text, out tuning, out skipped);
+                string summary = string.Format("Imported {0} settings{1}{2}.",
+                    count,
+                    tuning > 0 ? " + " + tuning + " tuning" : "",
+                    skipped > 0 ? " (" + skipped + " skipped)" : "");
+                SetShareStatus(summary, Theme.Good);
+            }
+            catch (Exception error)
+            {
+                SetShareStatus(sourceLabel + ": " + error.Message, Theme.Accent);
+            }
+        }
+
+        void CopySettingsJson()
+        {
+            try
+            {
+                Clipboard.SetText(ExportJson());
+                SetShareStatus("Copied settings JSON to clipboard.", Theme.Good);
+            }
+            catch (Exception error)
+            {
+                SetShareStatus("Clipboard failed: " + error.Message, Theme.Accent);
+            }
+        }
+
+        void PasteSettingsJson()
+        {
+            try
+            {
+                string text = Clipboard.ContainsText() ? Clipboard.GetText() : "";
+                if (string.IsNullOrEmpty(text))
+                {
+                    SetShareStatus("Clipboard has no settings JSON text.", Theme.Accent);
+                    return;
+                }
+                ApplyImportedJson(text, "Paste failed");
+            }
+            catch (Exception error)
+            {
+                SetShareStatus("Clipboard failed: " + error.Message, Theme.Accent);
+            }
+        }
+
+        void SaveSettingsJsonFile()
+        {
+            using (SaveFileDialog d = new SaveFileDialog())
+            {
+                d.Title = "Save Ocean Drive settings JSON";
+                d.Filter = "JSON files (*.json)|*.json|All files (*.*)|*.*";
+                d.FileName = "oceandrive-settings.json";
+                if (d.ShowDialog() != DialogResult.OK) return;
+                try
+                {
+                    File.WriteAllText(d.FileName, ExportJson(), new UTF8Encoding(false));
+                    SetShareStatus("Saved " + Path.GetFileName(d.FileName) + ".", Theme.Good);
+                }
+                catch (Exception error)
+                {
+                    SetShareStatus("Save failed: " + error.Message, Theme.Accent);
+                }
+            }
+        }
+
+        void ImportSettingsJsonFile()
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = "Import Ocean Drive settings JSON";
+                d.Filter = "JSON files (*.json)|*.json|All files (*.*)|*.*";
+                if (d.ShowDialog() != DialogResult.OK) return;
+                try
+                {
+                    FileInfo info = new FileInfo(d.FileName);
+                    if (info.Length > 262144) throw new InvalidDataException("File exceeds 256 KB.");
+                    string text = File.ReadAllText(d.FileName, Encoding.UTF8);
+                    ApplyImportedJson(text, "Import failed");
+                }
+                catch (Exception error)
+                {
+                    SetShareStatus("Import failed: " + error.Message, Theme.Accent);
+                }
+            }
         }
     }
 }

@@ -13,7 +13,8 @@ $resources = @(
     "-resource:$(Join-Path $repo 'CREDITS.txt'),OceanDrive.Credits",
     "-resource:$(Join-Path $repo 'launcher\update-public-key.txt'),OceanDrive.UpdatePublicKey",
     "-resource:$(Join-Path $repo 'launcher\KeroseneLogo.png'),OceanDrive.KeroseneLogo",
-    "-resource:$(Join-Path $repo 'launcher\StopKillingGamesLogo.png'),OceanDrive.StopKillingGamesLogo"
+    "-resource:$(Join-Path $repo 'launcher\StopKillingGamesLogo.png'),OceanDrive.StopKillingGamesLogo",
+    "-resource:$(Join-Path $repo 'launcher\FreePalestineLogo.png'),OceanDrive.FreePalestineLogo"
 )
 $versionArgs = @()
 $versionSources = @()

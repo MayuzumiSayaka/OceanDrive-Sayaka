@@ -272,38 +272,26 @@ float4 main(PSInput input) : SV_Target0
         }
     }
 
-    // 4-tap bilinear B-spline bicubic reconstruction of half-res bokeh texture (table B + 0x40).
-    const float2 invBokehSize = bokehSizeInfo.xy;
-    const float2 bokehSize    = bokehSizeInfo.zw;
-
-    float2 tc  = floor(mad(sampleUV, bokehSize, -0.5f));
-    float2 f   = mad(bokehSize, sampleUV, -0.5f - tc);
-    float2 omf = 1.0f - f;
-
-    float2 f2   = f * f;
-    float2 f3   = f2 * f;
-    float2 omf2 = omf * omf;
-    float2 omf3 = omf2 * omf;
-
-    const float ONE_SIXTH = asfloat(0x3e2aaaabu);
-    float2 p1   = mad(f2, mad(3.0f, f, -6.0f), 4.0f);
-    float2 sum0 = omf3 + p1;
-    float2 sum1 = 6.0f - sum0;
-    float2 s0   = ONE_SIXTH * sum0;
-    float2 s1   = 1.0f - s0;
-
-    float2 uv0 = invBokehSize * mad(p1, rcp(sum0), tc - 0.5f);
-    float2 uv1 = invBokehSize * mad(f3, rcp(sum1), tc + 1.5f);
-
+    // Catmull-Rom with the two positive central taps combined by hardware.
+    float2 pos = sampleUV * bokehSizeInfo.zw - 0.5f;
+    float2 origin = floor(pos);
+    float2 f = frac(pos);
+    float2 left = -0.5f * f * (1-f) * (1-f);
+    float2 right = -0.5f * f * f * (1-f);
+    float2 mid = 1-left-right;
+    float2 w2 = f * (0.5f + f * (2.0f - 1.5f*f));
+    float2 weights[3] = {left, mid, right};
+    float2 coords[3] = {origin-0.5f, origin+0.5f+w2/mid, origin+2.5f};
     Texture2D<float4> bokehTex = ResourceDescriptorHeap[min(table_word(tabB, 64u), NULL_VIEW_SLOT)];
-    float3 c00 = bokehTex.SampleLevel(s2, float2(uv0.x, uv0.y), 0.0f).rgb;
-    float3 c01 = bokehTex.SampleLevel(s2, float2(uv0.x, uv1.y), 0.0f).rgb;
-    float3 c10 = bokehTex.SampleLevel(s2, float2(uv1.x, uv0.y), 0.0f).rgb;
-    float3 c11 = bokehTex.SampleLevel(s2, float2(uv1.x, uv1.y), 0.0f).rgb;
-
-    float3 row0 = mad(c10, s1.x, c00 * s0.x);
-    float3 row1 = mad(c11, s1.x, c01 * s0.x);
-    float3 rgb  = mad(row1, s1.y, row0 * s0.y);
-
-    return float4(rgb, alpha);
+    float3 rgb = 0, lo = 3.4e38f, hi = -3.4e38f;
+    [unroll] for (int y=0;y<3;++y)
+    [unroll] for (int x=0;x<3;++x)
+    {
+        float2 loc = clamp(float2(coords[x].x,coords[y].y),0.5f,bokehSizeInfo.zw-0.5f);
+        float3 v = bokehTex.SampleLevel(s2,loc*bokehSizeInfo.xy,0.0f).rgb;
+        lo = min(lo,v);
+        hi = max(hi,v);
+        rgb += v * weights[x].x * weights[y].y;
+    }
+    return float4(clamp(rgb,lo,hi), alpha);
 }

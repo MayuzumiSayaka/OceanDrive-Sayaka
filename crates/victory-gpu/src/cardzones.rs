@@ -110,6 +110,15 @@ pub(crate) fn set_dynamic_times(on: bool) {
     DYNAMIC_TIMES.store(on, Ordering::Relaxed);
 }
 
+/// Whether D3D12 `BeginEvent`/`EndEvent` markers are emitted around zones
+/// (`VICTORY_PIX_MARKERS` set and not `0`).
+pub(crate) fn pix_markers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PIX_MARKERS").is_ok_and(|value| !value.is_empty() && value != "0")
+    })
+}
+
 /// Whether the card's time is summed by what ran (`VICTORY_CARD_TIMES`
 /// set and not 0, or dynamically enabled by dev-bench).
 pub(crate) fn times() -> bool {
@@ -121,13 +130,13 @@ pub(crate) fn times() -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    victory_tracy::ON || times()
+    victory_tracy::ON || times() || pix_markers()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || pix_markers()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
@@ -184,6 +193,22 @@ struct Mark {
     name: Cow<'static, str>,
 }
 
+const PIX_EVENT_ANSI_VERSION: u32 = 1;
+
+fn pix_begin(list: &ID3D12GraphicsCommandList, name: &str) {
+    let mut buf = [0u8; 128];
+    let n = name.len().min(buf.len() - 1);
+    buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+    buf[n] = 0;
+    // SAFETY: `list` is an open command list and `buf` holds a NUL-terminated ANSI string.
+    unsafe { list.BeginEvent(PIX_EVENT_ANSI_VERSION, Some(buf.as_ptr().cast()), (n + 1) as u32) };
+}
+
+fn pix_end(list: &ID3D12GraphicsCommandList) {
+    // SAFETY: closes the matching `pix_begin` event on an open command list.
+    unsafe { list.EndEvent() };
+}
+
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
@@ -192,6 +217,8 @@ struct Marks {
     /// Whether this recording takes timestamps: a profiler was connected
     /// at its first mark.
     on: bool,
+    /// Whether a PIX event opened on this list is still active.
+    pix_open: bool,
     /// Timestamps the close copied out (0: none): one for each mark and
     /// the close's.
     closed: usize,
@@ -224,7 +251,7 @@ impl OnList {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.pix_open, m.closed, m.probed) = (false, false, 0, false);
     }
 }
 
@@ -295,6 +322,14 @@ fn marked(
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
+    let pix = pix_markers();
+    if pix {
+        if m.pix_open {
+            pix_end(list);
+        }
+        pix_begin(list, &name);
+        m.pix_open = true;
+    }
     if m.marks.is_empty() {
         m.on = times() || victory_tracy::connected();
         if m.on && m.stamps.is_none() {
@@ -329,6 +364,10 @@ pub(crate) fn close(list: &HostList) {
 /// [`close`] of `list`, whose marks are `zones`.
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let mut m = zones.marks();
+    if m.pix_open {
+        pix_end(list);
+        m.pix_open = false;
+    }
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
         return;
@@ -401,7 +440,15 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || victory_tracy::connected()) {
+    if !on() {
+        return;
+    }
+    let pix_only = pix_markers() && !(times() || victory_tracy::connected());
+    if pix_only {
+        pix_begin(list, name);
+        return;
+    }
+    if !(times() || victory_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -410,6 +457,9 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
         None => {
             // One mark, the close's, and a measured read-back's.
             let Some(stamps) = stamps(3) else {
+                if pix_markers() {
+                    pix_begin(list, name);
+                }
                 return;
             };
             let zones = OnList::default();
@@ -430,6 +480,11 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     if !on() {
         return;
     }
+    let pix_only = pix_markers() && !(times() || victory_tracy::connected());
+    if pix_only {
+        pix_end(list);
+        return;
+    }
     let at = list.as_raw() as usize;
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
@@ -441,6 +496,8 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             {
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
             }
+        } else if pix_markers() {
+            pix_end(list);
         }
     });
 }
@@ -1112,5 +1169,13 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pix_markers_default_off() {
+    if std::env::var_os("VICTORY_PIX_MARKERS").is_none() {
+        assert!(!pix_markers());
     }
 }

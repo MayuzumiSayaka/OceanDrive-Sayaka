@@ -614,7 +614,6 @@ pub(crate) fn gather(
     flags: u32,
     color: Option<&ID3D12Resource>,
     pre_exposure: f32,
-    engine_reactive: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -727,7 +726,6 @@ pub(crate) fn gather(
             &inputs,
             hit_tex.as_ref(),
             color,
-            engine_reactive,
             pre_exposure,
             view,
         ) {
@@ -789,7 +787,7 @@ pub(crate) fn gather(
         normals,
         roughness,
         hit,
-        reactive: engine_reactive.cloned(),
+        reactive: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,

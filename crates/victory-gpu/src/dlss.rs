@@ -716,19 +716,133 @@ fn auto_exposure_override() -> Option<bool> {
     })
 }
 
-fn ffx_legacy_state(state: u32) -> u32 {
-    const MAP: [(u32, u32); 9] = [
-        (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
-        (crate::ffx::STATE_COMPUTE_READ, 0x40),
-        (1 << 3, 0x80),  // pixel read
-        (1 << 4, 0x800), // copy source
-        (1 << 5, 0x400), // copy destination
-        (1 << 6, 0x200), // indirect argument
-        (1 << 8, 0x4),   // render target
-        (1 << 9, 0x10),  // depth attachment
-        (1 << 0, 0),     // common
-    ];
-    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BiasMaskPolicy {
+    Auto,
+    Disabled,
+    Title,
+    Fallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BiasMaskSource {
+    None,
+    Title,
+    Luminance,
+}
+
+impl BiasMaskPolicy {
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => Self::Disabled,
+            "title" => Self::Title,
+            "fallback" | "luma" => Self::Fallback,
+            _ => Self::Auto,
+        }
+    }
+
+    fn use_title(self, sr_reactive: bool) -> bool {
+        matches!(self, Self::Title) || (matches!(self, Self::Auto) && sr_reactive)
+    }
+
+    fn use_fallback(self) -> bool {
+        matches!(self, Self::Auto | Self::Fallback)
+    }
+
+    fn select(self, rr: bool, sr_reactive: bool, title: bool, fallback: bool) -> BiasMaskSource {
+        match self {
+            Self::Disabled => BiasMaskSource::None,
+            Self::Title => if title { BiasMaskSource::Title } else { BiasMaskSource::None },
+            Self::Fallback => if rr && fallback { BiasMaskSource::Luminance } else { BiasMaskSource::None },
+            // RR uses the HDR luminance mask by default so the title's FSR reactive mask
+            // does not reject temporal history around tire dust/particles under Transformer presets.
+            Self::Auto => {
+                if rr {
+                    if fallback { BiasMaskSource::Luminance } else { BiasMaskSource::None }
+                } else if sr_reactive && title {
+                    BiasMaskSource::Title
+                } else {
+                    BiasMaskSource::None
+                }
+            }
+        }
+    }
+}
+
+fn bias_mask_policy() -> BiasMaskPolicy {
+    static MODE: OnceLock<BiasMaskPolicy> = OnceLock::new();
+    *MODE.get_or_init(|| BiasMaskPolicy::parse(&std::env::var("VICTORY_DLSS_BIAS_MASK").unwrap_or_default()))
+}
+
+fn select_bias_mask(
+    mode: BiasMaskPolicy,
+    rr: bool,
+    sr_reactive: bool,
+    title: Option<*mut c_void>,
+    fallback: Option<*mut c_void>,
+) -> Option<*mut c_void> {
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    let source = mode.select(rr, sr_reactive, title.is_some(), fallback.is_some());
+    let bit = 1 << (source as u32 + 3 * u32::from(rr));
+    if SEEN.load(Relaxed) & bit == 0 && SEEN.fetch_or(bit, Relaxed) & bit == 0 {
+        tracing::info!(rr, ?mode, ?source, "DLSS: current color bias mask");
+    }
+    match source {
+        BiasMaskSource::Title => title,
+        BiasMaskSource::Luminance => fallback,
+        BiasMaskSource::None => None,
+    }
+}
+
+const MASK_READ: u32 = 0x40;
+
+struct RestoreMask<F: Fn(u32, u32)> {
+    transition: F,
+    before: u32,
+}
+
+impl<F: Fn(u32, u32)> Drop for RestoreMask<F> {
+    fn drop(&mut self) {
+        (self.transition)(MASK_READ, self.before);
+    }
+}
+
+fn reactive_input<T, F: Fn(u32, u32)>(
+    state: Option<u32>,
+    placed_alias: bool,
+    transition: F,
+    input: impl FnOnce() -> Option<T>,
+) -> (Option<T>, Option<RestoreMask<F>>) {
+    let Some(state) = state else { return (None, None) };
+    let Some(before) = crate::ffx::texture_legacy_state(state) else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                state = format_args!("{state:#x}"),
+                "DLSS: skipping title reactive mask with unsupported texture state (said once)"
+            );
+        }
+        return (None, None);
+    };
+    // For a format alias the input path copies into an untracked placed texture in COMMON.
+    let restore = (!placed_alias && before & MASK_READ == 0).then(|| {
+        transition(before, MASK_READ);
+        RestoreMask { transition, before }
+    });
+    match input() {
+        Some(resource) => (Some(resource), restore),
+        None => (None, None),
+    }
+}
+
+fn rr_camera_matrices(
+    wtv: Option<[[f32; 4]; 4]>,
+    vtc: Option<[[f32; 4]; 4]>,
+) -> (Option<[[f32; 4]; 4]>, Option<[[f32; 4]; 4]>) {
+    match (wtv, vtc) {
+        (Some(w), Some(v)) => (Some(w), Some(v)),
+        _ => (None, None),
+    }
 }
 
 fn preset_name(preset: u32) -> String {
@@ -1542,23 +1656,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             1.0
         };
-        let mut reactive_moved = None;
-        let engine_reactive = if !reactive.is_null() && (reactive_enabled() || crate::rr::ready()) {
-            if reactive_state & crate::ffx::STATE_COMPUTE_READ == 0
-                && crate::resource::host_side(reactive).is_some()
-            {
-                let from = ffx_legacy_state(reactive_state);
-                crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, 0x40);
-                reactive_moved = Some((reactive as usize, from));
-            }
-            input_resource(list, reactive)
-        } else {
-            None
-        };
-        let sr_reactive_raw = reactive_enabled()
-            .then_some(engine_reactive)
-            .flatten()
-            .map(ID3D12Resource::as_raw);
+        let bias_policy = bias_mask_policy();
+        let sr_reactive = reactive_enabled();
+        let mask_state = (bias_policy.use_title(sr_reactive)
+            && !reactive.is_null()
+            && crate::resource::host_side(reactive).is_some())
+        .then_some(reactive_state);
+        let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(reactive));
+        let (title_reactive, restore_mask) = reactive_input(
+            mask_state,
+            mask_alias.is_some(),
+            |from, to| crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, to),
+            || input(list, reactive),
+        );
         list.note_gpu_work();
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
@@ -1568,8 +1678,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rr::reset_guides(Some(crate::queue::presented() + 1));
             }
             // SAFETY: input() returned this live list's D3D12 color texture.
-            let borrowed = unsafe { ID3D12Resource::from_raw_borrowed(&color) };
-            let guides = crate::rr::gather(list, render, ctx.flags, borrowed, eff_pre_exposure, engine_reactive);
+            let borrowed = bias_policy
+                .use_fallback()
+                .then(|| unsafe { ID3D12Resource::from_raw_borrowed(&color) })
+                .flatten();
+            let guides = crate::rr::gather(list, render, ctx.flags, borrowed, eff_pre_exposure);
             state.after_foreign(list);
             guides
         } else {
@@ -1656,19 +1769,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_f32(c"DLSS.Pre.Exposure", eff_pre_exposure);
                 map.set_f32(c"DLSS.Exposure.Scale", 1.0);
                 map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
-                let wtv = guides.as_ref().and_then(|g| g.view.map(|v| v.world_to_view));
-                let vtc = by_rr
-                    .then(|| {
-                        view_to_clip(
-                            [read(desc, 0x19C), read(desc, 0x1A0)],
-                            read(desc, 0x1A4),
-                            render[0] as f32 / render[1].max(1) as f32,
-                            ctx.flags & FFX_DEPTH_INVERTED != 0,
-                        )
-                    })
-                    .flatten();
+                let (wtv, vtc) = rr_camera_matrices(
+                    guides.as_ref().and_then(|g| g.view.map(|v| v.world_to_view)),
+                    by_rr
+                        .then(|| {
+                            view_to_clip(
+                                [read(desc, 0x19C), read(desc, 0x1A0)],
+                                read(desc, 0x1A4),
+                                render[0] as f32 / render[1].max(1) as f32,
+                                ctx.flags & FFX_DEPTH_INVERTED != 0,
+                            )
+                        })
+                        .flatten(),
+                );
                 if let Some(guides) = guides.as_ref() {
-                    let rr_reactive = guides.reactive.as_ref().map(Interface::as_raw);
+                    let rr_reactive = select_bias_mask(
+                        bias_policy,
+                        true,
+                        sr_reactive,
+                        title_reactive,
+                        guides.reactive.as_ref().map(Interface::as_raw),
+                    );
                     map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
                     map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                     map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
@@ -1699,6 +1820,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()),
                     );
                 } else {
+                    let sr_reactive_raw = select_bias_mask(bias_policy, false, sr_reactive, title_reactive, None);
                     map.set_resource(
                         c"DLSS.Input.Bias.Current.Color.Mask",
                         sr_reactive_raw.unwrap_or(std::ptr::null_mut()),
@@ -1736,9 +1858,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             break Some(result);
         };
-        if let Some((res, orig_state)) = reactive_moved {
-            crate::barriers::title_transition(list, res, u32::MAX, 0x40, orig_state);
-        }
+        drop(restore_mask);
         let Some(result) = result else { return };
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
@@ -1914,6 +2034,88 @@ mod tests {
         assert!(!reactive_enabled_for(Some("off")));
         assert!(reactive_enabled_for(Some("1")));
         assert!(reactive_enabled_for(Some("on")));
+    }
+
+    #[test]
+    fn bias_mask_policy_keeps_rr_on_luminance_by_default() {
+        let auto = BiasMaskPolicy::parse("");
+        assert_eq!(auto.select(true, false, true, true), BiasMaskSource::Luminance);
+        assert_eq!(auto.select(true, true, true, true), BiasMaskSource::Luminance);
+        assert_eq!(auto.select(false, false, true, true), BiasMaskSource::None);
+        assert_eq!(auto.select(false, true, true, true), BiasMaskSource::Title);
+
+        let off = BiasMaskPolicy::parse("off");
+        assert!(!off.use_title(true) && !off.use_fallback());
+        assert_eq!(off.select(true, true, true, true), BiasMaskSource::None);
+        assert_eq!(off.select(false, true, true, true), BiasMaskSource::None);
+
+        let title = BiasMaskPolicy::parse("title");
+        assert!(title.use_title(false) && !title.use_fallback());
+        assert_eq!(title.select(true, false, true, true), BiasMaskSource::Title);
+        assert_eq!(title.select(true, false, false, true), BiasMaskSource::None);
+
+        let fallback = BiasMaskPolicy::parse("fallback");
+        assert!(!fallback.use_title(true) && fallback.use_fallback());
+        assert_eq!(fallback.select(true, true, true, true), BiasMaskSource::Luminance);
+        assert_eq!(fallback.select(false, true, true, true), BiasMaskSource::None);
+    }
+
+    #[test]
+    fn reactive_input_validates_state_skips_alias_and_restores_on_drop() {
+        use std::cell::RefCell;
+
+        let ops = RefCell::new(Vec::new());
+        {
+            let (res, restore) = reactive_input(
+                Some(crate::ffx::STATE_UNORDERED_ACCESS),
+                false,
+                |from, to| ops.borrow_mut().push((from, to)),
+                || Some(7u32),
+            );
+            assert_eq!(res, Some(7));
+            assert!(restore.is_some());
+            assert_eq!(*ops.borrow(), vec![(0x8, MASK_READ)]);
+        }
+        assert_eq!(*ops.borrow(), vec![(0x8, MASK_READ), (MASK_READ, 0x8)]);
+
+        ops.borrow_mut().clear();
+        let (res, restore) = reactive_input(
+            Some(crate::ffx::STATE_UNORDERED_ACCESS),
+            true,
+            |from, to| ops.borrow_mut().push((from, to)),
+            || Some(9u32),
+        );
+        assert_eq!(res, Some(9));
+        assert!(restore.is_none());
+        assert!(ops.borrow().is_empty());
+
+        ops.borrow_mut().clear();
+        let (res, restore) = reactive_input::<u32, _>(
+            Some(crate::ffx::STATE_UNORDERED_ACCESS),
+            false,
+            |from, to| ops.borrow_mut().push((from, to)),
+            || None,
+        );
+        assert!(res.is_none() && restore.is_none());
+        assert_eq!(*ops.borrow(), vec![(0x8, MASK_READ), (MASK_READ, 0x8)]);
+
+        ops.borrow_mut().clear();
+        let (res, restore) = reactive_input(
+            Some(0),
+            false,
+            |from, to| ops.borrow_mut().push((from, to)),
+            || Some(1u32),
+        );
+        assert!(res.is_none() && restore.is_none());
+        assert!(ops.borrow().is_empty());
+    }
+
+    #[test]
+    fn rr_camera_matrices_never_yield_half_null_pair() {
+        let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        assert_eq!(rr_camera_matrices(None, Some(id)), (None, None));
+        assert_eq!(rr_camera_matrices(Some(id), None), (None, None));
+        assert_eq!(rr_camera_matrices(Some(id), Some(id)), (Some(id), Some(id)));
     }
 
     #[test]

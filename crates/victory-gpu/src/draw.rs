@@ -379,8 +379,10 @@ pub(crate) struct State {
     /// ([`State::note_views`]).
     #[cfg(feature = "diagnostics")]
     views: Views,
-    /// What the host list has: pipeline, root signature, heaps.
+    /// What the host list has: pipeline, root signature, heaps, VRS state.
     host_pipeline: usize,
+    host_vrs_rate: i32,
+    host_vrs_sri: bool,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -2205,6 +2207,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            host_vrs_rate,
+            host_vrs_sri,
             host_roots,
             sent: _,
             host_heaps,
@@ -2274,6 +2278,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *host_vrs_rate = 0;
+        *host_vrs_sri = false;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, 0); 2];
@@ -2719,12 +2725,15 @@ impl State {
         });
         // VODKA G-buffer observation. Preserve slot order including typed null targets.
         if crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some()) {
-            let slots: smallvec::SmallVec<[(usize,u32);8]> = self.target_views.iter().map(|r| {
-                (r.resource as usize, r.desc().map_or(0, |d| d.Format.0 as u32))
-            }).collect();
-            let depth_fmt = self.depth_view.and_then(|r|r.depth_desc()).map_or(0,|d|d.Format.0 as u32);
-            let complete = slots.len()==self.target_handles.len() && slots.len()==self.targets.len();
-            crate::rr::gbuffer::bound(&slots, self.depth, depth_fmt, complete);
+            let mut slots = [(0usize, 0u32); 8];
+            let mut count = 0usize;
+            for r in self.target_views.iter().take(8) {
+                slots[count] = (r.resource as usize, r.desc().map_or(0, |d| d.Format.0 as u32));
+                count += 1;
+            }
+            let depth_fmt = self.depth_view.and_then(|r| r.depth_desc()).map_or(0, |d| d.Format.0 as u32);
+            let complete = count == self.target_handles.len() && count == self.targets.len();
+            crate::rr::gbuffer::bound(&slots[..count], self.depth, depth_fmt, complete);
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -3303,6 +3312,94 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
+        }
+        if !compute {
+            match crate::vrs::mode() {
+                crate::vrs::VrsMode::Off => {}
+                crate::vrs::VrsMode::Constant(_) | crate::vrs::VrsMode::Split { .. } => {
+                    let want = crate::vrs::rate_for(p.depth_tested_color, p.hdr_color_pass);
+                    if self.host_vrs_rate != want.0 {
+                        // SAFETY: open graphics list on a VRS Tier >= 1 device.
+                        unsafe { list.list7.RSSetShadingRate(want, None) };
+                        self.host_vrs_rate = want.0;
+                    }
+                }
+                crate::vrs::VrsMode::Adaptive(_) => {
+                    let want = crate::vrs::eligible(p.depth_tested_color, p.hdr_color_pass);
+                    if want {
+                        if let Some(sri) = crate::vrs::current_sri() {
+                            if !self.host_vrs_sri {
+                                const COMBINERS: [D3D12_SHADING_RATE_COMBINER; 2] = [
+                                    D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+                                    D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+                                ];
+                                // SAFETY: open graphics list on a VRS Tier 2 device; SRI is in SHADING_RATE_SOURCE.
+                                unsafe {
+                                    list.list7.RSSetShadingRate(D3D12_SHADING_RATE_1X1, Some(COMBINERS.as_ptr()));
+                                    list.list7.RSSetShadingRateImage(Some(&sri));
+                                }
+                                list.keep(&sri);
+                                self.host_vrs_sri = true;
+                            }
+                        }
+                    } else if self.host_vrs_sri {
+                        // SAFETY: open graphics list on a VRS Tier 2 device; restoring 1x1 cleanly.
+                        unsafe {
+                            list.list7.RSSetShadingRateImage(None);
+                            list.list7.RSSetShadingRate(D3D12_SHADING_RATE_1X1, None);
+                        }
+                        self.host_vrs_sri = false;
+                    }
+                }
+                crate::vrs::VrsMode::Hybrid => {
+                    if p.depth_tested_color {
+                        if self.host_vrs_sri {
+                            // SAFETY: open graphics list on a VRS Tier 2 device; switching SRI -> constant 2x2.
+                            unsafe { list.list7.RSSetShadingRateImage(None) };
+                            self.host_vrs_sri = false;
+                            self.host_vrs_rate = -1;
+                        }
+                        if self.host_vrs_rate != D3D12_SHADING_RATE_2X2.0 {
+                            // SAFETY: open graphics list on a VRS Tier >= 1 device.
+                            unsafe { list.list7.RSSetShadingRate(D3D12_SHADING_RATE_2X2, None) };
+                            self.host_vrs_rate = D3D12_SHADING_RATE_2X2.0;
+                        }
+                    } else if p.hdr_color_pass {
+                        if let Some(sri) = crate::vrs::current_sri() {
+                            if !self.host_vrs_sri {
+                                const COMBINERS: [D3D12_SHADING_RATE_COMBINER; 2] = [
+                                    D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+                                    D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+                                ];
+                                // SAFETY: open graphics list on a VRS Tier 2 device; SRI is in SHADING_RATE_SOURCE.
+                                unsafe {
+                                    list.list7.RSSetShadingRate(D3D12_SHADING_RATE_2X2, Some(COMBINERS.as_ptr()));
+                                    list.list7.RSSetShadingRateImage(Some(&sri));
+                                }
+                                list.keep(&sri);
+                                self.host_vrs_sri = true;
+                                self.host_vrs_rate = -1;
+                            }
+                        } else if self.host_vrs_rate != D3D12_SHADING_RATE_2X2.0 {
+                            // SAFETY: fallback to constant 2x2 before the first SRI frame is generated.
+                            unsafe { list.list7.RSSetShadingRate(D3D12_SHADING_RATE_2X2, None) };
+                            self.host_vrs_rate = D3D12_SHADING_RATE_2X2.0;
+                        }
+                    } else {
+                        if self.host_vrs_sri {
+                            // SAFETY: open graphics list on a VRS Tier 2 device; restoring 1x1 for UI/depth.
+                            unsafe { list.list7.RSSetShadingRateImage(None) };
+                            self.host_vrs_sri = false;
+                            self.host_vrs_rate = -1;
+                        }
+                        if self.host_vrs_rate != D3D12_SHADING_RATE_1X1.0 {
+                            // SAFETY: open graphics list on a VRS Tier >= 1 device.
+                            unsafe { list.list7.RSSetShadingRate(D3D12_SHADING_RATE_1X1, None) };
+                            self.host_vrs_rate = D3D12_SHADING_RATE_1X1.0;
+                        }
+                    }
+                }
+            }
         }
         let mut table_ctx: Option<Option<TableCtx>> = None;
         for stage in &p.stages {
@@ -4293,7 +4390,9 @@ impl State {
         }
     }
 
-    /// Dispatch counts are threads for DispatchX with USE_THREAD_DIMENSIONS, otherwise thread groups.
+    /// Runs a dispatch on the host. `threads`: x, y and z count threads
+    /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
+    /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.rect_indirect_cache = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -7209,7 +7308,6 @@ impl State {
             why("prepare failed");
             return false;
         }
-        if exec_kind == DISPATCH { self.observe_rr_dispatch(p); }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
             list.bump_indirect_epoch();

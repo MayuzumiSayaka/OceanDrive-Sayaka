@@ -131,6 +131,10 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// Deferred thin stream (`VICTORY_DEFER_LISTS`) and optional in-flight
+    /// background translation job when closed.
+    thin: Option<crate::defer_list::ThinStream>,
+    pending_replay: Option<crate::defer_list::PendingReplay>,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -141,6 +145,42 @@ struct Part {
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+
+/// Completes any background thin-stream replay and replays any pending thin
+/// commands synchronously onto `list.host` + `list.state`.
+fn materialize_list(list: &mut List) {
+    if let Some(pending) = list.pending_replay.take() {
+        let res = pending.finish();
+        list.host = Some(res.host);
+        *list.state.lock().unwrap_or_else(|e| e.into_inner()) = res.state;
+        list.thin = Some(res.stream);
+    }
+    if let Some(mut stream) = list.thin.take() {
+        if !stream.is_empty()
+            && let Some(host) = list.host.as_ref()
+        {
+            let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+            stream.replay_into(host, &mut state);
+        }
+        stream.clear();
+    }
+}
+
+fn try_thin(this: This, f: impl FnOnce(&mut crate::defer_list::ThinStream)) -> bool {
+    if this.is_null() {
+        return true;
+    }
+    // SAFETY: the title passes one of our lists, recorded by one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.pending_replay.is_some() {
+        materialize_list(list);
+    }
+    if let Some(thin) = list.thin.as_mut() {
+        f(thin);
+        return true;
+    }
+    false
+}
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
@@ -164,7 +204,8 @@ pub(crate) fn tables_done(lists: &[This]) {
             continue;
         }
         // SAFETY: the title passes our lists.
-        let list = unsafe { &*this.cast::<List>() };
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        materialize_list(list);
         if !waits_in(list) {
             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
         }
@@ -181,7 +222,8 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
     }
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
-    let list = unsafe { &*this.cast::<List>() };
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    materialize_list(list);
     (list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
         .map(|h| h.list.as_raw() as usize)
         .collect()
@@ -193,7 +235,9 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    materialize_list(list);
+    list.host.as_ref()
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
@@ -206,7 +250,8 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     }
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
-    let list = unsafe { &*this.cast::<List>() };
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    materialize_list(list);
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
@@ -235,7 +280,8 @@ pub(crate) fn with_recording<R>(
         return None;
     }
     // SAFETY: one of our lists, by its table.
-    let list = unsafe { &*this.cast::<List>() };
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    materialize_list(list);
     let host = list.host.as_ref()?;
     host.note_gpu_work();
     host.note_bind_change();
@@ -417,6 +463,7 @@ fn cut(this: This, wait: ValueWait) {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    materialize_list(list);
     let Some(current) = list.host.as_ref() else {
         return;
     };
@@ -526,6 +573,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    materialize_list(list);
     let Some(current) = list.host.as_ref() else {
         return;
     };
@@ -645,6 +693,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        materialize_list(list);
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -740,6 +789,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        materialize_list(list);
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -868,6 +918,8 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        thin: crate::defer_list::active().then(crate::defer_list::ThinStream::new),
+        pending_replay: None,
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -899,6 +951,27 @@ extern "system" fn close(this: This) -> HRESULT {
     if crate::cardzones::times() {
         CLOSED_TITLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists, exclusive until reset.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if let Some(pending) = list.pending_replay.take() {
+            let res = pending.finish();
+            list.host = Some(res.host);
+            *list.state.lock().unwrap_or_else(|e| e.into_inner()) = res.state;
+            list.thin = Some(res.stream);
+        }
+        if crate::defer_list::active()
+            && let Some(stream) = list.thin.as_mut()
+            && !stream.is_empty()
+            && let Some(host) = list.host.take()
+        {
+            let stream = list.thin.take().expect("thin checked above");
+            let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+            list.pending_replay = Some(crate::defer_list::dispatch_replay(host, state, stream));
+            return S_OK;
+        }
+        materialize_list(list);
+    }
     if let Some(host) = host_list(this) {
         host.close_title();
     }
@@ -920,6 +993,17 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if let Some(pending) = list.pending_replay.take() {
+            let res = pending.finish();
+            list.host = Some(res.host);
+            *list.state.lock().unwrap_or_else(|e| e.into_inner()) = res.state;
+            list.thin = Some(res.stream);
+        }
+        if let Some(thin) = list.thin.as_mut() {
+            thin.clear();
+        } else if crate::defer_list::active() {
+            list.thin = Some(crate::defer_list::ThinStream::new());
+        }
         list.earlier.clear();
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2026,7 +2110,9 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = victory_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    if !try_thin(this, |t| t.push_pipeline(pipeline as usize)) {
+        with_state(this, |_, state| state.set_pipeline(pipeline));
+    }
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2093,7 +2179,9 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-    with_state(this, |_, s| s.upload_block(at as u64, size));
+    if !try_thin(this, |t| t.push_upload_block(at as u64, size)) {
+        with_state(this, |_, s| s.upload_block(at as u64, size));
+    }
     at
 }
 
@@ -2120,48 +2208,83 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        if !super::try_thin(this, |t| t.push_topology(topology)) {
+            with_state(this, |list, s| s.set_topology(list, topology));
+        }
     }
     pub(super) extern "system" fn viewports(
         this: This,
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
-        // (Through the draw state, which keeps them for the host list
-        // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        let vps = items(viewports, count);
+        if !super::try_thin(this, |t| t.push_viewports(vps)) {
+            // (Through the draw state, which keeps them for the host list
+            // that continues this one after a cut: `State::replay`.)
+            with_state(this, |list, s| s.set_viewports(list, vps));
+        }
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        let rs = items(rects, count);
+        if !super::try_thin(this, |t| t.push_scissors(rs)) {
+            with_state(this, |list, s| s.set_scissors(list, rs));
+        }
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, |list, s| {
-            // SAFETY: the title passes four floats or null.
-            s.set_blend_factor(list, unsafe { factor.as_ref() })
-        });
+        // SAFETY: the title passes four floats or null.
+        let factor_ref = unsafe { factor.as_ref() };
+        if !super::try_thin(this, |t| t.push_blend_factor(factor_ref)) {
+            with_state(this, |list, s| s.set_blend_factor(list, factor_ref));
+        }
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        if !super::try_thin(this, |t| t.push_stencil_ref(reference)) {
+            with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        }
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        if !super::try_thin(this, |t| t.push_depth_bounds(min, max)) {
+            with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        }
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_state(this, |_, s| s.set_quad_mask(mask));
+        if !super::try_thin(this, |t| t.push_quad_mask(mask)) {
+            with_state(this, |_, s| s.set_quad_mask(mask));
+        }
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        let hs = items(heaps, count);
+        if !super::try_thin(this, |t| {
+            let mut stack = [0usize; 8];
+            if let Some(dst) = stack.get_mut(..hs.len()) {
+                for (d, &h) in dst.iter_mut().zip(hs) {
+                    *d = h as usize;
+                }
+                t.push_heaps(dst);
+            } else {
+                let more: Vec<usize> = hs.iter().map(|&h| h as usize).collect();
+                t.push_heaps(&more);
+            }
+        }) {
+            with_state(this, |_, s| s.set_heaps(hs));
+        }
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = victory_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        if !super::try_thin(this, |t| t.push_table(true, slot, handle)) {
+            with_state(this, |_, s| s.set_table(true, slot, handle));
+        }
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = victory_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        if !super::try_thin(this, |t| t.push_table(false, slot, handle)) {
+            with_state(this, |_, s| s.set_table(false, slot, handle));
+        }
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        if !super::try_thin(this, |t| t.push_constants(true, slot, &[value], offset)) {
+            with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        }
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -2169,7 +2292,9 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        if !super::try_thin(this, |t| t.push_constants(false, slot, &[value], offset)) {
+            with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        }
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2179,9 +2304,10 @@ mod state {
         offset: u32,
     ) {
         let _zone = victory_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
-            s.set_constants(true, slot, items(values, count), offset)
-        });
+        let vals = items(values, count);
+        if !super::try_thin(this, |t| t.push_constants(true, slot, vals, offset)) {
+            with_state(this, |_, s| s.set_constants(true, slot, vals, offset));
+        }
     }
     pub(super) extern "system" fn graphics_constants(
         this: This,
@@ -2191,22 +2317,27 @@ mod state {
         offset: u32,
     ) {
         let _zone = victory_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
-            s.set_constants(false, slot, items(values, count), offset)
-        });
+        let vals = items(values, count);
+        if !super::try_thin(this, |t| t.push_constants(false, slot, vals, offset)) {
+            with_state(this, |_, s| s.set_constants(false, slot, vals, offset));
+        }
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
         let _zone = victory_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        with_state(this, |_, s| s.set_view(true, slot, address, 0));
+        if !super::try_thin(this, |t| t.push_view(true, slot, address, 0)) {
+            with_state(this, |_, s| s.set_view(true, slot, address, 0));
+        }
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = victory_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        with_state(this, |_, s| s.set_view(false, slot, address, 0));
+        if !super::try_thin(this, |t| t.push_view(false, slot, address, 0)) {
+            with_state(this, |_, s| s.set_view(false, slot, address, 0));
+        }
     }
     /// The size the engine's setter stored for a root view bound now on
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -2229,27 +2360,38 @@ mod state {
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = victory_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        if !super::try_thin(this, |t| t.push_view(true, slot, address, size)) {
+            with_state(this, |_, s| s.set_view(true, slot, address, size));
+        }
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = victory_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        if !super::try_thin(this, |t| t.push_view(false, slot, address, size)) {
+            with_state(this, |_, s| s.set_view(false, slot, address, size));
+        }
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = victory_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        if !super::try_thin(this, |t| t.push_view(true, slot, address, size)) {
+            with_state(this, |_, s| s.set_view(true, slot, address, size));
+        }
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = victory_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        if !super::try_thin(this, |t| t.push_view(false, slot, address, size)) {
+            with_state(this, |_, s| s.set_view(false, slot, address, size));
+        }
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = victory_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        let view_opt = unsafe { view.as_ref() }.copied();
+        if !super::try_thin(this, |t| t.push_index_buffer(view_opt)) {
+            with_state(this, |_, s| s.set_index_buffer(view_opt.as_ref()));
+        }
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2258,13 +2400,16 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = victory_tracy::zone_fine!("list: vertex buffers");
-        with_state(this, |_, s| {
-            if views.is_null() {
-                s.clear_vertex_buffers(start, count);
-            } else {
-                s.set_vertex_buffers(start, items(views, count));
+        if views.is_null() {
+            if !super::try_thin(this, |t| t.clear_vertex_buffers(start, count)) {
+                with_state(this, |_, s| s.clear_vertex_buffers(start, count));
             }
-        });
+        } else {
+            let vs = items(views, count);
+            if !super::try_thin(this, |t| t.push_vertex_buffers(start, vs)) {
+                with_state(this, |_, s| s.set_vertex_buffers(start, vs));
+            }
+        }
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
     /// follow the first at the render target view size (128 bytes).
@@ -2310,7 +2455,9 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        if !super::try_thin(this, |t| t.push_targets(handles, depth)) {
+            with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        }
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2321,19 +2468,27 @@ mod state {
     ) {
         let _zone = victory_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
-            s.draw(list, vertices, instances, first, first_instance)
-        });
+        if !super::try_thin(this, |t| {
+            t.push_draw(vertices, instances, first, first_instance)
+        }) {
+            with_state(this, |list, s| {
+                s.draw(list, vertices, instances, first, first_instance)
+            });
+        }
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = victory_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        if !super::try_thin(this, |t| t.push_dispatch(x, y, z, false)) {
+            with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        }
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        if !super::try_thin(this, |t| t.push_dispatch(x, y, z, threads)) {
+            with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        }
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2344,7 +2499,9 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        if !super::try_thin(this, |t| t.push_dispatch_mesh(x)) {
+            with_state(this, |list, s| s.dispatch_mesh(list, x));
+        }
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2363,7 +2520,9 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        if !super::try_thin(this, |t| t.push_dispatch_mesh(x)) {
+            with_state(this, |list, s| s.dispatch_mesh(list, x));
+        }
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2375,9 +2534,13 @@ mod state {
     ) {
         let _zone = victory_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
-            s.draw_indexed(list, indices, instances, first, base, first_instance)
-        });
+        if !super::try_thin(this, |t| {
+            t.push_draw_indexed(indices, instances, first, base, first_instance)
+        }) {
+            with_state(this, |list, s| {
+                s.draw_indexed(list, indices, instances, first, base, first_instance)
+            });
+        }
     }
 }
 

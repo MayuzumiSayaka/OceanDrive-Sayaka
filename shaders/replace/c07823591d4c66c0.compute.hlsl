@@ -118,6 +118,15 @@ struct SPIRV_Cross_Input
 
 groupshared uint xch[64];
 
+static float od_pack_local_shadow_f01(uint v_bits, uint pair_flag)
+{
+    float s = saturate(asfloat(v_bits));
+    uint u = ((pair_flag & 1u) != 0u)
+        ? (uint(mad(15.0f, s, 0.5f)) * 17u)
+        : uint(mad(255.0f, s, 0.5f));
+    return asfloat(u);
+}
+
 void comp_main()
 {
     uint4 _55 = ud[1u];
@@ -419,7 +428,7 @@ void comp_main()
     uint _1080 = _926 ? _1071 : _78;
     if (_926)
     {
-        heap_RWTexture2D_float4(min(tl_1_288, 999999u))[uint2(_1077, _1055)] = float4(asfloat(_1072), asfloat(_1080), asfloat(_1079), asfloat(_1078));
+        heap_RWTexture2D_float4(min(tl_1_288, 999999u))[uint2(_1077, _1055)] = od_pack_local_shadow_f01(_939, _178).xxxx;
     }
     bool _1103 = !_926;
     float _1104 = asfloat(_857);
@@ -1551,13 +1560,13 @@ void comp_main()
         _5311 = xch[_5307];
     }
     precise float _5349 = asfloat(_5311) + asfloat(_5305);
-    uint _5351 = _4915 ? asuint(_5349) : _4854;
+    uint _5351 = _4915 ? asuint(0.1111111119389534f * _5349) : _4854;
     precise float _5357 = 0.5f + asfloat(_1103 ? (_4852 ? _1077 : (_1103 ? asuint((_4839 || (_4845 == 0.0f)) ? 0.0f : _4846) : _4805)) : _4805);
     uint _5371 = _1103 ? ((_926 ? false : (0.0f == asfloat(_4826))) ? 0u : (_1103 ? uint(asfloat(_1103 ? asuint(_5357) : _5351)) : _5351)) : _5351;
     uint _5379 = ((_1103 ? ((3u < _5371) ? 3u : _5371) : _5351) << 6u) | (_1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, asfloat(_1103 ? asuint(sqrt(asfloat(_5351))) : _5305), 0.5f)) : _5305)) : _5305);
     if (_1103)
     {
-        heap_RWTexture2D_float4(min(tl_1_288, 999999u))[uint2(_1103 ? (_328 | _1079) : _328, _1103 ? (_1078 + _1080) : _5351)] = float4(asfloat(_1103 ? _5379 : _5305), asfloat(_1103 ? _5379 : _1080), asfloat(_1103 ? _5379 : _1079), asfloat(_1103 ? _5379 : _1078));
+        heap_RWTexture2D_float4(min(tl_1_288, 999999u))[uint2(_1103 ? (_328 | _1079) : _328, _1103 ? (_1078 + _1080) : _5351)] = od_pack_local_shadow_f01(_5351, _178).xxxx;
     }
 }
 

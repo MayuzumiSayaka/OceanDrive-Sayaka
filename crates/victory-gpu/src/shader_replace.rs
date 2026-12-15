@@ -699,6 +699,9 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<PathBuf> {
+    if hash.eq_ignore_ascii_case(crate::amdgen::CAR_GLASS_SHADER) && !crate::amdgen::car_glass_allowed_for_host() {
+        return None;
+    }
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,

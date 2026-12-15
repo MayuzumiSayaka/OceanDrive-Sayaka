@@ -1,6 +1,6 @@
 resolution=1080
-dlss=balanced
-framegen=1
+dlss=off
+framegen=0
 display=fullscreen
 vram=auto
 textures=auto

@@ -250,12 +250,14 @@ namespace OceanDrive
 
     class SettingsPage
     {
-        static readonly string[] CategoryTitles = { "Display & Quality", "Upscaling & FG", "Controls & HUD", "System & Advanced" };
+        static readonly string[] CategoryTitles = { "Display & Quality", "Upscaling & FG", "Controls & HUD", "System & Advanced", "Experiments" };
+        static readonly int[] CategoryWidths = { 144, 128, 132, 154, 118 };
         static readonly string[][] CategoryKeys = {
             new string[] { "display", "resolution", "raytracing", "textures", "water", "ambient" },
             new string[] { "dlss", "framegen", "fg_unlocker", "vram" },
             new string[] { "input", "prompts", "perf_overlay", "profile" },
-            new string[] { "priority", "build", "log" }
+            new string[] { "priority", "build", "log" },
+            new string[0]
         };
 
         static readonly Opt[] AdvancedSwitches = new Opt[] {
@@ -293,13 +295,103 @@ namespace OceanDrive
                 "Compiles previously seen DX12 pipeline states ahead of gameplay so streaming new neighborhoods stays smooth.\n\nAllowed values:\n• Default / On (1): Recommended smooth playback.\n• Off (0): Skips pipeline book pre-compilation.")
         };
 
+        static readonly Opt[] ExperimentSwitches = new Opt[] {
+            new Opt("extra:VICTORY_VRS", "Hardware VRS", false, "__default__",
+                new string[] { "__default__", "off", "split-hq", "split-4x2", "split", "hybrid", "adaptive", "adaptive-4x2" },
+                new string[] {
+                    "Default (Off / 1x1)",
+                    "Off (Full 1x1 native)",
+                    "Split HQ (2x1 geom, 2x2 HDR)",
+                    "Split 4x2 (2x2 geom, 4x2 HDR)",
+                    "Split Max (2x2 geom, 4x4 HDR)",
+                    "Hybrid (2x2 + SRI HDR)",
+                    "Adaptive (1x1-2x2 SRI)",
+                    "Adaptive 4x2 (1x1-4x2 SRI)"
+                },
+                "Controls DX12 Hardware Variable Rate Shading (Tier 1 per-draw and Tier 2 16x16 SRI) while keeping HUD, UI, and depth-only passes at crisp 1x1.\n\nAllowed values:\n• Default / Off: Native 1x1 full-rate shading for sharpest image and clean DLSS input.\n• Split HQ / Split 4x2 / Split Max: Lower shading rate on geometry/HDR for extra FPS.\n• Hybrid / Adaptive / Adaptive 4x2: Uses Tier 2 screen-space contrast SRI to keep sharp edges finer."),
+            new Opt("extra:VICTORY_VRS_SCOPE", "VRS pass scope", false, "__default__",
+                new string[] { "__default__", "geom", "world" },
+                new string[] { "Default (Auto by mode)", "Geometry only (geom)", "World + HDR lighting (world)" },
+                "Selects which rendering passes receive hardware VRS when using constant or adaptive modes.\n\nAllowed values:\n• Default (Auto): World for Adaptive/Hybrid, Geometry for constant modes.\n• Geometry only (geom): Restricts VRS to depth-tested geometry passes.\n• World + HDR lighting (world): Extends VRS across HDR lighting and sky passes."),
+            new Opt("extra:VICTORY_HEAP_COALESCE", "Heap write coalescing", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (On)", "On (2 MiB upload slabs)", "Off (Per-write copies)" },
+                "Batches thousands of tiny fed-heap small writes into coalesced 2 MiB upload slabs to reduce CopyBufferRegion overhead and queue bubbles.\n\nAllowed values:\n• Default / On: Coalesces contiguous small writes.\n• Off: Issues individual copy regions per write."),
+            new Opt("extra:VICTORY_SEND_AS_PREPARED", "Send as prepared", false, "__default__",
+                new string[] { "__default__", "1", "0", "report" },
+                new string[] { "Default (On / Live)", "On (Early group submit)", "Off (Single batch)", "Report only (No split)" },
+                "Splits large immediate submissions at dependency-closed list boundaries so the GPU can execute early groups while the CPU prepares later ones.\n\nAllowed values:\n• Default / On: Submits prepared groups early.\n• Off: Submits the entire batch together.\n• Report only: Plans and times splits without changing submission."),
+            new Opt("extra:VICTORY_DIRECT_TABLES", "Direct descriptor tables", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (On)", "On (Direct host tables)", "Off (Staged tables)" },
+                "Binds shader view tables directly against the host heap's persistent SLOT_TABLES word array when no half-view twins or dynamic offsets are needed.\n\nAllowed values:\n• Default / On: Skips extra descriptor table staging.\n• Off: Falls back to per-draw staged descriptor tables."),
+            new Opt("extra:VICTORY_RT_FAST_TRACE", "RT fast-trace BVH", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (On)", "On (Prefer fast trace)", "Off (Title build flags)" },
+                "Overrides top-level and static bottom-level DXR acceleration structures with PREFER_FAST_TRACE for faster ray traversal.\n\nAllowed values:\n• Default / On: Prioritizes ray-tracing traversal speed.\n• Off: Uses the title's original BVH build flags."),
+            new Opt("extra:VICTORY_DLSS_PRESET", "DLSS model preset", false, "__default__",
+                new string[] { "__default__", "K", "L", "M", "J", "E", "C" },
+                new string[] {
+                    "Default (Auto: K/M/L)",
+                    "Preset K (Transformer v1)",
+                    "Preset L (Transformer UltraPerf)",
+                    "Preset M (Transformer v2)",
+                    "Preset J (Transformer)",
+                    "Preset E (CNN sharp)",
+                    "Preset C (CNN low ghosting)"
+                },
+                "Selects the NVIDIA Streamline DLSS Super Resolution model preset.\n\nAllowed values:\n• Default (Auto): Official NVIDIA DLSS 4.5 recommendations (K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance).\n• Preset K / L / M / J: Override all modes to a specific Transformer preset.\n• Presets E / C: Classic lightweight CNN presets."),
+            new Opt("extra:VICTORY_DLSS_REACTIVE", "DLSS reactive mask", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (Off)", "On (Feed bias mask)", "Off (Ignore mask)" },
+                "Optionally passes the title's FidelityFX reactive mask into DLSS.Input.Bias.Current.Color.Mask. Off by default because FSR's mask encoding can produce dark tiles under DLSS Transformer presets.\n\nAllowed values:\n• Default / Off: Leaves bias mask unbound for clean Transformer shading.\n• On: Experimental opt-in for particles/transparency."),
+            new Opt("extra:VICTORY_DLSS_MIP_BIAS", "DLSS texture mip bias", false, "__default__",
+                new string[] { "__default__", "off", "-0.5", "-0.75", "-1.0" },
+                new string[] {
+                    "Default (Auto by scale)",
+                    "Off (Console mip bias)",
+                    "Fixed -0.5 (Subtle crispness)",
+                    "Fixed -0.75 (Balanced sharpness)",
+                    "Fixed -1.0 (Max texture detail)"
+                },
+                "Applies negative MipLODBias (log2(render/output), clamped to [-1.0, 0.0]) strictly to wrapping mipmapped world material samplers when DLSS scales below native, without increasing anisotropy cost or biasing CLAMP/shadow/GI samplers.\n\nAllowed values:\n• Default (Auto): Computes safe negative bias per DLSS scale while respecting existing negative biases.\n• Off: Keeps the title's original mip bias.\n• Fixed: Forces a constant negative mip bias."),
+            new Opt("extra:VICTORY_DLSS_AUTO_EXPOSURE", "DLSS auto exposure", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (Title/Auto)", "On (Force DLSS auto)", "Off (Prefer title texture)" },
+                "Controls whether DLSS computes scene exposure internally from color or reads the title's ExposureTexture.\n\nAllowed values:\n• Default (Title/Auto): Uses title auto-exposure flag or fallback if texture missing.\n• On: Forces DLSS internal auto-exposure.\n• Off: Prefers the title's exposure texture."),
+            new Opt("extra:VICTORY_AUDIO_MMCSS", "Pro Audio priority", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (On / MMCSS)", "On (Pro Audio MMCSS)", "Off (Normal priority)" },
+                "Boosts the audio mixer, XMA decoder workers, and Opus/DSP paths using Windows MMCSS \"Pro Audio\" priority to prevent audio crackles or dropouts under heavy CPU/GPU load.\n\nAllowed values:\n• Default / On: Real-time Pro Audio scheduling.\n• Off: Standard OS thread scheduling."),
+            new Opt("extra:VICTORY_ALIAS_SHARE", "Alias pool sharing", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (Auto by VRAM)", "On (Share alias heaps)", "Off (Dedicated host copies)" },
+                "Controls whether host copies of the title's aliased memory pool share underlying D3D12 heaps.\n\nAllowed values:\n• Default (Auto): Shares automatically under 10 GB VRAM budget.\n• On: Always share alias heaps to save VRAM.\n• Off: Keep dedicated host copies for isolation."),
+            new Opt("extra:VICTORY_OPT_RELEASE_HELD", "Async resource reaper", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (Off)", "On (Background free)", "Off (Immediate free)" },
+                "Offloads D3D12 resource ComPtr release onto a background reaper thread once GPU fences retire.\n\nAllowed values:\n• Default / Off: Frees retired resources inline.\n• On: Releases held resources asynchronously to avoid CPU spikes."),
+            new Opt("extra:VICTORY_VIEW_STRIPES", "Striped view locks", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (Off)", "On (64-way striped locks)", "Off (Single mutex)" },
+                "Replaces the descriptor registry's single global key mutex with 64 cache-line-aligned striped locks.\n\nAllowed values:\n• Default / Off: Uses a single mutex.\n• On: Reduces cross-thread lock contention during descriptor updates."),
+            new Opt("extra:VICTORY_OPT_VIEW_MIRROR", "View stride mirror", false, "__default__",
+                new string[] { "__default__", "1", "0" },
+                new string[] { "Default (Off)", "On (Skip redundant writes)", "Off (Direct writes)" },
+                "Mirrors descriptor stride and buffer flags in host memory to skip redundant write-combined GPU writes when values have not changed.\n\nAllowed values:\n• Default / Off: Writes descriptor words directly.\n• On: Deduplicates unchanged WC writes."),
+            new Opt("extra:VICTORY_PREWARM_MODE", "Pipeline prewarm mode", false, "__default__",
+                new string[] { "__default__", "full", "lazy" },
+                new string[] { "Default (Full prewarm)", "Full (Precompile known)", "Lazy (Compile on first use)" },
+                "Controls whether recorded DX12 pipelines are compiled during startup prewarm or on demand when first drawn.\n\nAllowed values:\n• Default / Full: Precompiles known pipelines upfront.\n• Lazy: Skips startup prewarm for instant launch (stutters on first encounter).")
+        };
+
         readonly Store store;
         readonly Card card;
         readonly Opt[] allOptions;
         readonly Dictionary<string, Opt> byKey = new Dictionary<string, Opt>();
         readonly Dictionary<string, SettingRow> rows = new Dictionary<string, SettingRow>();
         readonly List<NavButton> tabs = new List<NavButton>();
-        readonly Panel[] categoryContainers = new Panel[4];
+        readonly Panel[] categoryContainers = new Panel[CategoryTitles.Length];
 
         // Right-side inspector card controls
         readonly Label inspectCategory;
@@ -329,28 +421,30 @@ namespace OceanDrive
             this.allOptions = Settings.Options(card);
             foreach (Opt o in allOptions) byKey[o.Key] = o;
             foreach (Opt adv in AdvancedSwitches) byKey[adv.Key] = adv;
+            foreach (Opt exp in ExperimentSwitches) byKey[exp.Key] = exp;
 
             // ---- Top Category Bar ----
             int tx = 0;
             for (int i = 0; i < CategoryTitles.Length; i++)
             {
                 int idx = i;
+                int w = CategoryWidths[i];
                 NavButton tab = new NavButton
                 {
                     Text = CategoryTitles[i],
                     Location = new Point(tx, 2),
-                    Size = new Size(162, 36),
+                    Size = new Size(w, 36),
                     AccessibleName = CategoryTitles[i]
                 };
                 tab.Click += delegate { SelectCategory(idx); };
                 tabs.Add(tab);
                 page.Controls.Add(tab);
-                tx += 168;
+                tx += w + 5;
             }
 
             Button recommend = Theme.Button("Recommended settings", false);
-            recommend.Location = new Point(686, 3);
-            recommend.Size = new Size(194, 34);
+            recommend.Location = new Point(706, 3);
+            recommend.Size = new Size(174, 34);
             recommend.Click += delegate
             {
                 EventHandler h = RecommendRequested;
@@ -425,6 +519,44 @@ namespace OceanDrive
                         advRow.Inspected += delegate(object sender, EventArgs args) { Inspect(((SettingRow)sender).Option); };
                         rows[adv.Key] = advRow;
                         catPanel.Controls.Add(advRow);
+                        ry += 62;
+                    }
+                }
+
+                if (c == 4)
+                {
+                    Label expLabel = Theme.Label("EXPERIMENTAL GPU & RUNTIME FEATURES", Theme.Kicker, Theme.Gold);
+                    expLabel.Location = new Point(4, ry + 6);
+                    catPanel.Controls.Add(expLabel);
+
+                    Label expSub = Theme.Label("Toggle experimental renderer features without rebuilding shaders.", Theme.Small, Theme.Dim);
+                    expSub.Location = new Point(4, ry + 26);
+                    catPanel.Controls.Add(expSub);
+
+                    Button resetExp = Theme.Button("Reset experiments", false);
+                    resetExp.Location = new Point(358, ry + 4);
+                    resetExp.Size = new Size(134, 26);
+                    resetExp.Click += delegate { ResetExperiments(); };
+                    catPanel.Controls.Add(resetExp);
+
+                    Panel expRule = new Panel
+                    {
+                        BackColor = Theme.Border,
+                        Location = new Point(4, ry + 48),
+                        Size = new Size(488, 1)
+                    };
+                    catPanel.Controls.Add(expRule);
+
+                    ry += 60;
+                    foreach (Opt exp in ExperimentSwitches)
+                    {
+                        SettingRow expRow = new SettingRow(exp);
+                        expRow.Location = new Point(4, ry);
+                        expRow.Size = new Size(488, 54);
+                        expRow.SelectionChanged += delegate(object sender, EventArgs args) { OnPick((SettingRow)sender); };
+                        expRow.Inspected += delegate(object sender, EventArgs args) { Inspect(((SettingRow)sender).Option); };
+                        rows[exp.Key] = expRow;
+                        catPanel.Controls.Add(expRow);
                         ry += 62;
                     }
                 }
@@ -546,10 +678,28 @@ namespace OceanDrive
             SelectCategory(0);
         }
 
+        static Opt[] AllExtraSwitches()
+        {
+            Opt[] all = new Opt[AdvancedSwitches.Length + ExperimentSwitches.Length];
+            AdvancedSwitches.CopyTo(all, 0);
+            ExperimentSwitches.CopyTo(all, AdvancedSwitches.Length);
+            return all;
+        }
+
+        static int FindValueIndex(string[] values, string val)
+        {
+            if (val == null) return -1;
+            for (int i = 0; i < values.Length; i++)
+                if (string.Equals(values[i], val, StringComparison.OrdinalIgnoreCase))
+                    return i;
+            return -1;
+        }
+
         public void SaveExtra()
         {
+            Opt[] extraSwitches = AllExtraSwitches();
             Dictionary<string, Opt> managed = new Dictionary<string, Opt>(StringComparer.OrdinalIgnoreCase);
-            foreach (Opt adv in AdvancedSwitches) managed[adv.Key.Substring(6)] = adv;
+            foreach (Opt sw in extraSwitches) managed[sw.Key.Substring(6)] = sw;
 
             List<string> lines = new List<string>();
             foreach (string raw in store.Get("extra", "").Split('\n'))
@@ -567,13 +717,13 @@ namespace OceanDrive
                 lines.Add(trimmed);
             }
 
-            foreach (Opt adv in AdvancedSwitches)
+            foreach (Opt sw in extraSwitches)
             {
                 SettingRow row;
-                if (!rows.TryGetValue(adv.Key, out row)) continue;
-                string val = adv.Values[row.SelectedIndex];
+                if (!rows.TryGetValue(sw.Key, out row)) continue;
+                string val = sw.Values[row.SelectedIndex];
                 if (val == "__default__") continue;
-                lines.Add(adv.Key.Substring(6) + "=" + val);
+                lines.Add(sw.Key.Substring(6) + "=" + val);
             }
 
             store.Set("extra", string.Join("\n", lines.ToArray()));
@@ -591,6 +741,21 @@ namespace OceanDrive
             filling = false;
             SaveExtra();
             if (byKey.ContainsKey(inspectedKey)) Inspect(byKey[inspectedKey]);
+            if (Changed != null) Changed(null);
+        }
+
+        void ResetExperiments()
+        {
+            filling = true;
+            foreach (Opt exp in ExperimentSwitches)
+            {
+                SettingRow row;
+                if (rows.TryGetValue(exp.Key, out row)) row.SelectedIndex = 0;
+            }
+            filling = false;
+            SaveExtra();
+            if (byKey.ContainsKey(inspectedKey)) Inspect(byKey[inspectedKey]);
+            if (Changed != null) Changed(null);
         }
 
         public void Fill()
@@ -613,15 +778,15 @@ namespace OceanDrive
                 string name = line.Substring(0, eq).Trim();
                 extraMap[name] = line.Substring(eq + 1).Trim();
             }
-            foreach (Opt adv in AdvancedSwitches)
+            foreach (Opt sw in AllExtraSwitches())
             {
                 SettingRow row;
-                if (!rows.TryGetValue(adv.Key, out row)) continue;
-                string envName = adv.Key.Substring(6);
+                if (!rows.TryGetValue(sw.Key, out row)) continue;
+                string envName = sw.Key.Substring(6);
                 string val;
                 if (!extraMap.TryGetValue(envName, out val) && envName.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase))
                     extraMap.TryGetValue(envName.Substring(8), out val);
-                int at = val != null ? Array.IndexOf(adv.Values, val) : -1;
+                int at = FindValueIndex(sw.Values, val);
                 row.SelectedIndex = at < 0 ? 0 : at;
             }
 
@@ -648,6 +813,8 @@ namespace OceanDrive
             string[] keys = CategoryKeys[index];
             if (keys.Length > 0 && byKey.ContainsKey(keys[0]))
                 Inspect(byKey[keys[0]]);
+            else if (index == 4 && ExperimentSwitches.Length > 0)
+                Inspect(ExperimentSwitches[0]);
         }
 
         void Inspect(Opt o)
@@ -688,8 +855,15 @@ namespace OceanDrive
                 if (Changed != null) Changed(o);
                 return;
             }
-            store.Set(o.Key, o.Values[row.SelectedIndex]);
-            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
+            string nextValue = o.Values[row.SelectedIndex];
+            if (Settings.ShouldWarnEnablingDlss(store, card, o.Key, nextValue) && !Settings.ConfirmEnableDlss(row.FindForm()))
+            {
+                Fill();
+                Inspect(o);
+                return;
+            }
+            store.Set(o.Key, nextValue);
+            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "off");
             if (o.Key == "framegen" && (fgNow == "1" || fgNow == "3" || fgNow == "4") && dlssNow == "off" && Settings.DlssUsable(store, card))
                 store.Set("dlss", "balanced");
             if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa"))

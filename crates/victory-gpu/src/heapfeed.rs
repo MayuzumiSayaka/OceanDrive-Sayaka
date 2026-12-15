@@ -183,20 +183,24 @@ pub struct Region {
     pub to: usize,
 }
 
-/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
-/// buffer.
-struct Queued {
+/// An upload slab backing one or more [`Queued`] copies.
+struct UploadSlab {
     buffer: ID3D12Resource,
-    offset: u64,
     arena: Option<usize>,
+    /// Number of staging cuts held by this slab.
+    pieces: u32,
+}
+
+/// A copy queued: `len` bytes from `offset` of upload slab `slabs[slab]`, to
+/// offset `at` of the card buffer.
+struct Queued {
+    slab: usize,
+    offset: u64,
     /// Mapped address at the start of this piece, writable under the feed
     /// lock only while the copy is still queued.
     data: usize,
     at: u64,
     len: u64,
-    /// Number of staging cuts this copy holds.
-    pieces: u32,
     /// Mapped bytes available through the end of the last cut's padding.
     room: u64,
 }
@@ -231,8 +235,29 @@ const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum length of a single coalesced upload span (caps both `block_buf` and
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
+/// Maximum upload bytes packed into one [`Staging::cut_from`] slab during
+/// [`Feed::flush_pending`] (stays well under `Staging::ARENA_PIECE_MOST` 4 MiB).
+const FLUSH_SLAB_CAP: u64 = 2 << 20;
 /// Maximum total gap bytes bridged across one flush batch.
 const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
+
+/// Plans the next contiguous range of `blocks[start..]` that fits inside
+/// `cap` bytes when each block's upload offset is aligned up to 16 bytes.
+/// Returns `(end_idx, total_slab_bytes)`. Always advances by at least 1 block.
+fn next_flush_slab(blocks: &[CoalescedBlock], start: usize, cap: u64) -> (usize, u64) {
+    let mut end = start;
+    let mut total = 0u64;
+    while end < blocks.len() {
+        let len = blocks[end].end - blocks[end].start;
+        let aligned = len.max(1).next_multiple_of(16);
+        if end > start && total.saturating_add(aligned) > cap {
+            break;
+        }
+        total = total.saturating_add(aligned);
+        end += 1;
+    }
+    (end, total)
+}
 
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -498,6 +523,7 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first: usize, start: u6
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    slabs: Vec<UploadSlab>,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
@@ -524,6 +550,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    slabs: Vec::new(),
     queued: Vec::new(),
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
@@ -694,14 +721,15 @@ impl Feed {
             MAX_BRIDGED_GAP_BYTES,
             &mut blocks,
         );
-        for block in &blocks {
-            let block_len = (block.end - block.start) as usize;
-            let piece = match self.staging.cut_from(block_len as u64, made) {
+        let mut b_idx = 0;
+        while b_idx < blocks.len() {
+            let (chunk_end, slab_bytes) = next_flush_slab(&blocks, b_idx, FLUSH_SLAB_CAP);
+            let piece = match self.staging.cut_from(slab_bytes, made) {
                 Ok(p) => p,
                 Err(want) => {
                     // Keep remaining un-flushed writes in `pending_small` so
                     // retrying after `want.make()` emits them in exact order.
-                    retain_unflushed_writes(&mut writes, block.first, block.start);
+                    retain_unflushed_writes(&mut writes, blocks[b_idx].first, blocks[b_idx].start);
                     compact_pending_writes(&mut writes, &mut self.scratch);
                     self.pending_small = writes;
                     self.recompute_pending_bounds();
@@ -710,40 +738,67 @@ impl Feed {
                     return Err(want);
                 }
             };
-            let data = piece.data;
-            let group = &mut writes[block.first..block.first + block.count];
-            if !block.has_overlap {
-                // Non-overlapping writes are already sorted by `w.at`: stream
-                // strictly sequentially into write-combined upload memory.
-                let mut cursor = block.start;
-                for w in group.iter() {
-                    if w.at > cursor {
-                        let gap_len = (w.at - cursor) as usize;
-                        let dst_off = (cursor - block.start) as usize;
+            let slab_idx = self.slabs.len();
+            let was_empty = self.queued.is_empty();
+            let piece_base_off = piece.offset;
+            let piece_data = piece.data;
+            self.slabs.push(UploadSlab { buffer: piece.buffer, arena: piece.arena, pieces: 1 });
+            let mut in_slab_off = 0u64;
+            for block in &blocks[b_idx..chunk_end] {
+                let block_len = (block.end - block.start) as usize;
+                let aligned = (block_len as u64).max(1).next_multiple_of(16);
+                // SAFETY: `piece_data` maps `slab_bytes` bytes and `in_slab_off + block_len <= slab_bytes`.
+                let data = unsafe { piece_data.add(in_slab_off as usize) };
+                let group = &mut writes[block.first..block.first + block.count];
+                if !block.has_overlap {
+                    // Non-overlapping writes are already sorted by `w.at`: stream
+                    // strictly sequentially into write-combined upload memory.
+                    let mut cursor = block.start;
+                    for w in group.iter() {
+                        if w.at > cursor {
+                            let gap_len = (w.at - cursor) as usize;
+                            let dst_off = (cursor - block.start) as usize;
+                            // SAFETY: `data` is mapped upload memory of `block_len` bytes,
+                            // written sequentially left-to-right.
+                            take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                        }
+                        let dst_off = (w.at - block.start) as usize;
+                        let len = w.len as usize;
                         // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                         // written sequentially left-to-right.
-                        take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                self.scratch.as_ptr().add(w.scratch_off as usize),
+                                data.add(dst_off),
+                                len,
+                            );
+                        }
+                        cursor = w.at + u64::from(w.len);
                     }
-                    let dst_off = (w.at - block.start) as usize;
-                    let len = w.len as usize;
+                } else {
+                    assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
+                        take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
+                    });
                     // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                    // written sequentially left-to-right.
+                    // written sequentially in one burst.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                        std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
                     }
-                    cursor = w.at + u64::from(w.len);
                 }
-            } else {
-                assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
-                    take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
+                self.queued.push(Queued {
+                    slab: slab_idx,
+                    offset: piece_base_off + in_slab_off,
+                    data: data as usize,
+                    at: block.start,
+                    len: block_len as u64,
+                    room: aligned,
                 });
-                // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                // written sequentially in one burst.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
-                }
+                in_slab_off += aligned;
             }
-            self.push_queued(piece, block.start, block_len as u64);
+            if was_empty {
+                QUEUED.store(true, Ordering::Release);
+            }
+            b_idx = chunk_end;
         }
         writes.clear();
         if writes.capacity() > 65536 {
@@ -773,18 +828,22 @@ impl Feed {
     fn push_queued(&mut self, piece: Piece, at: u64, len: u64) {
         let Piece { buffer, offset, data, arena } = piece;
         let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
-        if let Some(prev) = self.queued.last_mut()
-            && prev.buffer == buffer
-            && let Some(merged_len) =
-                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
-        {
-            prev.room = prev.len + room;
-            prev.len = merged_len;
-            prev.pieces += 1;
-            return;
+        if let Some(prev) = self.queued.last_mut() {
+            let slab = &mut self.slabs[prev.slab];
+            if slab.buffer == buffer
+                && let Some(merged_len) =
+                    can_coalesce_span(slab.arena, prev.offset, prev.at, prev.len, slab.pieces, arena, offset, at, len)
+            {
+                prev.room = prev.len + room;
+                prev.len = merged_len;
+                slab.pieces += 1;
+                return;
+            }
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
+        let slab = self.slabs.len();
+        self.slabs.push(UploadSlab { buffer, arena, pieces: 1 });
+        self.queued.push(Queued { slab, offset, data: data as usize, at, len, room });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -799,6 +858,40 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
+        let direct = self
+            .heap
+            .as_ref()
+            .and_then(|h| h.shadow.direct_region().cloned());
+        let rel_from = (from - start) as u64;
+        if let Some(ref d) = direct {
+            let finished = crate::host::finished();
+            let direct_ok = {
+                #[cfg(feature = "diagnostics")]
+                {
+                    let model = &mut self.model;
+                    d.try_write_with(rel_from, byte_len as u64, finished, |dst| {
+                        if let Some(model) = model {
+                            let beside = &mut model[from - start..to - start];
+                            take(from, beside.as_mut_ptr(), byte_len);
+                            dst.copy_from_slice(beside);
+                        } else {
+                            take(from, dst.as_mut_ptr(), byte_len);
+                        }
+                        true
+                    })
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    d.try_write_with(rel_from, byte_len as u64, finished, |dst| {
+                        take(from, dst.as_mut_ptr(), byte_len);
+                        true
+                    })
+                }
+            };
+            if direct_ok {
+                return Ok(());
+            }
+        }
         if coalesce_on() && byte_len <= SMALL_MAX {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
@@ -811,7 +904,10 @@ impl Feed {
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
             }
-            let at = (from - start) as u64;
+            if let Some(ref d) = direct {
+                d.gate.mark_staged_queued(rel_from, byte_len as u64);
+            }
+            let at = rel_from;
             self.pending_min_at = self.pending_min_at.min(at);
             self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
             self.pending_small.push(SmallWrite {
@@ -856,6 +952,9 @@ impl Feed {
             self.push_queued(piece, at, len);
             data
         };
+        if let Some(ref d) = direct {
+            d.gate.mark_staged_queued(rel_from, len);
+        }
         // With the check: take into the model first, then upload memory.
         // A queued snapshot remains private until send takes the feed lock.
         #[cfg(feature = "diagnostics")]
@@ -2160,7 +2259,7 @@ const LIE_CLOSE: u64 = 4096;
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
+fn lie(queued: &[Queued], slabs: &[UploadSlab]) {
     let mut order: Vec<&Queued> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
     let mut counts = [0u64; 10];
@@ -2174,7 +2273,9 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(
+                        slabs[q.slab].buffer == slabs[r.slab].buffer && q.offset == r.offset + r.len,
+                    );
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -2237,9 +2338,10 @@ fn take_queued_pieces<T>(
 /// remain alive until that submission finishes on its own queue.
 pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     thread_local! {
-        static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
+        static SPARE: std::cell::RefCell<(Vec<Queued>, Vec<UploadSlab>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
-    let mut queued = SPARE.take();
+    let (mut queued, mut slabs) = SPARE.take();
     let mut made = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
@@ -2262,40 +2364,70 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     };
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
-    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-    let buffer = (!queued.is_empty()).then(|| {
-        guard.heap.as_ref().expect("queued copies have a fed heap").shadow.buffer.clone()
-    });
+    std::mem::swap(&mut slabs, &mut guard.slabs);
+    take_queued_pieces(&slabs, |s| (s.arena, s.pieces), |arena| guard.staging.taken(arena, number));
+    let (buffer, direct) = if !queued.is_empty() {
+        let h = guard.heap.as_ref().expect("queued copies have a fed heap");
+        (Some(h.shadow.buffer.clone()), h.shadow.direct_region().cloned())
+    } else {
+        (None, None)
+    };
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
     drop(made);
     let Some(buffer) = buffer else {
-        SPARE.set(queued);
+        queued.clear();
+        slabs.clear();
+        SPARE.set((queued, slabs));
         return;
     };
+    if let Some(ref d) = direct {
+        for q in &queued {
+            d.gate.mark_staged_sent(q.at, q.len, number);
+        }
+    }
     if crate::cardzones::times() {
-        lie(&queued);
+        lie(&queued, &slabs);
     }
     let copies: Vec<_> = queued
         .iter()
         .map(|q| CopyUp {
             class: CopyClass::Heap,
             to: &buffer,
-            from: &q.buffer,
+            from: &slabs[q.slab].buffer,
             offset: q.offset,
             at: q.at,
             len: q.len,
         })
         .collect();
     send(&copies);
+    queued.clear();
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued.drain(..) {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+    for s in slabs.drain(..) {
+        if s.arena.is_none() {
+            crate::host::retire(s.buffer);
         }
     }
-    SPARE.set(queued);
+    SPARE.set((queued, slabs));
+}
+
+static DIRECT_FED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn note_direct_fed() {
+    DIRECT_FED.store(true, Ordering::Release);
+}
+
+pub(crate) fn on_submit(number: u64) {
+    if !DIRECT_FED.load(Ordering::Acquire) {
+        return;
+    }
+    let guard = feed();
+    if let Some(ref h) = guard.heap
+        && let Some(d) = h.shadow.direct_region()
+    {
+        d.gate.on_submit(number);
+    }
 }
 
 #[cfg(test)]
@@ -2921,6 +3053,22 @@ mod tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+    }
+
+    #[test]
+    fn flush_slab_packing_aligns_offsets_to_16_and_respects_cap() {
+        let blocks = vec![
+            CoalescedBlock { start: 0, end: 13, first: 0, count: 1, has_overlap: false },     // 16 aligned
+            CoalescedBlock { start: 100, end: 204, first: 1, count: 1, has_overlap: false },  // 104 -> 112 aligned
+            CoalescedBlock { start: 400, end: 900, first: 2, count: 1, has_overlap: false },  // 500 -> 512 aligned
+            CoalescedBlock { start: 1000, end: 1064, first: 3, count: 1, has_overlap: false }, // 64 aligned
+        ];
+        // Under large cap, all 4 fit into 1 slab with exact 16-byte aligned sum = 704.
+        assert_eq!(next_flush_slab(&blocks, 0, FLUSH_SLAB_CAP), (4, 704));
+        // Under tight 128-byte cap, first 2 (16 + 112 = 128) fit into slab 0; 512 exceeds 128 so 3rd makes a single-block slab, 4th follows.
+        assert_eq!(next_flush_slab(&blocks, 0, 128), (2, 128));
+        assert_eq!(next_flush_slab(&blocks, 2, 128), (3, 512));
+        assert_eq!(next_flush_slab(&blocks, 3, 128), (4, 64));
     }
 
     #[test]

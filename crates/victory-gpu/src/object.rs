@@ -400,4 +400,3 @@ pub(crate) unsafe fn add_ref_alive(this: This) -> bool {
         .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n > 0).then(|| n + 1))
         .is_ok()
 }
-

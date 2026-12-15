@@ -205,10 +205,8 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
 extern "system" fn flipping() -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
-    // The tick's frame is built: its number goes to the render thread, and its
-    // consumed mouse pose is snapshotted for Reflex 2 Frame Warp.
+    // The tick's frame is built: its number goes to the render thread.
     victory_hle::reflex::frame_built();
-    victory_hle::mouselook::frame_built();
     if !heapfeed::on() {
         return original();
     }

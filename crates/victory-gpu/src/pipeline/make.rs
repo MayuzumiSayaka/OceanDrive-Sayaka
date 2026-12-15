@@ -34,8 +34,6 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[path = "adaptive.rs"]
-pub(crate) mod adaptive;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -54,8 +52,6 @@ pub(crate) struct Pending {
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
-    // Startup selection: 2 previously used, 1 depth-only, 0 ordinary.
-    preload: AtomicU8,
     warmed: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
@@ -83,7 +79,6 @@ impl Pending {
             reloaded: AtomicPtr::new(std::ptr::null_mut()),
             key,
             asked: AtomicU64::new(u64::MAX),
-            preload: AtomicU8::new(0),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -103,7 +98,6 @@ impl Pending {
             reloaded: AtomicPtr::new(std::ptr::null_mut()),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
-            preload: AtomicU8::new(0),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -155,8 +149,7 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let preload = warming && adaptive::retain(self);
-        let (mut made, passed) = super::blobs::unless_on_disk(warming && !preload, host);
+        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,7 +169,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || preload || {
+        let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -240,12 +233,35 @@ impl Pending {
             .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
     }
 
+    /// Whether this pipeline drives visibility/culling/depth-pyramid passes that must
+    /// compile synchronously (`VICTORY_CULL_SYNC`) rather than dropping draws/dispatches.
+    fn is_culling_critical(&self) -> bool {
+        if self.computes()
+            || self.shaders.iter().any(|s| crate::indirect::is_cull_program(&s.hash))
+        {
+            return true;
+        }
+        if let Some(g) = self.graphics_state() {
+            if g.is_depth_only_or_zero_color_write() {
+                return true;
+            }
+            let has_pixel = self.shaders.iter().any(|s| s.stage == "pixel");
+            if !has_pixel && g.writes_depth() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// A geometry-like pipeline that draws against depth (not a compute
     /// stage, not a lasting pass): compiled asynchronously in the background
     /// instead of stalling the draw thread. Non-depth passes (post-process,
     /// color grading, sky/lighting) wait synchronously so their targets are
     /// never left unrendered.
     fn is_async_geometry(&self) -> bool {
+        if cull_sync_enabled() && self.is_culling_critical() {
+            return false;
+        }
         !self.lasting()
             && self.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry)
     }
@@ -381,53 +397,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && let Some(base) = &p.base
     {
-        // Record first request, not pipeline creation: the title creates variants it never dispatches.
-        if let [cs] = p.shaders.as_slice() && cs.stage == "compute" {
-            let pass = match cs.hash.as_str() {
-                "0f0b95cf52ddeb26" => Some("ResetShadowMaskScreenBounds"),
-                "3cfb50ada169b379" => Some("ComputeShadowMaskVTableOffsets"),
-                "e22a5d3d6857a2f5" => Some("ClearShadowMask"),
-                "bc76c37f9fa3672b" => Some("GenerateShadowMasks"),
-                "12b0005a30bc18a9" => Some("GenerateShadowMasks_Raytraced"),
-                "208e39fafbdf639d" => Some("GenerateShadowMasks_Checkerboard"),
-                "b53dd5baea7ac7da" => Some("GenerateShadowMasks_RaytracedCheckerboard"),
-                "0a5ecfee6b79e13b" => Some("GenerateShadowMasks_HairOnly"),
-                "5cf00dc39042edaf" => Some("GenerateShadowMasks_Checkerboard_NoHair"),
-                "2889c21328c69e58" => Some("GenerateShadowMasks_SampleHairScreenSpace"),
-                "47608b6c13152cd1" => Some("GenerateShadowMasksCheckerboard_SampleHairScreenSpace"),
-                "495c6013589afd60" => Some("SetShadowMaskIndirectArgs"),
-                "888af37a584acf98" => Some("GenerateShadowMasksHairOnly_SampleHairScreenSpace"),
-                "a7ea75e2653e54d1" => Some("DenoiseShadowMaskLDS"),
-                "04e36794ef6fdf63" => Some("DenoiseShadowMask"),
-                "0ea6fac38d096770" => Some("DenoiseShadowMaskLDSPacked"),
-                "b1eb5db361c10621" => Some("DenoiseShadowMaskPoissonDisc"),
-                "c07823591d4c66c0" => Some("DenoiseShadowMaskPoissonDiscPacked"),
-                "1963cfb471a3cf19" => Some("DenoiseShadowMaskPacked"),
-                "559d9f0184e15fe3" => Some("TraceShadowRays_Checkerboard"),
-                "4e816e1ef600ddcf" => Some("TraceShadowRays_Fullres"),
-                "96ccb14ef981fd85" => Some("TraceShadowRays_Eighth"),
-                "0e64f14fae060d04" => Some("TraceShadowRays_Quarter"),
-                "002e93a6cc2aa355" => Some("TraceShadowRays_Half"),
-                "07c93bfb77fecebb" => Some("TraceShadowRays_Full"),
-                "eb9a057a81d18c42" => Some("TraceShadowRays_ScreenSpaceOnlyFullRes"),
-                "dbdbf36298727135" => Some("TraceShadowRays_FullAdaptive"),
-                "e6ac855a4cddb16d" => Some("TraceShadowRays_ScreenSpaceOnlyCheckerboard"),
-                "307e048e4cdd99d4" => Some("ShadowMaskPrunePrescalarizedLightMask"),
-                _ => None,
-            };
-            if let Some(pass) = pass {
-                tracing::info!(frame, pass, hash = %cs.hash, "Local shadow pass first requested");
-            }
-        }
-        adaptive::note(p);
-        if let Some(base) = &p.base {
-            super::created::note_quad(&base.key);
-        }
+        // The next start makes the variant with its pipeline ([`listed`]).
+        super::created::note_quad(&base.key);
     }
     if p.made.get().is_none() {
-        start(p, REQUESTED);
-        if waits_for_all() {
+        let cull_urgent = cull_sync_enabled() && p.is_culling_critical();
+        start(p, if cull_urgent { URGENT } else { REQUESTED });
+        if cull_urgent {
+            wait_for(p, frame);
+        } else if waits_for_all() {
             if should_wait_sync(p.is_async_geometry(), wait_all_graphics()) {
                 wait_for(p, frame);
             }
@@ -439,6 +419,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+fn cull_sync_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::detile_gpu::parse_opt_out(std::env::var("VICTORY_CULL_SYNC").ok().as_deref());
+        tracing::info!(enabled = on, "pipelines: VICTORY_CULL_SYNC");
+        on
+    })
 }
 
 /// Whether synchronous pipeline waits should block on a draw/dispatch
@@ -598,7 +587,6 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
-    adaptive::wait(waited);
     if waited >= Duration::from_millis(50) {
         let kind = if p.computes() {
             "compute"
@@ -768,9 +756,10 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
+    match p.queue_state.load(Ordering::Relaxed) {
+        URGENT => queue.urgent.push_front(p.clone()),
+        REQUESTED => queue.requested.push_front(p.clone()),
+        _ => {}
     }
 }
 
@@ -796,7 +785,7 @@ fn bump(p: &Arc<Pending>) {
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    if !matches!(state, QUEUED | REQUESTED | URGENT) {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -861,6 +850,11 @@ fn amd_leave_out() -> &'static [String] {
 }
 
 fn amd_left_out(shaders: &[Arc<Shader>]) -> bool {
+    if !crate::amdgen::car_glass_allowed_for_host()
+        && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(crate::amdgen::CAR_GLASS_SHADER))
+    {
+        return true;
+    }
     let list = amd_leave_out();
     !list.is_empty() && shaders.iter().any(|s| list.iter().any(|h| s.hash.eq_ignore_ascii_case(h)))
 }
@@ -1330,11 +1324,9 @@ fn listed() {
         return;
     }
     HOLD.store(true, Ordering::Relaxed);
-    wake_bulk();
     let spawned = std::thread::Builder::new().name("victory-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let mode = prewarm_mode();
-        let previous = adaptive::previous();
         let list = super::created::list();
         let containers = super::created::containers();
         let with_variant = super::created::quads();
@@ -1362,16 +1354,10 @@ fn listed() {
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
-            let tier = if previous.contains(p.key()) { 2 } else if p.graphics_state().is_some_and(GraphicsState::depth_only) { 1 } else { 0 };
-            p.preload.store(tier, Ordering::Relaxed);
             queue(&p);
             queued += 1;
             if variant {
-                let quad = shared(Pending::quad_of(&p));
-                if previous.contains(quad.key()) {
-                    quad.preload.store(2, Ordering::Relaxed);
-                }
-                queue(&quad);
+                queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
         }
@@ -1436,7 +1422,6 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    wake_bulk();
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1592,7 +1577,9 @@ const NOT_QUEUED: u8 = 0;
 const QUEUED: u8 = 1;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
 const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+/// Culling / depth-pyramid critical pipeline: preempts even `REQUESTED`.
+const URGENT: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How far into the graphics lane [`Queue::pop`] looks for a pipeline
 /// whose new shaders no other worker is compiling: a material's variants
@@ -1603,6 +1590,7 @@ const GRAPHICS_SCAN: usize = 256;
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    urgent: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -1616,6 +1604,7 @@ impl Queue {
         Self {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            urgent: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -1634,7 +1623,9 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED {
+        if priority == URGENT {
+            self.urgent.push_back(p.clone());
+        } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
@@ -1645,10 +1636,15 @@ impl Queue {
     /// The next pipeline for worker `worker` to make under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
         self.done(worker);
-        // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        let p = requested.or_else(|| self.pop_graphics())?;
+        // Urgent culling/depth pipelines preempt everything; requested ones preempt background prewarm.
+        let urgent = std::iter::from_fn(|| self.urgent.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == URGENT);
+        let p = urgent
+            .or_else(|| {
+                std::iter::from_fn(|| self.requested.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+            })
+            .or_else(|| self.pop_graphics())?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -1691,7 +1687,7 @@ static AVAILABLE: Condvar = Condvar::new();
 fn start(p: &Arc<Pending>, priority: u8) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    if priority < REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
     if !workers() {
@@ -1709,20 +1705,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn wake_bulk() {
-    let _guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    AVAILABLE.notify_all();
-}
-
 fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let limit = adaptive::capacity(!queue.requested.is_empty());
-        if BUSY.load(Ordering::Relaxed) < limit as u64 && let Some(p) = queue.pop(worker) {
-            BUSY.fetch_add(1, Ordering::Relaxed);
+        if let Some(p) = queue.pop(worker) {
             return p;
         }
-        queue.done(worker);
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -1766,6 +1754,7 @@ fn workers() -> bool {
                         let asked = Instant::now();
                         let p = next(i);
                         let began = Instant::now();
+                        BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
@@ -1919,5 +1908,47 @@ not-a-hash
         assert_eq!(keys.len(), 1);
         assert!(shaders.contains("abcdef0123456789"));
         assert_eq!(shaders.len(), 1);
+    }
+
+    #[test]
+    fn urgent_lane_preempts_requested_and_queued_and_promotes_existing() {
+        use super::URGENT;
+        let q = Arc::new(Pending::new(vec![shader("mesh", "q_bg"), shader("pixel", "p_bg")], None));
+        let r = Arc::new(Pending::new(vec![shader("mesh", "r_req"), shader("pixel", "p_req")], None));
+        let u = Arc::new(Pending::new(vec![shader("compute", "3b471c122be79b3e")], None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&q, QUEUED), Some(true));
+        assert_eq!(queue.push(&r, REQUESTED), Some(true));
+        // Promoting `r` from REQUESTED -> URGENT succeeds cleanly without duplicating execution.
+        assert_eq!(queue.push(&r, URGENT), Some(false));
+        assert_eq!(queue.push(&u, URGENT), Some(true));
+        assert_eq!(took(&mut queue, 0), "r_req+p_req");
+        assert_eq!(took(&mut queue, 1), "3b471c122be79b3e");
+        // The stale REQUESTED entry for `r` is skipped cleanly.
+        assert_eq!(took(&mut queue, 2), "q_bg+p_bg");
+        assert!(queue.pop(0).is_none());
+    }
+
+    #[test]
+    fn culling_critical_detects_compute_cull_hashes_and_depth_only_passes() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
+        let compute = Pending::new(vec![shader("compute", "any_cs")], None);
+        assert!(compute.is_culling_critical());
+
+        let meshlet_cull = Pending::new(vec![shader("compute", "3b471c122be79b3e")], None);
+        assert!(meshlet_cull.is_culling_critical());
+
+        let depth_only = super::GraphicsState::test_depth_state(DXGI_FORMAT_D32_FLOAT, 0, 0);
+        let prepass = Pending::new(vec![shader("mesh", "m_pre")], Some(Box::new(depth_only)));
+        assert!(prepass.is_culling_critical());
+
+        let zero_write = super::GraphicsState::test_depth_state(DXGI_FORMAT_D32_FLOAT, 1, 0);
+        let zero_ps = Pending::new(vec![shader("mesh", "m_z"), shader("pixel", "p_z")], Some(Box::new(zero_write)));
+        assert!(zero_ps.is_culling_critical());
+
+        let color_geo = super::GraphicsState::test_depth_state(DXGI_FORMAT_D32_FLOAT, 1, 0xf);
+        let geo = Pending::new(vec![shader("mesh", "m_geo"), shader("pixel", "p_geo")], Some(Box::new(color_geo)));
+        assert!(!geo.is_culling_critical());
+        assert!(geo.is_async_geometry());
     }
 }

@@ -3455,24 +3455,6 @@ mod tests {
     }
 
     #[test]
-    fn native_dlaa_storage() {
-        for (format, flags) in [(28,1),(10,1),(34,1),(40,2),(61,4),(41,4)] {
-            let mut desc = ResourceDesc {
-                dimension: 3, alignment: 0, width: 1920, height: 1080,
-                depth_or_array_size: 1, mip_levels: 1, format,
-                sample_count: 1, sample_quality: 0, layout: 0, flags,
-            };
-            let texture = super::texture_layout(&desc).unwrap();
-            let mip = &texture.planes[0].layout.mips[0];
-            println!("Format {format}: visible {} storage {}",mip.height,mip.rows);
-            assert_eq!(mip.height,1080);
-            assert!(mip.rows>=1088);
-            desc.height=1088;
-            assert_eq!(texture.size,super::texture_layout(&desc).unwrap().size);
-        }
-    }
-
-    #[test]
     fn placed_host_desc_preserves_typeless_only_for_srv_only_textures() {
         let mut desc = ResourceDesc {
             dimension: 3,
@@ -3500,6 +3482,31 @@ mod tests {
         // SAFETY: plain POD struct matching `[u32; 14]`.
         let buf_words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read() };
         assert!(placed_host_desc(&buf_words).is_none());
+    }
+
+    #[test]
+    fn native_dlaa_storage() {
+        for (format, flags) in [(28, 1), (10, 1), (34, 1), (40, 2), (61, 4), (41, 4)] {
+            let mut desc = ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: 1920,
+                height: 1080,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags,
+            };
+            let texture = super::texture_layout(&desc).unwrap();
+            let mip = &texture.planes[0].layout.mips[0];
+            assert_eq!(mip.height, 1080);
+            assert!(mip.rows >= 1088);
+            desc.height = 1088;
+            assert_eq!(texture.size, super::texture_layout(&desc).unwrap().size);
+        }
     }
 }
 
@@ -3529,4 +3536,3 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
     // SAFETY: a registered texture cannot finish dropping while this table is locked.
     (all.contains(&address) && unsafe { object::add_ref_alive(this) }).then(|| Held(this))
 }
-

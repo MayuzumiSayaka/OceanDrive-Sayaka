@@ -117,7 +117,7 @@ PSOutput main(PSInput input)
     ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
     uint3 texSlots = matBuf.Load3(raw_off(matBase, matOff));
 
-    Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    Texture2D<float4> albedoTex = ResourceDescriptorHeap[NonUniformResourceIndex(min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT))];
     SamplerState samp82 = SamplerDescriptorHeap[82];
     float lod = albedoTex.CalculateLevelOfDetail(samp82, input.tc5);
     bool lodLeZero = (lod <= 0.0f);
@@ -133,8 +133,8 @@ PSOutput main(PSInput input)
     }
 
     // 3. Sample albedo, normal map, and spec/roughness/metalness textures.
-    Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, VIEW_TITLE_LIMIT)];
-    Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    Texture2D<float4> specTex = ResourceDescriptorHeap[NonUniformResourceIndex(min(texSlots.y & 0x07ffffffu, VIEW_TITLE_LIMIT))];
+    Texture2D<float4> normTex = ResourceDescriptorHeap[NonUniformResourceIndex(min(texSlots.z & 0x07ffffffu, VIEW_TITLE_LIMIT))];
     SamplerState samp67 = SamplerDescriptorHeap[67];
 
     float4 albedo     = albedoTex.Sample(samp82, input.tc5);

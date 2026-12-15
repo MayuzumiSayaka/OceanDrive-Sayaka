@@ -142,7 +142,21 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static WARP_ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
+
+pub fn frame_warp_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::dlss_rr::parse_opt_in(std::env::var("VICTORY_REFLEX_WARP").ok().as_deref());
+        tracing::info!(enabled = on, "Reflex 2 Frame Warp: VICTORY_REFLEX_WARP");
+        on
+    })
+}
+
+pub(crate) fn frame_warp_active() -> bool {
+    WARP_ACTIVE.load(Relaxed)
+}
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
@@ -209,11 +223,22 @@ fn give(wanted: u8) {
         // they are given with the mode off too.
         let given = crate::streamline::reflex_mode(u32::from(wanted));
         if given {
+            let warp = on && frame_warp_enabled() && crate::streamline::latewarp_supported();
+            let warp_ok = warp && crate::streamline::latewarp_set_options(true);
+            if !warp && crate::streamline::latewarp_supported() {
+                let _ = crate::streamline::latewarp_set_options(false);
+            }
+            WARP_ACTIVE.store(warp_ok, Relaxed);
+            if on && frame_warp_enabled() && !warp_ok {
+                tracing::info!("Reflex 2 Frame Warp requested (VICTORY_REFLEX_WARP=1), falling back to standard Reflex");
+            }
             tracing::info!(
                 mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
+                frame_warp = warp_ok,
                 "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
             );
         } else {
+            WARP_ACTIVE.store(false, Relaxed);
             tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
         }
         ACTIVE.store(given, Relaxed);
@@ -535,4 +560,14 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn frame_warp_is_opt_in_and_inactive_without_streamline() {
+        assert!(!super::frame_warp_active());
+        assert!(!crate::dlss_rr::parse_opt_in(None));
+        assert!(crate::dlss_rr::parse_opt_in(Some("1")));
+    }
 }

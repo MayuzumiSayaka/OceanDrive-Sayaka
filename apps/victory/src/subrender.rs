@@ -619,20 +619,40 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `VICTORY_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("VICTORY_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+/// Core-aware default recording-thread count when `VICTORY_SUBRENDER_WORKERS`
+/// is unset: 6 on <=12T CPUs, 7 on 14T, 8 on 16T+, avoiding oversubscription
+/// against deferred-list translators on 6-core CPUs (adapted from skuza-oss/vodka #2091).
+fn default_workers(most: usize, logical_threads: usize) -> Option<usize> {
+    if most <= BUILT {
+        return None;
+    }
+    Some((logical_threads / 2).clamp(BUILT + 1, most))
+}
+
+fn resolve_workers(asked: Option<&str>, most: usize, logical_threads: usize) -> Option<usize> {
+    let Some(text) = asked else {
+        return default_workers(most, logical_threads);
     };
     match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: VICTORY_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
+        Ok(n) if n <= BUILT => None,
+        Ok(n) if n > most => Some(most),
+        Ok(n) => Some(n),
+        Err(_) => {
+            let fallback = default_workers(most, logical_threads);
+            tracing::warn!(
+                "recording threads: VICTORY_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {}",
+                fallback.unwrap_or(BUILT)
+            );
+            fallback
         }
     }
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `VICTORY_SUBRENDER_WORKERS` asks for, else [`default_workers`].
+fn asked(most: usize) -> Option<usize> {
+    let logical = std::thread::available_parallelism().map_or(16, usize::from);
+    resolve_workers(std::env::var("VICTORY_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -794,4 +814,23 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn default_recording_workers_scale_with_core_count() {
+        assert_eq!(default_workers(8, 8), Some(6));
+        assert_eq!(default_workers(8, 12), Some(6));
+        assert_eq!(default_workers(8, 14), Some(7));
+        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(8, 32), Some(8));
+        assert_eq!(default_workers(5, 16), None);
+        assert_eq!(resolve_workers(Some("8"), 8, 12), Some(8));
+        assert_eq!(resolve_workers(Some("5"), 8, 16), None);
+        assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
+        assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
+    }
 }

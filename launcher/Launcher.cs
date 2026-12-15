@@ -469,11 +469,11 @@ namespace OceanDrive
                     new string[] { "720", "936", "1080", "1440", "4k" },
                     new string[] { "720p: Series S profile", "936p: Series S profile", "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "4K: Series X profile" },
                     "The console profile the title is told it runs on, and its output size. Series S: 720p, 936p, or 1080p output, the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
-                new Opt("dlss", "DLSS", false, "balanced",
+                new Opt("dlss", "DLSS", false, "off",
                     new string[] { "off", "dlaa", "quality", "balanced", "performance", "ultra_performance" },
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)", "Ultra Performance (scene at 33%)" },
-                    "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Uses the bundled NVIDIA Streamline runtime, or a compatible folder selected above. A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
-                new Opt("framegen", "Frame Generation", false, "1",
+                    "Not recommended: using DLSS can cause the game to perform slower and is not actively worked on to improve. Leaving DLSS Off (the title's own upscaling) is recommended.\n\nNVIDIA RTX cards only (requires the bundled NVIDIA Streamline runtime or a compatible folder). Where the CPU or extra DLSS passes are the limit, DLSS can run slower than the title's built-in upscaler."),
+                new Opt("framegen", "Frame Generation", false, "0",
                     card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
                     card.Rtx50
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation)", "4x (Multi Frame Generation)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
@@ -636,6 +636,16 @@ namespace OceanDrive
             "VICTORY_BVH_QUALITY", "VICTORY_RT_DIRECTIONAL_SHADOWS", "VICTORY_RT_LOCAL_SHADOWS", "VICTORY_RT_LOD_LIGHT_SHADOWS", "VICTORY_RT_DYNAMIC_SHADOWS",
             "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
             "VICTORY_OWNED",
+            "VICTORY_VRS", "VICTORY_VRS_SCOPE", "VICTORY_HALF_RES_GI", "VICTORY_HEAP_COALESCE",
+            "VICTORY_SEND_AS_PREPARED", "VICTORY_SEND_AS_PREPARED_PARTS", "VICTORY_DIRECT_TABLES",
+            "VICTORY_RT_FAST_TRACE", "VICTORY_DLSS_PRESET", "VICTORY_ALIAS_SHARE",
+            "VICTORY_OPT_RELEASE_HELD", "VICTORY_VIEW_STRIPES", "VICTORY_OPT_VIEW_MIRROR",
+            "VICTORY_PREWARM_MODE",
+            "VICTORY_DLSS_REACTIVE", "VICTORY_DLSS_MIP_BIAS", "VICTORY_DLSS_AUTO_EXPOSURE",
+            "VICTORY_DLSS_RR", "VICTORY_RR", "VICTORY_RR_PRESET", "VICTORY_RR_GBUFFER",
+            "VICTORY_FRAME_WARP", "VICTORY_REFLEX_WARP", "VICTORY_FRAME_WARP_MAX_PX",
+            "VICTORY_NATIVE_DLAA",
+            "VICTORY_AUDIO_MMCSS",
         };
 
         public static bool SeriesS(Store s)
@@ -691,6 +701,21 @@ namespace OceanDrive
             return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Gb == 0);
         }
 
+        public static bool ConfirmEnableDlss(IWin32Window owner)
+        {
+            return MessageBox.Show(owner,
+                "Using DLSS can cause the game to perform slower, is not recommended, and is not actively worked on to improve.\n\nLeave DLSS Off to use the title's own upscaling instead.\n\nEnable DLSS anyway?",
+                "DLSS Warning", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
+        public static bool ShouldWarnEnablingDlss(Store s, Card card, string key, string newValue)
+        {
+            string prevDlss = s.Get("dlss", "off");
+            if (key == "dlss") return prevDlss == "off" && newValue != "off";
+            if (key == "framegen") return (newValue == "1" || newValue == "3" || newValue == "4") && prevDlss == "off" && DlssUsable(s, card);
+            return false;
+        }
+
         public static Dictionary<string, string> Environment_(Store s, Card card, bool nativePerformance, bool packageArguments)
         {
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -707,8 +732,8 @@ namespace OceanDrive
                 case "4k": env["VICTORY_RESOLUTION"] = "3840x2160"; break;
                 default: env["VICTORY_RESOLUTION"] = "1920x1080"; break;
             }
-            string dlss = s.Get("dlss", "balanced");
-            string fg = s.Get("framegen", "1");
+            string dlss = s.Get("dlss", "off");
+            string fg = s.Get("framegen", "0");
             if (s.Get("fg_unlocker", "0") == "1")
             {
                 env["VICTORY_FG_UNLOCKER"] = "1";
@@ -954,17 +979,14 @@ namespace OceanDrive
                 else if (height >= 2160) notes.Add("4K monitor, but under 16 GB of card memory: 1440p, scaled to the monitor.");
             }
             picks.Add(new KeyValuePair<string, string>("resolution", res));
-            // DLSS: the scene's size. The processor is the limit on the tested PC, so the sharper modes cost little.
+            // DLSS is left off by default: using it can cause the game to perform slower and is not actively improved.
             bool usable = Settings.DlssUsable(store, card);
             int series = RtxSeries(card);
             bool generate = false;
+            picks.Add(new KeyValuePair<string, string>("dlss", "off"));
             if (usable)
             {
-                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced (4K: Performance); 20 GB and more: Quality (4K: Balanced).
-                string mode = card.Gb > 0 && card.Gb < 10 ? "performance"
-                    : card.Gb >= 19.5 ? (res == "4k" ? "balanced" : "quality")
-                    : res == "4k" ? "performance" : "balanced";
-                picks.Add(new KeyValuePair<string, string>("dlss", mode));
+                notes.Add("DLSS is left off: using DLSS can cause the game to perform slower, is not recommended, and is not actively worked on to improve.");
                 // Frame Generation: left off. On the tested PC (2026-11-29) it held the title at 14 fps (the present
                 // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
                 // the picture without it was missing.
@@ -1376,10 +1398,17 @@ namespace OceanDrive
             ComboBox c = (ComboBox)sender;
             Opt o = (Opt)c.Tag;
             if (c.SelectedIndex < 0) return;
-            store.Set(o.Key, o.Values[c.SelectedIndex]);
+            string nextValue = o.Values[c.SelectedIndex];
+            if (Settings.ShouldWarnEnablingDlss(store, card, o.Key, nextValue) && !Settings.ConfirmEnableDlss(c.FindForm()))
+            {
+                Fill();
+                ShowHint(o);
+                return;
+            }
+            store.Set(o.Key, nextValue);
             // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
             // Turning DLSS Frame Generation on when DLSS was off switches DLSS to Balanced so framegen can run.
-            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
+            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "off");
             if (o.Key == "framegen" && (fgNow == "1" || fgNow == "3" || fgNow == "4") && dlssNow == "off" && Settings.DlssUsable(store, card)) store.Set("dlss", "balanced");
             if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
             store.Save();
@@ -2311,6 +2340,7 @@ namespace OceanDrive
         readonly Card card;
         readonly List<Opt> trackedOptions = new List<Opt>();
         readonly Dictionary<string, string> atStart = new Dictionary<string, string>();
+        readonly Dictionary<string, string> extraAtStart;
         readonly List<LauncherPage> pages = new List<LauncherPage>();
         readonly SettingsPage settingsPage;
         readonly ControlsPage controlsPage;
@@ -2342,6 +2372,7 @@ namespace OceanDrive
                     atStart[o.Key] = store.Get(o.Key, o.Otherwise);
                 }
             }
+            extraAtStart = ParseExtraMap(store.Get("extra", ""));
 
             SuspendLayout();
             Text = Brand.Name + " settings";
@@ -2643,11 +2674,37 @@ namespace OceanDrive
             return MessageBox.Show(this, text, Brand.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
 
+        static Dictionary<string, string> ParseExtraMap(string raw)
+        {
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string lineRaw in (raw ?? "").Split('\n'))
+            {
+                string line = lineRaw.Trim();
+                int eq = line.IndexOf('=');
+                if (eq <= 0 || line.StartsWith("#")) continue;
+                string name = line.Substring(0, eq).Trim();
+                if (!name.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) name = "VICTORY_" + name;
+                map[name.ToUpperInvariant()] = line.Substring(eq + 1).Trim();
+            }
+            return map;
+        }
+
         void Count()
         {
             int n = 0;
             foreach (Opt o in trackedOptions)
                 if (atStart[o.Key] != store.Get(o.Key, o.Otherwise)) n++;
+            Dictionary<string, string> extraNow = ParseExtraMap(store.Get("extra", ""));
+            foreach (KeyValuePair<string, string> p in extraAtStart)
+            {
+                string nowVal;
+                extraNow.TryGetValue(p.Key, out nowVal);
+                if (!string.Equals(p.Value, nowVal ?? "", StringComparison.OrdinalIgnoreCase)) n++;
+            }
+            foreach (KeyValuePair<string, string> p in extraNow)
+            {
+                if (!extraAtStart.ContainsKey(p.Key) && p.Value.Length > 0) n++;
+            }
             if (n == 0)
             {
                 waiting.Text = "Press F1 or Esc to return to the game. Live changes apply immediately.";
@@ -3367,6 +3424,15 @@ namespace OceanDrive
         {
             string[][] releases = new string[][] {
                 new string[] {
+                    "v0.9.42",
+                    "Local RT Shadow & Headlight Fixes, GPU/Audio Upgrades, Radeon Safeguards (Beta Release)",
+                    "- Local RT shadows & headlights: Fixed 8x8 blocky shadow edges (poolTex1 linear/4:4 encoding), checkerboard headlight stippling & missing linear poolTex1 writes (559d9f01, 4e816e1e), and moving-light 9-tap denoiser 1/9 normalization (b1eb5db3, c0782359).\n" +
+                    "- Shaders & GPU runtime: Added exact dynamic mesh output counts (VICTORY_MESH_EXACT), bit-exact fast SM 6.6 FP16 narrowing (VICTORY_F16_NATIVE), opt-in submit-ahead & deferred command lists, zero-copy GPU_UPLOAD heapfeed/buffers, GPU compute BC detiling, culling pipeline sync guard, Blackwell Tier 2 Adaptive VRS, and opt-in DLSS-RR / Reflex 2 / XeSS / XeFG hooks.\n" +
+                    "- AMD Radeon compatibility: Unified generation policy, D3D12 PSO SEH crash safeguard for amdxc64.dll, remap copy sync, car-glass generation gating, and Wave32 local RT shadow reduction fixes.\n" +
+                    "- Audio & Launcher: Hardened audio under heavy load (MMCSS Pro Audio, parallel XMA decode, zero-alloc Opus, SoA DSP), added the Experiments settings tab, and defaulted DLSS Off with a performance warning when enabling.\n" +
+                    "- Note: Because victory-shader and shader replacements were updated, first launch may re-translate affected cached shaders once. Published to the Beta channel (Stable remains on v0.9.41)."
+                },
+                new string[] {
                     "v0.9.41",
                     "Free Palestine Sidebar Link & Shader Safety Promotion (Stable Release)",
                     "- Launcher: Added a clickable Free Palestine card below Stop Killing Games with embedded logo linking to Palestine Children's Relief Fund (pcrf.net).\n" +
@@ -3686,11 +3752,11 @@ namespace OceanDrive
             string disp = store.Get("display", "fullscreen");
             badgeRes.Set("Display", resLabel + " \u2022 " + (disp == "borderless" ? "Borderless" : disp == "windowed" ? "Windowed" : "Fullscreen"), Theme.Cyan);
 
-            string dlss = store.Get("dlss", "balanced");
+            string dlss = store.Get("dlss", "off");
             badgeUpscaler.Set("Upscaler", dlss == "off" ? "Native (Off)" : "DLSS " + CultureInfo.InvariantCulture.TextInfo.ToTitleCase(dlss),
                 dlss == "off" ? Theme.Dim : Theme.Cyan);
 
-            string fg = store.Get("framegen", "1");
+            string fg = store.Get("framegen", "0");
             string fgLabel = fg == "0" ? "Off" : fg == "1" ? "DLSS 2x" : fg == "3" ? "DLSS 3x MFG" : fg == "4" ? "DLSS 4x MFG"
                 : fg == "fsr" ? "AMD FSR 3" : fg == "lossless" ? "Lossless" : fg;
             badgeFg.Set("Frame Gen", fgLabel, fg == "0" ? Theme.Muted : Theme.Good);
@@ -4014,7 +4080,6 @@ namespace OceanDrive
                     return;
                 }
                 store.Set("streamline_dir", found);
-                if (store.Get("dlss", "off") == "off") store.Set("dlss", "balanced");
                 store.Save();
                 ShowPaths();
                 settingsPage.Fill();

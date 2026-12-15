@@ -65,6 +65,82 @@ pub(crate) fn driver_too_old(generation: Option<AmdGen>, byte_offset_views: bool
     matches!(generation, Some(AmdGen::Rdna3 | AmdGen::Rdna4)) && !byte_offset_views
 }
 
+use std::sync::OnceLock;
+
+/// The car-glass pixel shader gated on RX 9000 / unrecognized Radeon GPUs.
+pub(crate) const CAR_GLASS_SHADER: &str = "b37565055f2f7d3b";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CarGlassMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl CarGlassMode {
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("1" | "on" | "true" | "yes") => Self::On,
+            Some("0" | "off" | "false" | "no") => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Car-glass shader (`b37565055f2f7d3b`) gating: allowed on non-AMD cards and
+/// verified RX 6000 (`Rdna2`) / RX 7000 (`Rdna3`), disabled by default on RX 9000
+/// (`Rdna4`) and unrecognized AMD adapters unless `VICTORY_AMD_CAR_GLASS=on`.
+pub(crate) fn car_glass_allowed(is_amd: bool, generation: Option<AmdGen>, mode: CarGlassMode) -> bool {
+    match mode {
+        CarGlassMode::On => true,
+        CarGlassMode::Off => false,
+        CarGlassMode::Auto => !is_amd || matches!(generation, Some(AmdGen::Rdna2 | AmdGen::Rdna3)),
+    }
+}
+
+pub(crate) fn car_glass_allowed_for_host() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        let mode = CarGlassMode::parse(std::env::var("VICTORY_AMD_CAR_GLASS").ok().as_deref());
+        let ids = crate::host::host().and_then(|h| h.adapter_ids());
+        let is_amd = ids.is_some_and(|(v, _)| v == 0x1002);
+        let amd_gen = ids.filter(|_| is_amd).and_then(|(_, d)| generation(d));
+        let allowed = car_glass_allowed(is_amd, amd_gen, mode);
+        if is_amd && !allowed {
+            tracing::info!(
+                shader = CAR_GLASS_SHADER,
+                generation = ?amd_gen,
+                "AMD: car-glass shader disabled on this Radeon generation (VICTORY_AMD_CAR_GLASS=on forces)"
+            );
+        }
+        allowed
+    })
+}
+
+/// Radeon texture remap synchronization policy (`VICTORY_AMD_REMAP_SYNC`):
+/// defaults ON for AMD Radeon adapters, OFF otherwise (`=0` opt-out, `=1` force on).
+pub(crate) fn remap_sync_enabled_for(is_amd: bool, raw: Option<&str>) -> bool {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "false" | "off" | "no") => false,
+        Some("1" | "true" | "on" | "yes") => true,
+        _ => is_amd,
+    }
+}
+
+pub(crate) fn remap_sync_active() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let is_amd = crate::host::host()
+            .and_then(|h| h.adapter_ids())
+            .is_some_and(|(v, _)| v == 0x1002);
+        let on = remap_sync_enabled_for(is_amd, std::env::var("VICTORY_AMD_REMAP_SYNC").ok().as_deref());
+        if on {
+            tracing::info!("AMD: synchronized texture remap enabled (VICTORY_AMD_REMAP_SYNC)");
+        }
+        on
+    })
+}
+
 /// The user-mode driver version `IDXGIAdapter::CheckInterfaceSupport` gives, as Windows writes
 /// it (32.0.32029.2010).
 pub(crate) fn driver_version(umd: i64) -> String {
@@ -112,6 +188,31 @@ mod tests {
         assert!(rdna2_workarounds(None, false));
         assert!(!rdna2_workarounds(None, true));
         assert!(rdna2_workarounds(Some(AmdGen::Rdna1), false));
+    }
+
+    #[test]
+    fn car_glass_gating_respects_radeon_generation_and_overrides() {
+        assert!(car_glass_allowed(false, None, CarGlassMode::Auto));
+        assert!(car_glass_allowed(true, Some(AmdGen::Rdna2), CarGlassMode::Auto));
+        assert!(car_glass_allowed(true, Some(AmdGen::Rdna3), CarGlassMode::Auto));
+        assert!(!car_glass_allowed(true, Some(AmdGen::Rdna4), CarGlassMode::Auto));
+        assert!(!car_glass_allowed(true, Some(AmdGen::Rdna1), CarGlassMode::Auto));
+        assert!(!car_glass_allowed(true, None, CarGlassMode::Auto));
+
+        assert!(car_glass_allowed(true, Some(AmdGen::Rdna4), CarGlassMode::parse(Some("on"))));
+        assert!(car_glass_allowed(true, None, CarGlassMode::parse(Some("1"))));
+        assert!(!car_glass_allowed(true, Some(AmdGen::Rdna2), CarGlassMode::parse(Some("off"))));
+        assert!(!car_glass_allowed(false, None, CarGlassMode::parse(Some("0"))));
+    }
+
+    #[test]
+    fn remap_sync_defaults_to_amd_and_honors_overrides() {
+        assert!(!remap_sync_enabled_for(false, None));
+        assert!(remap_sync_enabled_for(true, None));
+        assert!(!remap_sync_enabled_for(true, Some("0")));
+        assert!(!remap_sync_enabled_for(true, Some("off")));
+        assert!(remap_sync_enabled_for(false, Some("1")));
+        assert!(remap_sync_enabled_for(false, Some("on")));
     }
 
     #[test]

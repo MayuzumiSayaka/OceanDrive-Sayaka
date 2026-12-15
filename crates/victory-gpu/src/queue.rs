@@ -255,33 +255,45 @@ fn submit_cut(this: This, lists: &[This]) {
         )
     });
     let late = first > 0 && crate::host::late();
-    // A concurrent signal or wait on this title queue goes after every
-    // group of the immediate submission.
-    let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
-    drop(held);
-    if late && !sent {
-        // Sent to the card and not waited for: their host sides are taken
-        // from the title's lists (which it may reset before they have run)
-        // and come back, with their tables' slots, when they are settled.
+    if late && crate::submit_ahead::enabled() {
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
-    } else if first > 0 && !late {
-        let now: Vec<_> = lists[..first]
-            .iter()
-            .flat_map(|&l| crate::list::host_lists_of(l))
-            .collect();
-        host.execute(&now);
-        // They have run: their descriptor tables' slots are free again, as
-        // on the path without cuts ([`execute`]). This path replaced that
-        // one without the call, so the lists that run at once kept their
-        // slots until the title's reset and the ring ran out as before
-        // (one run: 3,143 of 15,942 tables refused in one frame).
-        crate::list::tables_done(&lists[..first]);
+        crate::dlssfg::submitted(lists);
+        drop(held);
+        crate::submit_ahead::enqueue_execute(
+            taken,
+            order,
+            crate::queues::for_kind(queue(this).kind),
+            [0; 2],
+        );
+    } else {
+        // A concurrent signal or wait on this title queue goes after every
+        // group of the immediate submission.
+        let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+        drop(held);
+        if late && !sent {
+            // Sent to the card and not waited for: their host sides are taken
+            // from the title's lists (which it may reset before they have run)
+            // and come back, with their tables' slots, when they are settled.
+            let (taken, order) = crate::list::detach(&lists[..first]);
+            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        } else if first > 0 && !late {
+            let now: Vec<_> = lists[..first]
+                .iter()
+                .flat_map(|&l| crate::list::host_lists_of(l))
+                .collect();
+            host.execute(&now);
+            // They have run: their descriptor tables' slots are free again, as
+            // on the path without cuts ([`execute`]). This path replaced that
+            // one without the call, so the lists that run at once kept their
+            // slots until the title's reset and the ring ran out as before
+            // (one run: 3,143 of 15,942 tables refused in one frame).
+            crate::list::tables_done(&lists[..first]);
+        }
+        // An upscaler dispatch among them is the one the next present's frame
+        // generation goes by, whether its list runs now or is held at a wait:
+        // the present runs what the queues still hold before it shows anything.
+        crate::dlssfg::submitted(lists);
     }
-    // An upscaler dispatch among them is the one the next present's frame
-    // generation goes by, whether its list runs now or is held at a wait:
-    // the present runs what the queues still hold before it shows anything.
-    crate::dlssfg::submitted(lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -479,14 +491,23 @@ fn drain_held(all: bool) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
-                        if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                        if crate::host::late() {
+                            if crate::submit_ahead::enabled() {
+                                // SAFETY: a live queue, as above.
+                                let kind = unsafe { (*(q as *const Queue)).kind };
+                                crate::submit_ahead::enqueue_execute(
+                                    lists,
+                                    order,
+                                    crate::queues::for_kind(kind),
+                                    after,
+                                );
+                            } else if let Some(host) = crate::host::host() {
+                                // Not waited for: the host keeps the lists
+                                // until they are settled.
+                                // SAFETY: a live queue, as above.
+                                let kind = unsafe { (*(q as *const Queue)).kind };
+                                host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            }
                         } else {
                             let _ = after;
                             let ran = {
@@ -519,7 +540,9 @@ fn drain_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.addr(), value) {
+                        if crate::submit_ahead::enabled() && crate::host::late() {
+                            crate::submit_ahead::enqueue_signal(fence, value);
+                        } else if !crate::host::late_signal(fence.addr(), value) {
                             crate::fence::set(fence.as_this(), value);
                         }
                     }
@@ -800,6 +823,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
+    if crate::submit_ahead::enabled() && crate::host::late() {
+        crate::submit_ahead::enqueue_signal(crate::fence::FenceRef::retain(fence), value);
+        return S_OK;
+    }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     if crate::host::late_signal(fence as usize, value) {
@@ -1000,6 +1027,7 @@ extern "system" fn present(
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced.
     if crate::host::late() {
+        crate::submit_ahead::flush();
         release_held(false, Releaser::Present);
     }
     // shortcut: what a queue still holds at a present runs now, whatever
@@ -1020,7 +1048,9 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
+    crate::submit_ahead::flush();
     release_held(true, Releaser::Present);
+    crate::submit_ahead::flush();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();

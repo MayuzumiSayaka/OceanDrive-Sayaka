@@ -623,6 +623,12 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
 
+/// Whether `hash` is one of the known indirect/meshlet culling or screen-tile
+/// programs in [`BOUNDED`].
+pub(crate) fn is_cull_program(hash: &str) -> bool {
+    BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).is_ok()
+}
+
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
 /// program [`bounded`] exempts, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension

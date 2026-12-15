@@ -143,15 +143,17 @@ pub mod conv {
     }
 
     pub struct Convolver {
-        /// The response's partitions, `N` floats each.
-        ir: Vec<f32>,
-        /// The last `partitions` input spectra (bins 0..1024, interleaved),
-        /// the newest at `pos`.
-        ring: Vec<f32>,
+        /// The response's partitions in Structure-of-Arrays layout (`BLOCK` floats per partition).
+        ir_re: Vec<f32>,
+        ir_im: Vec<f32>,
+        /// The last `partitions` input spectra in SoA layout, newest at `pos`.
+        ring_re: Vec<f32>,
+        ring_im: Vec<f32>,
         pos: usize,
         partitions: usize,
         work: Vec<C>,
-        acc: Vec<C>,
+        acc_re: Vec<f32>,
+        acc_im: Vec<f32>,
     }
 
     impl Convolver {
@@ -162,13 +164,29 @@ pub mod conv {
             if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
                 partitions -= 1;
             }
-            (partitions > 0).then(|| Self {
-                ir: ir[..partitions * N].to_vec(),
-                ring: vec![0.0; partitions * N],
+            if partitions == 0 {
+                return None;
+            }
+            let total = partitions * BLOCK;
+            let mut ir_re = Vec::with_capacity(total);
+            let mut ir_im = Vec::with_capacity(total);
+            for k in 0..partitions {
+                let part = &ir[k * N..][..N];
+                for b in 0..BLOCK {
+                    ir_re.push(part[2 * b]);
+                    ir_im.push(part[2 * b + 1]);
+                }
+            }
+            Some(Self {
+                ir_re,
+                ir_im,
+                ring_re: vec![0.0; total],
+                ring_im: vec![0.0; total],
                 pos: 0,
                 partitions,
                 work: vec![(0.0, 0.0); N],
-                acc: vec![(0.0, 0.0); BLOCK],
+                acc_re: vec![0.0; BLOCK],
+                acc_im: vec![0.0; BLOCK],
             })
         }
 
@@ -182,30 +200,36 @@ pub mod conv {
             }
             work[BLOCK..].fill((0.0, 0.0));
             fft.run(work, false);
-            let slot = &mut self.ring[self.pos * N..][..N];
+            let slot_re = &mut self.ring_re[self.pos * BLOCK..][..BLOCK];
+            let slot_im = &mut self.ring_im[self.pos * BLOCK..][..BLOCK];
             for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
-                slot[2 * b] = re;
-                slot[2 * b + 1] = im;
+                slot_re[b] = re;
+                slot_im[b] = im;
             }
 
-            self.acc.fill((0.0, 0.0));
+            let acc_re = &mut self.acc_re[..BLOCK];
+            let acc_im = &mut self.acc_im[..BLOCK];
+            acc_re.fill(0.0);
+            acc_im.fill(0.0);
             for k in 0..self.partitions {
                 let t = (self.pos + self.partitions - k) % self.partitions;
-                let x = &self.ring[t * N..][..N];
-                let h = &self.ir[k * N..][..N];
-                for (b, acc) in self.acc.iter_mut().enumerate() {
-                    let (xr, xi) = (x[2 * b], x[2 * b + 1]);
-                    let (hr, hi) = (h[2 * b], h[2 * b + 1]);
-                    acc.0 += xr * hr - xi * hi;
-                    acc.1 += xr * hi + xi * hr;
+                let xr = &self.ring_re[t * BLOCK..][..BLOCK];
+                let xi = &self.ring_im[t * BLOCK..][..BLOCK];
+                let hr = &self.ir_re[k * BLOCK..][..BLOCK];
+                let hi = &self.ir_im[k * BLOCK..][..BLOCK];
+                for b in 0..BLOCK {
+                    let (x_r, x_i, h_r, h_i) = (xr[b], xi[b], hr[b], hi[b]);
+                    acc_re[b] += x_r * h_r - x_i * h_i;
+                    acc_im[b] += x_r * h_i + x_i * h_r;
                 }
             }
 
-            work[..BLOCK].copy_from_slice(&self.acc);
+            for b in 0..BLOCK {
+                work[b] = (acc_re[b], acc_im[b]);
+            }
             work[BLOCK] = (0.0, 0.0);
             for b in 1..BLOCK {
-                let (re, im) = self.acc[b];
-                work[N - b] = (re, -im);
+                work[N - b] = (acc_re[b], -acc_im[b]);
             }
             fft.run(work, true);
 
@@ -369,6 +393,7 @@ pub extern "system" fn XDspSubmitCommand(
     command: *const Command,
     ticket: *mut u32,
 ) -> HRESULT {
+    super::audio::boost_current_audio_thread();
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
@@ -419,5 +444,87 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XDspDeactivate),
             hle_export!(XDspSubmitCommand),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::conv::{BLOCK, Convolver};
+
+    #[test]
+    fn conv_soa_matches_naive_reference() {
+        let n = 2 * BLOCK;
+        let partitions = 3;
+        let mut ir = vec![0.0f32; partitions * n];
+        for k in 0..partitions {
+            for b in 0..BLOCK {
+                let phase = ((k * 37 + b * 13) % 100) as f32 * 0.01;
+                ir[k * n + 2 * b] = phase - 0.5;
+                ir[k * n + 2 * b + 1] = (phase * 0.5) - 0.25;
+            }
+        }
+        let mut convolver = Convolver::new(&ir).expect("valid IR");
+
+        // Naive reference: forward DFT -> AoS complex MAC over partitions -> inverse DFT + gain ramp.
+        let inv_n = 1.0f64 / n as f64;
+        let mut ref_ring = vec![(0.0f32, 0.0f32); partitions * BLOCK];
+        let mut ref_pos = 0usize;
+
+        for step in 0..4 {
+            let mut input = [0.0f32; BLOCK];
+            for (i, s) in input.iter_mut().enumerate() {
+                *s = ((i + step * 19) as f32 * 0.07).sin() * 0.25;
+            }
+            let gains = [0.8, 1.0];
+            let mut out = [0.0f32; BLOCK];
+            convolver.process(&input, gains, &mut out);
+
+            // Reference forward DFT on bins 0..BLOCK (matches overlap-save 2*BLOCK FFT).
+            let slot = &mut ref_ring[ref_pos * BLOCK..][..BLOCK];
+            for b in 0..BLOCK {
+                let mut re = 0.0f64;
+                let mut im = 0.0f64;
+                for (i, &x) in input.iter().enumerate() {
+                    let a = -2.0 * std::f64::consts::PI * (b * i) as f64 * inv_n;
+                    re += x as f64 * a.cos();
+                    im += x as f64 * a.sin();
+                }
+                slot[b] = (re as f32, im as f32);
+            }
+
+            // Reference AoS complex multiply across partitions.
+            let mut acc = vec![(0.0f32, 0.0f32); BLOCK];
+            for k in 0..partitions {
+                let t = (ref_pos + partitions - k) % partitions;
+                for b in 0..BLOCK {
+                    let (xr, xi) = ref_ring[t * BLOCK + b];
+                    let hr = ir[k * n + 2 * b];
+                    let hi = ir[k * n + 2 * b + 1];
+                    acc[b].0 += xr * hr - xi * hi;
+                    acc[b].1 += xr * hi + xi * hr;
+                }
+            }
+
+            // Reference inverse DFT for upper half (BLOCK..N) using Hermitian symmetry.
+            let scale = 2.0 / n as f32;
+            for i in 0..BLOCK {
+                let idx = BLOCK + i;
+                let mut re = acc[0].0 as f64;
+                for b in 1..BLOCK {
+                    let a = 2.0 * std::f64::consts::PI * (b * idx) as f64 * inv_n;
+                    let (ar, ai) = (acc[b].0 as f64, acc[b].1 as f64);
+                    // X[b]*e^(+i*a) + conj(X[b])*e^(-i*a) = 2 * Re(X[b] * e^(i*a))
+                    re += 2.0 * (ar * a.cos() - ai * a.sin());
+                }
+                let g = gains[0] + (gains[1] - gains[0]) * i as f32 / BLOCK as f32;
+                let expected = (re as f32) * scale * g;
+                assert!(
+                    (out[i] - expected).abs() < 1e-4,
+                    "step {step} sample {i}: got {}, expected {expected}",
+                    out[i]
+                );
+            }
+            ref_pos = (ref_pos + 1) % partitions;
+        }
     }
 }

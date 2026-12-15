@@ -24,9 +24,151 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::collections::BTreeMap;
+use std::sync::{Condvar, Mutex, OnceLock};
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
+
+pub(crate) fn arena_shared_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::detile_gpu::parse_opt_out(std::env::var("VICTORY_UPLOAD_ARENA_SHARED").ok().as_deref());
+        tracing::info!(enabled = on, "upload arena: VICTORY_UPLOAD_ARENA_SHARED");
+        on
+    })
+}
+
+pub(crate) struct RawArena {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) data: *mut u8,
+}
+// SAFETY: `buffer` is free-threaded D3D12 resource and `data` is only written by its exclusive taker.
+unsafe impl Send for RawArena {}
+
+/// Single-flight + standby cache keyed by arena byte size, reusable across
+/// `staging` (16 MiB) and `texevents` (32 MiB), and testable with synthetic handles.
+struct SharedPool<T> {
+    state: Mutex<SharedState<T>>,
+    create_lock: Mutex<()>,
+    prealloc_cv: Condvar,
+}
+
+struct SharedState<T> {
+    standby: BTreeMap<u64, T>,
+    pending_prealloc: Option<(u64, &'static str)>,
+}
+
+impl<T> Default for SharedPool<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(SharedState { standby: BTreeMap::new(), pending_prealloc: None }),
+            create_lock: Mutex::new(()),
+            prealloc_cv: Condvar::new(),
+        }
+    }
+}
+
+impl<T> SharedPool<T> {
+    fn take_standby(&self, bytes: u64) -> Option<T> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).standby.remove(&bytes)
+    }
+
+    fn take_or_create(&self, bytes: u64, create: impl FnOnce() -> Option<T>) -> Option<T> {
+        if let Some(hit) = self.take_standby(bytes) {
+            return Some(hit);
+        }
+        let _guard = self.create_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = self.take_standby(bytes) {
+            return Some(hit);
+        }
+        create()
+    }
+
+    fn request_prealloc(&self, bytes: u64, name: &'static str) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.standby.contains_key(&bytes) {
+            return;
+        }
+        s.pending_prealloc = Some((bytes, name));
+        self.prealloc_cv.notify_one();
+    }
+
+    fn store_if_empty(&self, bytes: u64, item: T) -> Option<T> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let std::collections::btree_map::Entry::Vacant(e) = s.standby.entry(bytes) {
+            e.insert(item);
+            None
+        } else {
+            Some(item)
+        }
+    }
+}
+
+fn shared_pool() -> &'static SharedPool<RawArena> {
+    static POOL: OnceLock<SharedPool<RawArena>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = SharedPool::default();
+        let _ = std::thread::Builder::new().name("victory-arena-prealloc".into()).spawn(|| {
+            let pool = shared_pool();
+            loop {
+                let job = {
+                    let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while s.pending_prealloc.is_none() {
+                        s = pool.prealloc_cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                    }
+                    s.pending_prealloc.take()
+                };
+                let Some((bytes, name)) = job else { continue };
+                let has_already = pool.state.lock().unwrap_or_else(|e| e.into_inner()).standby.contains_key(&bytes);
+                if has_already {
+                    continue;
+                }
+                let _guard = pool.create_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let still_needed = !pool.state.lock().unwrap_or_else(|e| e.into_inner()).standby.contains_key(&bytes);
+                if !still_needed {
+                    continue;
+                }
+                if let Some(host) = host()
+                    && let Some((buffer, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)
+                {
+                    crate::host::name(&buffer, || name.into());
+                    let spare = pool.store_if_empty(bytes, RawArena { buffer, data });
+                    drop(spare);
+                }
+            }
+        });
+        pool
+    })
+}
+
+pub(crate) fn prealloc_shared_arena(bytes: u64, name: &'static str) {
+    if arena_shared_enabled() {
+        shared_pool().request_prealloc(bytes, name);
+    }
+}
+
+pub(crate) fn acquire_shared_arena(bytes: u64, name: &'static str, made: fn(bool, u64)) -> Option<RawArena> {
+    let host = host()?;
+    if !arena_shared_enabled() {
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        crate::host::name(&buffer, || name.into());
+        made(true, bytes);
+        return Some(RawArena { buffer, data });
+    }
+    let pool = shared_pool();
+    let res = pool.take_or_create(bytes, || {
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        crate::host::name(&buffer, || name.into());
+        made(true, bytes);
+        Some(RawArena { buffer, data })
+    });
+    if res.is_some() {
+        pool.request_prealloc(bytes, name);
+    }
+    res
+}
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
@@ -215,9 +357,13 @@ impl Staging {
         let i = self.current.expect("an arena with room is current");
         let a = self.arenas[i].as_mut().unwrap();
         let at = a.used;
+        let half = ARENA / 2;
         a.used += piece;
         a.usage.waiting += 1;
         a.usage.idle_since = None;
+        if at < half && a.used >= half {
+            prealloc_shared_arena(ARENA, self.name);
+        }
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
@@ -248,14 +394,14 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
-            let name = self.name;
-            crate::host::name(&buffer, || name.into());
+            let RawArena { buffer, data } = acquire_shared_arena(ARENA, self.name, self.made)?;
+            return Some(Made { buffer, data, own: false, len: ARENA });
         }
-        (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        let bytes = self.len;
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        (self.made)(false, bytes);
+        Some(Made { buffer, data, own: true, len: bytes })
     }
 }
 
@@ -316,5 +462,34 @@ mod tests {
         assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
         assert!(staging.arenas[4].is_none());
+    }
+
+    #[test]
+    fn shared_pool_serializes_concurrent_creations_and_reuses_standby() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let pool = Arc::new(SharedPool::<usize>::default());
+        assert!(pool.store_if_empty(16, 42).is_none());
+        assert_eq!(pool.store_if_empty(16, 99), Some(99));
+
+        let creates = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let pool = pool.clone();
+                let creates = creates.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    pool.take_or_create(16, || Some(creates.fetch_add(1, Ordering::SeqCst) + 100))
+                        .unwrap()
+                })
+            })
+            .collect();
+        let results: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(results.contains(&42));
+        assert_eq!(creates.load(Ordering::SeqCst), 7);
     }
 }

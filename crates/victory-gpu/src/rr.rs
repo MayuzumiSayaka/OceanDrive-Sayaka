@@ -88,7 +88,11 @@ pub fn asked() -> bool {
         2 => true,
         _ => {
             static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| env_flag("VICTORY_RR").unwrap_or(true))
+            *ENV.get_or_init(|| {
+                env_flag("VICTORY_DLSS_RR")
+                    .or_else(|| env_flag("VICTORY_RR"))
+                    .unwrap_or(true)
+            })
         }
     }
 }

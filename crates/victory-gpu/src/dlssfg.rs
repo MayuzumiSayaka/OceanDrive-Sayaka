@@ -96,7 +96,7 @@ use crate::object::This;
 
 /// The most frames generated to one of the title's (a 4x rate).
 const MOST_GENERATED: u32 = 3;
-#[path="warp.rs"]
+#[path = "warp.rs"]
 pub(crate) mod warp;
 pub fn set_late_look(
     pose: fn() -> Option<[i64; 3]>,
@@ -136,10 +136,12 @@ pub enum Generator {
     Dlss,
     /// AMD's, through its FidelityFX runtime ([`crate::fsrfg`]).
     Fsr,
+    /// Intel's XeSS Frame Generation ([`crate::xefg`]).
+    Xefg,
 }
 
 impl Generator {
-    const BOTH: [Generator; 2] = [Generator::Dlss, Generator::Fsr];
+    const ALL: [Generator; 3] = [Generator::Dlss, Generator::Fsr, Generator::Xefg];
 
     fn index(self) -> usize {
         self as usize
@@ -149,6 +151,7 @@ impl Generator {
         match self {
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
+            Generator::Xefg => "XeFG",
         }
     }
 }
@@ -156,13 +159,12 @@ impl Generator {
 /// The count last given to [`ask`].
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
-/// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 0 the
-/// default.
+/// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 XeFG, 0 default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
-static OFFERED: [OnceLock<Result<u32, String>>; 2] = [OnceLock::new(), OnceLock::new()];
+static OFFERED: [OnceLock<Result<u32, String>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -170,7 +172,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+static GAVE_UP: [OnceLock<String>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -217,6 +219,7 @@ fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
+        3 => Generator::Xefg,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
@@ -253,7 +256,7 @@ pub fn ask(count: u32) -> u32 {
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=2)) => n,
+            Some(n @ (1..=3)) => n,
             _ => 0,
         },
         Relaxed,
@@ -283,6 +286,7 @@ pub fn status() -> String {
         match generator {
             Generator::Dlss => format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1),
             Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
+            Generator::Xefg => format!("Intel XeFG generates {count} to each frame ({}x).", count + 1),
         }
     };
     if asked > most {
@@ -307,7 +311,6 @@ fn asked() -> u32 {
 
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
-
     let generator = chosen();
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
@@ -329,7 +332,7 @@ pub fn generated_each() -> u32 {
 
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
-    Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
+    Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -363,11 +366,12 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 /// each generator's answer, and what frame generation starts with.
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
-    for generator in Generator::BOTH {
+    for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
             .get_or_init(|| match generator {
                 Generator::Dlss => available_dlss(),
                 Generator::Fsr => available_fsr(),
+                Generator::Xefg => available_xefg(),
             })
             .clone();
         let name = generator.name();
@@ -376,8 +380,8 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
+                    Generator::Dlss | Generator::Xefg => String::new(),
                 }
             ),
             Err(why) => format!("frame generation by {name} not there: {why}"),
@@ -403,6 +407,9 @@ fn available_dlss() -> Result<u32, String> {
     if !crate::streamline::active() {
         return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
     }
+    if !crate::streamline::dlssg_supported() {
+        return Err("DLSS-G plugin or hardware support is unavailable on this adapter".to_owned());
+    }
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
@@ -411,6 +418,10 @@ fn available_dlss() -> Result<u32, String> {
     // a lower cap early). Offer up to `MOST_GENERATED`; the present thread
     // queries Streamline's exact max on the first present (`DLSS_MOST`).
     Ok(MOST_GENERATED)
+}
+
+fn available_xefg() -> Result<u32, String> {
+    crate::xefg::prepare()
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -489,11 +500,11 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static GENERATED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static FAILED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -571,8 +582,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    let for_warp=generated_each()==0;
-    if for_warp && !warp::available(){return}
+    let for_warp = generated_each() == 0;
+    if for_warp && !warp::available() {
+        return;
+    }
     let _zone = victory_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
@@ -639,12 +652,12 @@ pub(crate) fn submitted(lists: &[This]) {
     for &list in lists {
         if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
             let (_, mut inputs) = pending.remove(i);
-            let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
             if inputs.for_warp {
-                *held(&warp::CURRENT)=Some(inputs);
+                *held(&warp::CURRENT) = Some(inputs);
             } else {
+                let mut submitted = held(&SUBMITTED);
+                // A dispatch no present took: its reset still counts.
+                inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
                 *submitted = Some(inputs);
             }
         }
@@ -1122,10 +1135,10 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
-    *held(&warp::CURRENT)=None;
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
+    *held(&warp::CURRENT) = None;
     *held(&COPIES) = None;
 }
 
@@ -1224,22 +1237,6 @@ pub(crate) fn present(
         if !valid_hwnd {
             window_closed();
             return false;
-        }
-        // Query Streamline's real MFG max once on the present thread after
-        // swapchain creation, even if FG starts off, so the menu shows 4x.
-        if DLSS_MOST.load(Relaxed) == 0 && crate::streamline::active() {
-            static PROBED: AtomicBool = AtomicBool::new(false);
-            if !PROBED.swap(true, Relaxed)
-                && let Some((_, _, most)) = crate::streamline::dlssg_state()
-                && most != 0
-            {
-                DLSS_MOST.store(most.clamp(1, MOST_GENERATED), Relaxed);
-                tracing::info!(
-                    most_generated = most,
-                    "DLSS frame generation: queried hardware max on present thread (up to {}x)",
-                    most.clamp(1, MOST_GENERATED) + 1
-                );
-            }
         }
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
@@ -1522,7 +1519,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -1650,11 +1647,29 @@ fn streamline_frame(
         }
         // Warp the base colour before Streamline sees it. Keep depth and vectors in
         // their original camera space, and compose interface planes afterwards.
-        if allow_warp && let Some(colour)=&hudless {
-            warped=warp::record(list,colour,PICTURE_REST,&inputs,&view,window,format,true);
+        if allow_warp && let Some(colour) = &hudless {
+            warped = warp::record(list, colour, PICTURE_REST, &inputs, &view, window, format, true);
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
-        tagged = crate::streamline::tag(
+        let ui_overlay = crate::reflex::frame_warp_active().then(|| over.first()).flatten();
+        if let Some((ui_tex, _)) = ui_overlay {
+            let (ui_read, _) = crate::barriers::bracket(ui_tex, crate::barriers::ACCESS_SHADER_RESOURCE);
+            crate::barriers::record_textures(list, &ui_read);
+        }
+        let extra = ui_overlay
+            .map(|(ui_tex, _)| {
+                (
+                    crate::streamline::Tag {
+                        texture: &ui_tex.texture,
+                        state: OVER_REST.0 as u32,
+                        extent: extent(window[0], window[1]),
+                    },
+                    crate::streamline::BUFFER_UI_COLOR_AND_ALPHA,
+                )
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        tagged = crate::streamline::tag_extra(
             frame,
             list,
             crate::streamline::Tag {
@@ -1672,9 +1687,14 @@ fn streamline_frame(
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
             }),
+            &extra,
         );
+        if let Some((ui_tex, _)) = ui_overlay {
+            let (_, ui_unread) = crate::barriers::bracket(ui_tex, crate::barriers::ACCESS_SHADER_RESOURCE);
+            crate::barriers::record_textures(list, &ui_unread);
+        }
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone(),warped.clone())));
+    p.retire(Box::new((hudless.clone(), inputs.copies.clone(), warped.clone())));
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }

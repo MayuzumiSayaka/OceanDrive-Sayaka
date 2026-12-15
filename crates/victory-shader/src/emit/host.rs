@@ -16,6 +16,93 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdapterCaps {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub wave_min: u32,
+    pub wave_max: u32,
+    pub byte_offset_views: bool,
+}
+
+pub fn parse_adapter_index(raw: Option<&str>) -> Option<u32> {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+fn is_software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+}
+
+/// Selects the host D3D12 adapter cleanly: `VICTORY_WARP=1` uses WARP;
+/// `VICTORY_ADAPTER_INDEX=N` picks adapter `N`; otherwise uses
+/// `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`, skipping software/WARP adapters.
+pub fn select_adapter(warp: bool, adapter_index: Option<u32>) -> Result<(IDXGIAdapter1, Option<(u32, u32)>), String> {
+    // SAFETY: standard DXGI factory & adapter enumeration.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+        if warp {
+            let adapter: IDXGIAdapter1 = factory
+                .EnumWarpAdapter::<IDXGIAdapter1>()
+                .map_err(err)?;
+            let ids = adapter.GetDesc1().ok().map(|d| (d.VendorId, d.DeviceId));
+            return Ok((adapter, ids));
+        }
+        if let Some(index) = adapter_index {
+            let adapter: IDXGIAdapter1 = factory.EnumAdapters1(index).map_err(err)?;
+            let desc = adapter.GetDesc1().map_err(err)?;
+            return Ok((adapter, Some((desc.VendorId, desc.DeviceId))));
+        }
+        if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
+            let mut i = 0u32;
+            while let Ok(adapter) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) {
+                i += 1;
+                if let Ok(desc) = adapter.GetDesc1()
+                    && !is_software_adapter(&desc)
+                {
+                    return Ok((adapter, Some((desc.VendorId, desc.DeviceId))));
+                }
+            }
+        }
+        let mut i = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            if let Ok(desc) = adapter.GetDesc1()
+                && !is_software_adapter(&desc)
+            {
+                return Ok((adapter, Some((desc.VendorId, desc.DeviceId))));
+            }
+        }
+        Err("no hardware D3D12 graphics adapter found".to_owned())
+    }
+}
+
+/// Queries vendor/device IDs, wave lane range, and byte-offset-view capability
+/// on `device` so shader translation matches live runtime settings.
+pub fn probe_device_caps(device: &ID3D12Device) -> AdapterCaps {
+    // SAFETY: plain DXGI/D3D12 feature queries on live `device`.
+    unsafe {
+        let (vendor_id, device_id) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .map_or((0, 0), |d| (d.VendorId, d.DeviceId));
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let (wave_min, wave_max) = if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
+            .is_ok()
+        {
+            (o1.WaveLaneCountMin.max(1), o1.WaveLaneCountMax.max(32))
+        } else {
+            (32, 32)
+        };
+        let mut options = [0i32; 4];
+        let byte_offset_views = device
+            .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+            .is_ok()
+            && options[1] != 0;
+        AdapterCaps { vendor_id, device_id, wave_min, wave_max, byte_offset_views }
+    }
+}
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -62,9 +149,11 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
-    /// The default adapter, or WARP with `VICTORY_WARP=1`.
+    /// The high-performance hardware adapter (or WARP with `VICTORY_WARP=1`, or
+    /// `VICTORY_ADAPTER_INDEX=N`).
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        let index = parse_adapter_index(std::env::var("VICTORY_ADAPTER_INDEX").ok().as_deref());
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
@@ -77,28 +166,9 @@ impl Host {
                     debug.EnableDebugLayer();
                 }
             }
+            let (adapter, _) = select_adapter(warp, index)?;
             let mut device: Option<ID3D12Device> = None;
-            if warp {
-                let factory: IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-            } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                // A machine without a graphics card gives the software
-                // adapter as its default device: that is no hardware
-                // device, and is refused as where there is none.
-                if let Some(made) = &device {
-                    let factory: IDXGIFactory4 =
-                        CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                        && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                    {
-                        return Err("the default device is the software adapter".to_owned());
-                    }
-                }
-            }
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             let device = device.ok_or("no device")?;
             let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
                 HighestShaderModel: D3D_SHADER_MODEL_6_6,

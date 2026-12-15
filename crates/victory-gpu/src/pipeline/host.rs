@@ -108,10 +108,29 @@ impl GraphicsState {
             && self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.targets.NumRenderTargets > 0
     }
-    pub(crate) fn depth_only(&self) -> bool {
-        self.targets.NumRenderTargets == 0 && self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN
+
+    /// Whether this pipeline writes depth with no active color render target writes
+    /// (depth pre-pass, HZB/depth-pyramid, shadow casters): must never be dropped async.
+    pub(crate) fn is_depth_only_or_zero_color_write(&self) -> bool {
+        if !self.writes_depth() || self.depth_format == DXGI_FORMAT_UNKNOWN {
+            return false;
+        }
+        let n = self.targets.NumRenderTargets.min(8) as usize;
+        n == 0 || (0..n).all(|i| self.blend.RenderTarget[i].RenderTargetWriteMask == 0)
     }
 
+    pub(crate) fn writes_depth(&self) -> bool {
+        self.depth.DepthEnable.as_bool() && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_depth_state(depth_format: DXGI_FORMAT, num_rts: u32, write_mask: u8) -> Self {
+        let mut s = Self::default();
+        s.depth_format = depth_format;
+        s.targets.NumRenderTargets = num_rts;
+        s.blend.RenderTarget[0].RenderTargetWriteMask = write_mask;
+        s
+    }
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.
@@ -139,6 +158,20 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
             | DXGI_FORMAT_R16_SINT
             | DXGI_FORMAT_R8_UINT
             | DXGI_FORMAT_R8_SINT
+    )
+}
+
+fn is_hdr_rt_format(f: DXGI_FORMAT) -> bool {
+    matches!(
+        f,
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R10G10B10A2_UNORM
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16_FLOAT
     )
 }
 
@@ -753,6 +786,11 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Depth-tested color pass (3D geometry/G-buffer) eligible for VRS.
+    pub(crate) depth_tested_color: bool,
+    /// Multi-target or HDR color pixel pass (covers deferred lighting / GI / sky)
+    /// while excluding single-target LDR UI/HUD and depth-only passes.
+    pub(crate) hdr_color_pass: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -883,6 +921,7 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
+            let _stage_stores = translated.stores;
             let t = &translated.host;
             let user_slot_mask = t.user_data.iter().fold(0u64, |mask, u| {
                 if u.slot < 64
@@ -1119,8 +1158,10 @@ impl HostPipeline {
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    super::seh::guarded_pso("compute", || unsafe {
+                        host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    })
                 },
             );
             let pso = match made {
@@ -1147,6 +1188,8 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                depth_tested_color: false,
+                hdr_color_pass: false,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1169,6 +1212,10 @@ impl HostPipeline {
         } else {
             false
         };
+        let depth_tested_color = has_pixel && g.is_depth_tested_geometry() && g.targets.NumRenderTargets > 0;
+        let hdr_color_pass = has_pixel
+            && g.targets.NumRenderTargets >= 1
+            && (g.targets.NumRenderTargets >= 2 || is_hdr_rt_format(g.targets.RTFormats[0]));
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state: Cow<'_, str> = if quad {
@@ -1213,6 +1260,8 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                depth_tested_color,
+                hdr_color_pass,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1300,8 +1349,10 @@ impl HostPipeline {
                 "graphics",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    super::seh::guarded_pso("graphics", || unsafe {
+                        host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    })
                 },
             )
         };
@@ -1360,6 +1411,8 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            depth_tested_color,
+            hdr_color_pass,
             card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -1444,7 +1497,7 @@ fn stream_pipeline<S>(
         kind,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => super::seh::guarded_pso(kind, || unsafe { device.CreatePipelineState(&desc) }),
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1457,7 +1510,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                super::seh::guarded_pso(kind, || unsafe { device.CreatePipelineState(&desc) })
             }
         },
     )

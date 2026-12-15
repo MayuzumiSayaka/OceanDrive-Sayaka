@@ -522,6 +522,8 @@ pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// Tiled bytes in `buffer` at `offset` to be GPU-compute detiled before copying into `into`.
+    GpuDetile { into: Arc<Hosted>, buffer: ID3D12Resource, offset: u64, plan: crate::detile_gpu::Plan },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -1332,6 +1334,36 @@ fn detile(
     }
     if parts.is_empty() {
         return d;
+    }
+    if whole && !hashes && (!cpu || !parts.iter().any(|p| p.0 == 0)) && crate::detile_gpu::available() {
+        let detile_parts: Vec<crate::texture::Part> = parts
+            .iter()
+            .map(|&(mip, slice, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice, footprint, rows })
+            .collect();
+        let subs: Vec<u32> = parts.iter().map(|p| p.2).collect();
+        if let Some(plan) = crate::detile_gpu::plan_parts(layout, &detile_parts, &subs, 0, bytes.len() as u64, total)
+            && (bytes.len() as u64) >= plan.span_start + plan.span_len
+        {
+            let Some((buffer, at, data)) = crate::texevents::upload_memory(plan.span_len) else {
+                add(NO_UPLOAD, 1);
+                return d;
+            };
+            // SAFETY: `data` has `plan.span_len` bytes of mapped upload memory and `bytes` covers `span_start..span_start+span_len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(plan.span_start as usize),
+                    data,
+                    plan.span_len as usize,
+                );
+            }
+            for &(level, slice, _, f, rows, _) in &parts {
+                d.done.push((level, slice));
+                add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            }
+            d.upload = Some(Op::GpuDetile { into: hosted.clone(), buffer, offset: at, plan });
+            d.base = data.wrapping_sub(at as usize).cast_const();
+            return d;
+        }
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);

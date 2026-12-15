@@ -38,9 +38,12 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock, atomic::{AtomicU8, Ordering::Relaxed}};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_STATES, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
@@ -57,8 +60,105 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn victory_d3d12ma_try_texture(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+    ) -> HRESULT;
+    fn victory_d3d12ma_pool_free(heaps: *mut c_void, pool_index: i32, free_bytes: *mut u64);
+    fn victory_d3d12ma_pregrow(heaps: *mut c_void, pool_index: i32) -> HRESULT;
     fn victory_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn victory_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+}
+
+pub(crate) fn grow_one_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::detile_gpu::parse_opt_out(std::env::var("VICTORY_HEAP_GROW_ONE").ok().as_deref());
+        tracing::info!(enabled = on, "placed textures: VICTORY_HEAP_GROW_ONE");
+        on
+    })
+}
+
+/// Coordinates single-flight heap growth: try existing heaps without blocking;
+/// on miss, serialize under `lock` and re-check existing heaps before creating a new one.
+struct GrowGate {
+    lock: Mutex<()>,
+}
+
+impl GrowGate {
+    const fn new() -> Self {
+        Self { lock: Mutex::new(()) }
+    }
+
+    fn run<R>(&self, mut try_fast: impl FnMut() -> Option<R>, grow: impl FnOnce() -> R) -> R {
+        if let Some(hit) = try_fast() {
+            return hit;
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = try_fast() {
+            return hit;
+        }
+        grow()
+    }
+}
+
+static GROW_GATE: GrowGate = GrowGate::new();
+static PREGROW_MASK: AtomicU8 = AtomicU8::new(0);
+static PREGROW_SIGNAL: Mutex<()> = Mutex::new(());
+static PREGROW_CV: Condvar = Condvar::new();
+
+fn start_pregrow_worker() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("victory-heap-grow".into()).spawn(|| {
+            loop {
+                let mask = {
+                    let mut g = PREGROW_SIGNAL.lock().unwrap_or_else(|e| e.into_inner());
+                    while PREGROW_MASK.load(Relaxed) == 0 {
+                        g = PREGROW_CV.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                    PREGROW_MASK.swap(0, Relaxed)
+                };
+                let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { continue };
+                if !crate::cardmem::may_grow(BLOCK) {
+                    continue;
+                }
+                for pool_idx in 0..3 {
+                    if (mask & (1 << pool_idx)) != 0 {
+                        let _guard = GROW_GATE.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if crate::cardmem::may_grow(BLOCK) {
+                            // SAFETY: allocator lives for the run and `GROW_GATE` serializes pregrow.
+                            let _ = unsafe { victory_d3d12ma_pregrow(allocator.0, pool_idx) };
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn maybe_request_pregrow(allocator: &Allocator, desc: &D3D12_RESOURCE_DESC) {
+    if !crate::cardmem::may_grow(BLOCK) {
+        return;
+    }
+    let target = (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0;
+    let pool_idx = if target { 1 } else { 0 };
+    let mut free = 0u64;
+    // SAFETY: `allocator` is live for the run.
+    unsafe { victory_d3d12ma_pool_free(allocator.0, pool_idx, &mut free) };
+    if free < BLOCK / 4 {
+        start_pregrow_worker();
+        if PREGROW_MASK.fetch_or(1 << pool_idx, Relaxed) == 0 {
+            let _g = PREGROW_SIGNAL.lock().unwrap_or_else(|e| e.into_inner());
+            PREGROW_CV.notify_one();
+        }
+    }
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -118,23 +218,66 @@ pub(crate) fn texture(
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let allocator = allocator(host)?;
-    let mut texture = std::ptr::null_mut();
-    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
-    // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
-    let made = unsafe {
-        victory_d3d12ma_texture(
-            allocator.0,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow.into(),
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
+    let (made, texture, bytes, how, saved) = if grow_one_enabled() {
+        // SAFETY: `desc` is non-null from caller and valid through the call.
+        maybe_request_pregrow(allocator, unsafe { &*desc });
+        GROW_GATE.run(
+            || {
+                let (mut t, mut b, mut h, mut s) = (std::ptr::null_mut(), 0u64, 0u32, 0u64);
+                // SAFETY: allocator and device are live; `desc` lives through the call.
+                let hr = unsafe {
+                    victory_d3d12ma_try_texture(
+                        allocator.0,
+                        host.device.as_raw(),
+                        desc,
+                        state.0,
+                        &mut t,
+                        &mut b,
+                        &mut h,
+                        &mut s,
+                    )
+                };
+                (hr.is_ok() && !t.is_null()).then_some((hr, t, b, h, s))
+            },
+            || {
+                let (mut t, mut b, mut h, mut s) = (std::ptr::null_mut(), 0u64, 0u32, 0u64);
+                let grow = crate::cardmem::may_grow(BLOCK);
+                // SAFETY: allocator and device are live; `GROW_GATE` serializes heap growth.
+                let hr = unsafe {
+                    victory_d3d12ma_texture(
+                        allocator.0,
+                        host.device.as_raw(),
+                        desc,
+                        state.0,
+                        grow.into(),
+                        &mut t,
+                        &mut b,
+                        &mut h,
+                        &mut s,
+                    )
+                };
+                (hr, t, b, h, s)
+            },
         )
+    } else {
+        let (mut t, mut b, mut h, mut s) = (std::ptr::null_mut(), 0u64, 0u32, 0u64);
+        let grow = crate::cardmem::may_grow(BLOCK);
+        // SAFETY: the allocator and the device are live; `desc` is a whole
+        // description the caller holds; the out pointers are ours.
+        let hr = unsafe {
+            victory_d3d12ma_texture(
+                allocator.0,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut t,
+                &mut b,
+                &mut h,
+                &mut s,
+            )
+        };
+        (hr, t, b, h, s)
     };
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -188,4 +331,53 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         victory_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    #[test]
+    fn grow_gate_serializes_growth_so_second_waiter_reuses_grown_room() {
+        let gate = Arc::new(GrowGate::new());
+        let cap = Arc::new(AtomicUsize::new(0));
+        let growths = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let gate = gate.clone();
+                let cap = cap.clone();
+                let growths = growths.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    gate.run(
+                        || loop {
+                            let cur = cap.load(Ordering::Acquire);
+                            if cur == 0 {
+                                return None;
+                            }
+                            if cap.compare_exchange(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                                return Some(true);
+                            }
+                        },
+                        || {
+                            growths.fetch_add(1, Ordering::SeqCst);
+                            cap.fetch_add(7, Ordering::Release);
+                            true
+                        },
+                    )
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(h.join().unwrap());
+        }
+        assert_eq!(growths.load(Ordering::SeqCst), 1);
+    }
 }

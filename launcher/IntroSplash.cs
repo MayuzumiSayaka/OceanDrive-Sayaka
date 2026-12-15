@@ -577,8 +577,7 @@ namespace OceanDrive
                 }
             }
 
-            bool forceScare = Environment.GetEnvironmentVariable("OCEANDRIVE_FORCE_JUMPSCARE") == "1";
-            bool jumpscare = forceScare || (new Random().Next(10) == 0);
+            bool jumpscare = false;
 
             SoundPlayer player = null;
             MemoryStream wav = null;

@@ -147,6 +147,9 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Mapped `GPU_UPLOAD` VRAM region with hazard tracking (`VICTORY_HEAP_DIRECT`,
+    /// `VICTORY_OBJECT_DIRECT`).
+    direct: Option<Arc<crate::direct_gate::DirectRegion>>,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -1939,6 +1942,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            direct: None,
         }
     }
 
@@ -2049,7 +2053,20 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let (buffer, heap, direct) = if crate::direct_gate::heap_direct_enabled()
+            && let Some((b, h, ptr)) =
+                host()?.gpu_upload_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)
+        {
+            crate::heapfeed::note_direct_fed();
+            (
+                b,
+                h,
+                Some(Arc::new(crate::direct_gate::DirectRegion::new_paged(ptr, size))),
+            )
+        } else {
+            let (b, h) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+            (b, h, None)
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2057,8 +2074,13 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.direct = direct;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    pub(crate) fn direct_region(&self) -> Option<&Arc<crate::direct_gate::DirectRegion>> {
+        self.direct.as_ref()
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -2169,13 +2191,25 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let (buffer, direct) = if crate::direct_gate::object_direct_enabled()
+            && crate::cardmem::may_place(size)
+            && let Some((b, ptr)) = host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+        {
+            HAS_DIRECT_OBJECTS.store(true, Ordering::Release);
+            (
+                b,
+                Some(Arc::new(crate::direct_gate::DirectRegion::new_single(ptr, size))),
+            )
+        } else {
+            (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None)
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.direct = direct;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -3850,10 +3884,70 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+static HAS_DIRECT_OBJECTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIRECT_OBJECTS: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+fn record_direct_object(shadow: &Arc<Shadow>) {
+    let mut list = DIRECT_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let ptr = Arc::as_ptr(shadow);
+    if !list.iter().any(|w| w.as_ptr() == ptr) {
+        list.push(Arc::downgrade(shadow));
+    }
+}
+
+pub(crate) fn on_direct_objects_submit(number: u64) {
+    if !HAS_DIRECT_OBJECTS.load(Ordering::Acquire) {
+        return;
+    }
+    let mut list = DIRECT_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|w| {
+        if let Some(s) = w.upgrade() {
+            if let Some(d) = s.direct_region() {
+                d.gate.on_submit(number);
+            }
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn try_direct_object_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
+    let (Some(direct), Some(object)) = (shadow.direct_region(), shadow.uploaded.as_ref()) else {
+        return false;
+    };
+    let sent_why = match why {
+        Upload::First => crate::bufobj::Sent::First,
+        Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+    };
+    let finished = crate::host::finished();
+    let written = direct.try_write_with(0, shadow.len, finished, |dst| {
+        let ok = crate::host::read_title(shadow.start as *const u8, dst);
+        if ok {
+            crate::bufobj::sent(object, sent_why, dst);
+        } else {
+            dst.fill(0);
+            crate::bufobj::sent(object, sent_why, dst);
+        }
+        true
+    });
+    if written {
+        record_direct_object(shadow);
+    }
+    written
+}
+
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if try_direct_object_upload(shadow, why) {
+            return;
+        }
+        if let Some(direct) = shadow.direct_region() {
+            direct.gate.mark_staged_queued(0, shadow.len);
+        }
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
@@ -3950,6 +4044,9 @@ fn owned_upload_held(
         }
     }
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    if let Some(direct) = shadow.direct_region() {
+        direct.gate.mark_staged_queued(0, shadow.len);
+    }
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -3970,6 +4067,9 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+        if let Some(direct) = send.copy.direct_region() {
+            direct.gate.mark_staged_sent(0, send.copy.len, number);
+        }
     }
     sends
 }
@@ -4543,8 +4643,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // buffer object: their bytes go up once, ahead of the next
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
+            let direct_first = copy.uploaded.is_some() && copy.direct_region().is_some();
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            let sends = if first && !direct_first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -4578,6 +4679,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             drop(map);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                None if direct_first => {
+                    if !try_direct_object_upload(&copy, Upload::First) {
+                        owned_upload(&copy, Upload::First);
+                    }
+                }
                 None if first => no_upload(&copy),
                 None => {}
             }

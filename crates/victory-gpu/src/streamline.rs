@@ -47,8 +47,11 @@ use windows::core::Interface;
 /// Streamline 2.14.16, the SDK these structures are from.
 const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
 
+const FEATURE_DLSS: u32 = 0;
 const FEATURE_REFLEX: u32 = 3;
 const FEATURE_PCL: u32 = 4;
+const FEATURE_DLSS_RR: u32 = 14;
+const FEATURE_LATEWARP: u32 = 20;
 const FEATURE_DLSS_G: u32 = 1000;
 
 /// `PreferenceFlags`.
@@ -57,9 +60,21 @@ const USE_MANUAL_HOOKING: u64 = 1 << 2;
 /// Needed for slSetTagForFrame (tags by frame token); without it every tag is refused.
 const USE_FRAME_BASED_RESOURCE_TAGGING: u64 = 1 << 7;
 
-const BUFFER_DEPTH: u32 = 0;
-const BUFFER_MOTION_VECTORS: u32 = 1;
-const BUFFER_HUDLESS: u32 = 2;
+pub(crate) const BUFFER_DEPTH: u32 = 0;
+pub(crate) const BUFFER_MOTION_VECTORS: u32 = 1;
+pub(crate) const BUFFER_HUDLESS: u32 = 2;
+pub(crate) const BUFFER_UI_COLOR_AND_ALPHA: u32 = 7;
+pub(crate) const BUFFER_SPECULAR_MOTION_VECTORS: u32 = 13;
+pub(crate) const BUFFER_NORMALS: u32 = 15;
+pub(crate) const BUFFER_ROUGHNESS: u32 = 16;
+pub(crate) const BUFFER_DIFFUSE_ALBEDO: u32 = 17;
+pub(crate) const BUFFER_SPECULAR_ALBEDO: u32 = 18;
+
+const MASK_DLSS: u32 = 1 << 0;
+const MASK_DLSS_G: u32 = 1 << 1;
+const MASK_DLSS_RR: u32 = 1 << 2;
+const MASK_LATEWARP: u32 = 1 << 3;
+const MASK_REFLEX: u32 = 1 << 4;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -282,6 +297,58 @@ struct ReflexOptions {
     id_thread: u32,
 }
 
+/// `sl::DLSSDOptions` (Streamline 2.14 Ray Reconstruction).
+#[repr(C)]
+pub(crate) struct DlssdOptions {
+    base: Base,
+    pub mode: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub sharpness: f32,
+    pub pre_exposure: f32,
+    pub exposure_scale: f32,
+    pub color_buffers_hdr: u32,
+    pub indicator_invert_axis_x: u32,
+    pub indicator_invert_axis_y: u32,
+    pub normal_roughness_mode: u32,
+    pub world_to_view_matrix: [f32; 16],
+    pub view_to_world_matrix: [f32; 16],
+    pub use_auto_exposure: u32,
+    pub alpha_upscaling_enabled: u32,
+    pub presets: [u32; 7],
+}
+
+impl Default for DlssdOptions {
+    fn default() -> Self {
+        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        Self {
+            base: Base::new(Guid(0xfd5b8a42, 0x7109, 0x4124, [0x92, 0x3b, 0x6b, 0xa2, 0x2e, 0x4b, 0x19, 0x11]), 2),
+            mode: 0,
+            output_width: 0,
+            output_height: 0,
+            sharpness: 0.0,
+            pre_exposure: 1.0,
+            exposure_scale: 1.0,
+            color_buffers_hdr: 1,
+            indicator_invert_axis_x: 0,
+            indicator_invert_axis_y: 0,
+            normal_roughness_mode: 1,
+            world_to_view_matrix: identity,
+            view_to_world_matrix: identity,
+            use_auto_exposure: 1,
+            alpha_upscaling_enabled: 0,
+            presets: [0; 7],
+        }
+    }
+}
+
+/// `sl::LatewarpOptions` (Streamline 2.14 Reflex 2 Frame Warp).
+#[repr(C)]
+struct LatewarpOptions {
+    base: Base,
+    latewarp_active: u32,
+}
+
 const _: () = {
     assert!(size_of::<Base>() == 32);
     assert!(size_of::<Preferences>() == 144);
@@ -293,6 +360,8 @@ const _: () = {
     assert!(size_of::<DlssgOptions>() == 120);
     assert!(size_of::<DlssgState>() == 88);
     assert!(size_of::<ReflexOptions>() == 48);
+    assert!(size_of::<DlssdOptions>() == 240);
+    assert!(size_of::<LatewarpOptions>() == 40);
 };
 
 type Token = *const c_void;
@@ -302,11 +371,14 @@ struct Api {
     new_frame_token: unsafe extern "C" fn(*mut Token, *const u32) -> i32,
     set_constants: unsafe extern "C" fn(*const Constants, Token, *const Viewport) -> i32,
     set_tag_for_frame: unsafe extern "C" fn(Token, *const Viewport, *const ResourceTag, u32, *mut c_void) -> i32,
-    dlssg_set_options: unsafe extern "C" fn(*const Viewport, *const DlssgOptions) -> i32,
-    dlssg_get_state: unsafe extern "C" fn(*const Viewport, *mut DlssgState, *const DlssgOptions) -> i32,
-    reflex_set_options: unsafe extern "C" fn(*const ReflexOptions) -> i32,
-    reflex_sleep: unsafe extern "C" fn(Token) -> i32,
-    pcl_set_marker: unsafe extern "C" fn(u32, Token) -> i32,
+    dlssg_set_options: Option<unsafe extern "C" fn(*const Viewport, *const DlssgOptions) -> i32>,
+    dlssg_get_state: Option<unsafe extern "C" fn(*const Viewport, *mut DlssgState, *const DlssgOptions) -> i32>,
+    dlssd_set_options: Option<unsafe extern "C" fn(*const Viewport, *const DlssdOptions) -> i32>,
+    latewarp_set_options: Option<unsafe extern "C" fn(*const Viewport, *const LatewarpOptions) -> i32>,
+    reflex_set_options: Option<unsafe extern "C" fn(*const ReflexOptions) -> i32>,
+    reflex_sleep: Option<unsafe extern "C" fn(Token) -> i32>,
+    pcl_set_marker: Option<unsafe extern "C" fn(u32, Token) -> i32>,
+    features: u32,
 }
 
 // SAFETY: function pointers into a library loaded for the whole run.
@@ -319,6 +391,18 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// through it and DLSS frame generation is there.
 pub fn active() -> bool {
     matches!(API.get(), Some(Ok(_)))
+}
+
+pub(crate) fn dlssg_supported() -> bool {
+    api().is_some_and(|a| a.features & MASK_DLSS_G != 0 && a.dlssg_set_options.is_some())
+}
+
+pub(crate) fn dlss_rr_supported() -> bool {
+    api().is_some_and(|a| a.features & MASK_DLSS_RR != 0 && a.dlssd_set_options.is_some())
+}
+
+pub(crate) fn latewarp_supported() -> bool {
+    api().is_some_and(|a| a.features & MASK_LATEWARP != 0 && a.latewarp_set_options.is_some())
 }
 
 fn api() -> Option<&'static Api> {
@@ -504,7 +588,14 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
             .collect::<Vec<_>>()
             .into_boxed_slice(),
     );
-    let features: &'static [u32; 3] = &[FEATURE_DLSS_G, FEATURE_REFLEX, FEATURE_PCL];
+    let features: &'static [u32; 6] = &[
+        FEATURE_DLSS_G,
+        FEATURE_REFLEX,
+        FEATURE_PCL,
+        FEATURE_DLSS,
+        FEATURE_DLSS_RR,
+        FEATURE_LATEWARP,
+    ];
     let preferences = Preferences {
         base: Base::new(Guid(0x1ca10965, 0xbf8e, 0x432b, [0x8d, 0xa1, 0x67, 0x16, 0xd8, 0x79, 0xfb, 0x14]), 1),
         show_console: false,
@@ -531,11 +622,9 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     if result != 0 {
         return Err(format!("slInit: result {result} (sl_result.h)"));
     }
-    // From here Streamline is initialised: all of it is there, or it is
-    // shut down again and the run goes on without it.
+    // From here Streamline is initialised: keep it alive if any supported
+    // feature plugin loads cleanly; shut down only if nothing usable is supported.
     let set_up = || -> Result<Api, String> {
-        // Frame generation on this card, system and driver, before anything
-        // is made for it: the card the host device is on.
         // SAFETY: the host device.
         let mut luid = unsafe { device.GetAdapterLuid() };
         let adapter = AdapterInfo {
@@ -544,57 +633,72 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
             device_luid_size_in_bytes: size_of_val(&luid) as u32,
             vk_physical_device: std::ptr::null_mut(),
         };
-        // SAFETY: an adapter description of the SDK's layout, alive for the call.
-        let result = unsafe { supported(FEATURE_DLSS_G, &adapter) };
-        if result != 0 {
-            return Err(format!(
-                "DLSS frame generation is not supported here: slIsFeatureSupported result {result} (sl_result.h: 2 the \
-                 driver is too old, 3 the system is, 4 hardware-accelerated GPU scheduling is off, 6 or 7 not on this \
-                 card)"
-            ));
+        let mut mask = 0u32;
+        // SAFETY: adapter description lives for each query.
+        unsafe {
+            if supported(FEATURE_DLSS, &adapter) == 0 {
+                mask |= MASK_DLSS;
+            }
+            let dlssg_res = supported(FEATURE_DLSS_G, &adapter);
+            if dlssg_res == 0 {
+                mask |= MASK_DLSS_G;
+            } else {
+                tracing::debug!(result = dlssg_res, "Streamline: DLSS-G unsupported on this adapter");
+            }
+            if supported(FEATURE_DLSS_RR, &adapter) == 0 {
+                mask |= MASK_DLSS_RR;
+            }
+            if supported(FEATURE_LATEWARP, &adapter) == 0 {
+                mask |= MASK_LATEWARP;
+            }
+            if supported(FEATURE_REFLEX, &adapter) == 0 {
+                mask |= MASK_REFLEX;
+            }
+        }
+        if mask & (MASK_DLSS_G | MASK_DLSS_RR | MASK_LATEWARP | MASK_REFLEX) == 0 {
+            return Err("Streamline: no supported features (DLSS-G / DLSS-RR / Latewarp / Reflex) on this adapter".into());
         }
         // SAFETY: the host device, which lives as long as the process.
         let result = unsafe { set_device(device.as_raw()) };
         if result != 0 {
             return Err(format!("slSetD3DDevice: result {result}"));
         }
-        let function = |feature: u32, name: &CStr| {
+        let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
             let mut f = std::ptr::null_mut();
             // SAFETY: a feature number, a terminated name and the out pointer.
             let result = unsafe { feature_function(feature, name.as_ptr(), &mut f) };
-            if result != 0 || f.is_null() {
-                Err(format!("{}: result {result} (is its plugin in the folder?)", name.to_string_lossy()))
-            } else {
-                Ok(f)
-            }
+            (result == 0 && !f.is_null()).then_some(f)
         };
-        // SAFETY: each is the feature's function of that name, with its
-        // signature from the SDK's `sl_dlss_g.h`, `sl_reflex.h` and `sl_pcl.h`.
+        // SAFETY: each symbol is resolved from Streamline's plugin exports with matching SDK signatures.
         let api = unsafe {
+            let dlssg_set_options = (mask & MASK_DLSS_G != 0)
+                .then(|| function(FEATURE_DLSS_G, c"slDLSSGSetOptions").map(|f| std::mem::transmute(f)))
+                .flatten();
+            let dlssg_get_state = (mask & MASK_DLSS_G != 0)
+                .then(|| function(FEATURE_DLSS_G, c"slDLSSGGetState").map(|f| std::mem::transmute(f)))
+                .flatten();
+            let dlssd_set_options = (mask & MASK_DLSS_RR != 0)
+                .then(|| function(FEATURE_DLSS_RR, c"slDLSSDSetOptions").map(|f| std::mem::transmute(f)))
+                .flatten();
+            let latewarp_set_options = (mask & MASK_LATEWARP != 0)
+                .then(|| function(FEATURE_LATEWARP, c"slLatewarpSetOptions").map(|f| std::mem::transmute(f)))
+                .flatten();
+            let reflex_set_options = function(FEATURE_REFLEX, c"slReflexSetOptions").map(|f| std::mem::transmute(f));
+            let reflex_sleep = function(FEATURE_REFLEX, c"slReflexSleep").map(|f| std::mem::transmute(f));
+            let pcl_set_marker = function(FEATURE_PCL, c"slPCLSetMarker").map(|f| std::mem::transmute(f));
             Api {
                 upgrade_interface,
                 new_frame_token,
                 set_constants,
                 set_tag_for_frame,
-                dlssg_set_options: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const Viewport, *const DlssgOptions) -> i32>(
-                    function(FEATURE_DLSS_G, c"slDLSSGSetOptions")?,
-                ),
-                dlssg_get_state: std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*const Viewport, *mut DlssgState, *const DlssgOptions) -> i32,
-                >(function(FEATURE_DLSS_G, c"slDLSSGGetState")?),
-                reflex_set_options: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const ReflexOptions) -> i32>(function(
-                    FEATURE_REFLEX,
-                    c"slReflexSetOptions",
-                )?),
-                reflex_sleep: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Token) -> i32>(function(
-                    FEATURE_REFLEX,
-                    c"slReflexSleep",
-                )?),
-                pcl_set_marker: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32, Token) -> i32>(function(
-                    FEATURE_PCL,
-                    c"slPCLSetMarker",
-                )?),
+                dlssg_set_options,
+                dlssg_get_state,
+                dlssd_set_options,
+                latewarp_set_options,
+                reflex_set_options,
+                reflex_sleep,
+                pcl_set_marker,
+                features: mask,
             }
         };
         Ok(api)
@@ -724,6 +828,7 @@ fn said(call: &'static str, result: i32) {
 /// False if Streamline refused it.
 pub(crate) fn reflex_mode(mode: u32) -> bool {
     let Some(api) = api() else { return false };
+    let Some(reflex_set_options) = api.reflex_set_options else { return false };
     let options = ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
@@ -733,28 +838,54 @@ pub(crate) fn reflex_mode(mode: u32) -> bool {
         id_thread: 0,
     };
     // SAFETY: options of the SDK's layout, alive for the call.
-    let result = unsafe { (api.reflex_set_options)(&options) };
+    let result = unsafe { reflex_set_options(&options) };
     said("slReflexSetOptions", result);
+    result == 0
+}
+
+pub(crate) fn latewarp_set_options(active: bool) -> bool {
+    let Some(api) = api() else { return false };
+    let Some(set_lw) = api.latewarp_set_options else { return false };
+    let options = LatewarpOptions {
+        base: Base::new(Guid(0x557363a7, 0x9b8e, 0x4c4a, [0x9f, 0x22, 0x18, 0x8c, 0x74, 0x10, 0x6d, 0x01]), 1),
+        latewarp_active: u32::from(active),
+    };
+    let vp = viewport();
+    // SAFETY: `options` and `vp` match Streamline's `slLatewarpSetOptions` ABI.
+    let result = unsafe { set_lw(&vp, &options) };
+    said("slLatewarpSetOptions", result);
+    result == 0
+}
+
+pub(crate) fn dlssd_set_options(options: &DlssdOptions) -> bool {
+    let Some(api) = api() else { return false };
+    let Some(set_rr) = api.dlssd_set_options else { return false };
+    let vp = viewport();
+    // SAFETY: `options` and `vp` match Streamline's `slDLSSDSetOptions` ABI.
+    let result = unsafe { set_rr(&vp, options) };
+    said("slDLSSDSetOptions", result);
     result == 0
 }
 
 /// Reflex's sleep before the simulation of frame `frame`.
 pub(crate) fn reflex_sleep(frame: u64) -> bool {
     let Some(api) = api() else { return false };
+    let Some(sleep) = api.reflex_sleep else { return false };
     let Some(token) = token(api, frame) else { return false };
     // SAFETY: a token Streamline gave.
-    let result = unsafe { (api.reflex_sleep)(token) };
+    let result = unsafe { sleep(token) };
     said("slReflexSleep", result);
     result == 0
 }
 
-/// A latency marker (`PCLMarker`: 0 simulation start .. 6 input sample) for
+/// A latency marker (`PCLMarker`: 0 simulation start .. 5 present end) for
 /// frame `frame`.
 pub(crate) fn marker(kind: u32, frame: u64) -> bool {
     let Some(api) = api() else { return false };
+    let Some(set_marker) = api.pcl_set_marker else { return false };
     let Some(token) = token(api, frame) else { return false };
     // SAFETY: a marker of the enum and a token Streamline gave.
-    let result = unsafe { (api.pcl_set_marker)(kind, token) };
+    let result = unsafe { set_marker(kind, token) };
     said("slPCLSetMarker", result);
     result == 0
 }
@@ -782,6 +913,19 @@ pub(crate) struct Tag<'a> {
 /// HUD-less picture on `list`, which runs before its present: Streamline
 /// copies each there.
 pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
+    tag_extra(frame, list, depth, vectors, hudless, &[])
+}
+
+/// Tags core frame inputs plus optional extra resources (e.g., `BUFFER_UI_COLOR_AND_ALPHA`
+/// for unwarped UI under Frame Warp, or G-buffer textures for Ray Reconstruction).
+pub(crate) fn tag_extra(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    extra: &[(Tag<'_>, u32)],
+) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -811,6 +955,9 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     if let Some(h) = &hudless {
         resources.push((resource(h), BUFFER_HUDLESS, h.extent));
     }
+    for (t, kind) in extra {
+        resources.push((resource(t), *kind, t.extent));
+    }
     let tags: Vec<ResourceTag> = resources
         .iter_mut()
         .map(|(r, kind, extent)| ResourceTag {
@@ -838,6 +985,7 @@ static GIVEN: AtomicU32 = AtomicU32::new(0);
 /// are kept while it is off, so it comes back without a stall.
 pub(crate) fn dlssg(on: bool, count: u32) -> bool {
     let Some(api) = api() else { return false };
+    let Some(dlssg_set_options) = api.dlssg_set_options else { return false };
     let key = 1 + u32::from(on) * 8 + count;
     if GIVEN.load(Relaxed) == key {
         return true;
@@ -867,7 +1015,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
     };
     let viewport = viewport();
     // SAFETY: options of the SDK's layout, alive for the call.
-    let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
+    let result = unsafe { dlssg_set_options(&viewport, &options) };
     said("slDLSSGSetOptions", result);
     if result == 0 {
         GIVEN.store(key, Relaxed);
@@ -881,6 +1029,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
 /// can generate to one.
 pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     let api = api()?;
+    let dlssg_get_state = api.dlssg_get_state?;
     let mut state = DlssgState {
         base: Base::new(Guid(0xcc8ac8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]), 4),
         estimated_vram_usage_in_bytes: 0,
@@ -896,7 +1045,7 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     };
     let viewport = viewport();
     // SAFETY: a state of the SDK's layout for it to write; no options.
-    let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
+    let result = unsafe { dlssg_get_state(&viewport, &mut state, std::ptr::null()) };
     said("slDLSSGGetState", result);
     (result == 0).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
 }

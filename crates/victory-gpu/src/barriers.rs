@@ -241,7 +241,7 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23 | 26 | 29)
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -307,17 +307,25 @@ pub(crate) fn state_layout(state: u32) -> u32 {
     }
 }
 
-/// Whether a texture in host layout `layout` may be used with `access`
-/// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
-/// layout, by the specification's table of the accesses each layout is
-/// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
-    match access {
-        ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
-        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
-        ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
-        _ => false,
+/// Shader and copy accesses allowed by a texture layout on its owning queue.
+/// Only queue-specific COMMON layouts permit UAVs on ordinary textures.
+fn texture_access_mask(layout: u32) -> u32 {
+    const COMMON: u32 = ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE;
+    match layout {
+        LAYOUT_COMMON => COMMON,
+        18 | 24 => COMMON | ACCESS_UNORDERED_ACCESS,
+        LAYOUT_GENERIC_READ | 19 | 25 => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS | 20 | 26 => ACCESS_UNORDERED_ACCESS,
+        LAYOUT_SHADER_RESOURCE | 21 | 27 => ACCESS_SHADER_RESOURCE,
+        LAYOUT_COPY_SOURCE | 22 | 28 => ACCESS_COPY_SOURCE,
+        LAYOUT_COPY_DEST | 23 | 29 => ACCESS_COPY_DEST,
+        _ => 0,
     }
+}
+
+/// Whether a shader or copy access requires no layout change.
+fn holds(layout: u32, access: u32) -> bool {
+    access != ACCESS_COMMON && texture_access_mask(layout) & access == access
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -772,10 +780,12 @@ fn sync_covers(a: u32, b: u32) -> bool {
     }
 }
 
+// Only `COMMON` covers `COMMON` (its zero bitmask would otherwise pass every
+// bitwise subset test and drop real `ACCESS_COMMON` barriers).
 fn access_covers(a: u32, b: u32) -> bool {
     a == b
         || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
-        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && (a & b) == b)
+        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && b != ACCESS_COMMON && (a & b) == b)
 }
 
 fn merge_access(a: u32, b: u32) -> Option<u32> {
@@ -818,16 +828,18 @@ fn dedup_globals(kept: &mut Vec<Global>) {
             merged.push(g);
         }
     }
-    // 2. Drop entries strictly subsumed by another entry in the same call.
+    // 2. Drop entries covered on both sync and both access slots by another
+    //    entry in the same call (mutually equivalent entries keep the earliest).
+    let covers = |a: Global, b: Global| {
+        sync_covers(a.sync[0], b.sync[0])
+            && sync_covers(a.sync[1], b.sync[1])
+            && access_covers(a.access[0], b.access[0])
+            && access_covers(a.access[1], b.access[1])
+    };
     kept.clear();
     for (i, &g) in merged.iter().enumerate() {
         let covered = merged.iter().enumerate().any(|(j, &other)| {
-            i != j
-                && !(g == other && i < j)
-                && sync_covers(other.sync[0], g.sync[0])
-                && sync_covers(other.sync[1], g.sync[1])
-                && access_covers(other.access[0], g.access[0])
-                && access_covers(other.access[1], g.access[1])
+            i != j && covers(other, g) && !(i < j && covers(g, other))
         });
         if !covered {
             kept.push(g);
@@ -1945,6 +1957,24 @@ mod tests {
         let mut subsumed = vec![g1, g3];
         dedup_globals(&mut subsumed);
         assert_eq!(subsumed, vec![g3]);
+
+        // Specific accesses must never claim to cover ACCESS_COMMON (0).
+        assert!(!access_covers(ACCESS_SHADER_RESOURCE, ACCESS_COMMON));
+        assert!(access_covers(ACCESS_COMMON, ACCESS_COMMON));
+        let shading = Global { sync: [SYNC_ALL_SHADING; 2], access: [ACCESS_SHADER_RESOURCE; 2] };
+        let compute = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_COMMON; 2] };
+        for order in [[shading, compute], [compute, shading]] {
+            let mut kept = order.to_vec();
+            dedup_globals(&mut kept);
+            assert_eq!(kept, order);
+        }
+
+        // Mutually equivalent distinct sync representations keep the earliest.
+        let all_a = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_SHADER_RESOURCE; 2] };
+        let all_b = Global { sync: [SYNC_ALL | SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_SHADER_RESOURCE; 2] };
+        let mut equiv = vec![all_a, all_b];
+        dedup_globals(&mut equiv);
+        assert_eq!(equiv, vec![all_a]);
     }
 }
 

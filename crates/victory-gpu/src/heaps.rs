@@ -223,6 +223,92 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+// Cap deferred WDDM heap teardown to 256 MiB total and bypass under VRAM
+// pressure so translator threads avoid synchronous 10-40 ms Create/DestroyHeap
+// stalls during streaming without risking OOM (adapted from skuza-oss/vodka).
+const MAX_DEFERRED_BYTES: u64 = 256 << 20;
+
+struct DeferredBytes<'a> {
+    pending: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl Drop for DeferredBytes<'_> {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn reserve_release(
+    pending: &AtomicU64,
+    bytes: u64,
+    card: Option<crate::cardmem::Figures>,
+) -> Option<DeferredBytes<'_>> {
+    if card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+        return None;
+    }
+    pending
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES)
+        })
+        .ok()?;
+    Some(DeferredBytes { pending, bytes })
+}
+
+struct ReleaseJob {
+    place: crate::hostmem::Place,
+    heap: Option<Heap>,
+    _reservation: Option<DeferredBytes<'static>>,
+}
+
+impl Drop for ReleaseJob {
+    fn drop(&mut self) {
+        if let Some(h) = self.heap.take() {
+            crate::hostmem::heap_of_pieces_gone(self.place, HEAP);
+            COUNT[3].fetch_add(1, Ordering::Relaxed);
+            drop(h);
+        }
+        // Reservation drops only after WDDM heap destruction returns.
+    }
+}
+
+fn retire_heap(kind: usize, heap: Heap) {
+    use std::sync::{OnceLock, mpsc};
+    const REAPER_QUEUE: usize = 8;
+    static REAPER: OnceLock<Option<mpsc::SyncSender<ReleaseJob>>> = OnceLock::new();
+    static PENDING: AtomicU64 = AtomicU64::new(0);
+    let place = if kind == Kind::Card as usize {
+        crate::hostmem::Place::Card
+    } else {
+        crate::hostmem::Place::Pc
+    };
+    let reservation = reserve_release(&PENDING, HEAP, crate::cardmem::figures());
+    let job = ReleaseJob { place, heap: Some(heap), _reservation: reservation };
+    if job._reservation.is_none() {
+        return; // Drops immediately off-lock under VRAM pressure or backlog cap.
+    }
+    let worker = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(REAPER_QUEUE);
+        std::thread::Builder::new()
+            .name("victory-heap-release".into())
+            .spawn(move || {
+                // SAFETY: lowers only this background reaper thread's priority.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                rx.into_iter().for_each(drop);
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(job);
+    }
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
@@ -251,12 +337,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    // Dropped outside the lock (deferred on background reaper when headroom permits).
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        retire_heap(kind, h);
     }
 }
 
@@ -458,4 +541,28 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_release_caps_at_256_mib_and_bypasses_vram_pressure() {
+        use crate::cardmem::Figures;
+        let pending = AtomicU64::new(0);
+        let r1 = reserve_release(&pending, HEAP, None).unwrap();
+        let r2 = reserve_release(&pending, HEAP, None).unwrap();
+        assert_eq!(pending.load(Ordering::Relaxed), 256 << 20);
+        assert!(reserve_release(&pending, STEP, None).is_none());
+        assert!(reserve_release(&pending, u64::MAX, None).is_none());
+        drop(r1);
+        drop(r2);
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+
+        let f = Figures { budget: 12 << 30, system: 16 << 30, used: 0 };
+        assert!(reserve_release(&pending, HEAP, Some(Figures { used: f.target() - 1, ..f })).is_some());
+        assert!(reserve_release(&pending, HEAP, Some(Figures { used: f.target(), ..f })).is_none());
+        assert!(reserve_release(&pending, HEAP, Some(Figures { used: f.budget, ..f })).is_none());
+    }
 }

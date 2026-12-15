@@ -19,7 +19,10 @@ pub(super) fn snapshot_pose() -> Option<[i64; 3]> {
 
 pub(super) fn available() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_FRAME_WARP").as_deref() != Ok("0"))
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FRAME_WARP").as_deref() != Ok("0")
+            && std::env::var("VICTORY_REFLEX_WARP").as_deref() != Ok("0")
+    })
         && !FAILED_WARP.load(Relaxed)
         && LOOK.get().is_some()
         && NGX.get().is_some()

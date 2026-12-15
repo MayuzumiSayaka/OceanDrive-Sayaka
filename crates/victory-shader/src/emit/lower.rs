@@ -249,6 +249,13 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// True when a single 64-lane console wave split into two 32-lane host waves
+    /// places a group barrier inside a loop lanes leave independently.
+    pub loop_barriers: bool,
+    /// True when a single 64-lane console wave split into two 32-lane host waves
+    /// executes >=2 returning LDS counter atomics (which can interleave out of
+    /// order between the two 32-lane waves, blinking/mismatching particle cards).
+    pub split_lds_atomics: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -351,6 +358,349 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+
+fn parse_mesh_exact(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false"
+        )
+    })
+}
+
+std::thread_local! {
+    static FORCE_MESH_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn mesh_exact_enabled() -> bool {
+    FORCE_MESH_EXACT
+        .get()
+        .unwrap_or_else(|| parse_mesh_exact(std::env::var("VICTORY_MESH_EXACT").ok().as_deref()))
+}
+
+#[cfg(test)]
+fn with_mesh_exact<T>(exact: bool, f: impl FnOnce() -> T) -> T {
+    let prev = FORCE_MESH_EXACT.replace(Some(exact));
+    let out = f();
+    FORCE_MESH_EXACT.set(prev);
+    out
+}
+
+fn parse_f16_native(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false"
+        )
+    })
+}
+
+std::thread_local! {
+    static FORCE_F16_NATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn f16_native_enabled() -> bool {
+    FORCE_F16_NATIVE
+        .get()
+        .unwrap_or_else(|| parse_f16_native(std::env::var("VICTORY_F16_NATIVE").ok().as_deref()))
+}
+
+#[cfg(test)]
+fn with_f16_native<T>(native: bool, f: impl FnOnce() -> T) -> T {
+    let prev = FORCE_F16_NATIVE.replace(Some(native));
+    let out = f();
+    FORCE_F16_NATIVE.set(prev);
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MeshCountPlan {
+    Static,
+    Direct {
+        alloc_block: usize,
+        alloc_inst: usize,
+        m0: Value,
+    },
+    LdsBroadcast {
+        place_block: usize,
+        slot: u32,
+        alloc_sites: Vec<(usize, usize, Value)>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum MeshValDef<'a> {
+    Inst(&'a Inst),
+    Input(Reg),
+    Phi,
+}
+
+fn mesh_dominates(idom: &[usize], root: usize, mut b: usize) -> bool {
+    loop {
+        if b == root {
+            return true;
+        }
+        let parent = idom[b];
+        if parent == b || parent == usize::MAX {
+            return false;
+        }
+        b = parent;
+    }
+}
+
+fn mesh_can_reach(blocks: &[crate::ir::Block], from: usize, targets: &[usize]) -> bool {
+    let mut seen = vec![false; blocks.len()];
+    let mut stack = vec![from];
+    while let Some(b) = stack.pop() {
+        if seen[b] {
+            continue;
+        }
+        seen[b] = true;
+        if targets.contains(&b) {
+            return true;
+        }
+        match blocks[b].exit {
+            Exit::Jump(t) => stack.push(t),
+            Exit::Branch { taken, not_taken } => {
+                stack.push(taken);
+                stack.push(not_taken);
+            }
+            Exit::End | Exit::Indirect => {}
+        }
+    }
+    false
+}
+
+fn mesh_is_group_uniform_val(
+    p: &Program,
+    io: &Io,
+    defs: &HashMap<Value, MeshValDef<'_>>,
+    seed: Value,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![seed];
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if io
+            .inputs
+            .iter()
+            .any(|&(iv, kind)| iv == v && kind == Input::MeshGroup)
+        {
+            continue;
+        }
+        let Some(&def) = defs.get(&v) else {
+            return false;
+        };
+        match def {
+            MeshValDef::Phi => return false,
+            MeshValDef::Input(reg) => match reg {
+                Reg::S(3) => return false,
+                Reg::S(c) if c == EXEC || c == EXEC + 1 || c == crate::ir::VCC || c == crate::ir::VCC + 1 => return false,
+                Reg::S(_) => {}
+                Reg::V(_) | Reg::Scc => return false,
+            },
+            MeshValDef::Inst(inst) => {
+                let scalar_ok = matches!(
+                    inst.fields,
+                    Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
+                );
+                let first_lane = inst.name() == "v_readfirstlane_b32";
+                let plain_vmov = inst.name() == "v_mov_b32"
+                    && matches!(&inst.fields, Fields::Valu(vu) if vu.omod == 0 && !vu.clamp);
+                if !(scalar_ok || first_lane || plain_vmov) {
+                    return false;
+                }
+                for &(reg, rv) in &inst.reads {
+                    if matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1 || c == crate::ir::VCC || c == crate::ir::VCC + 1)
+                    {
+                        return false;
+                    }
+                    stack.push(rv);
+                }
+            }
+        }
+    }
+    let _ = p;
+    true
+}
+
+fn plan_mesh_counts(
+    p: &Program,
+    x: &Parts<'_>,
+    lds_dwords: &mut u32,
+    exact: bool,
+) -> MeshCountPlan {
+    if !exact {
+        return MeshCountPlan::Static;
+    }
+    let StageIo::Ms(ms) = &x.native.io else {
+        return MeshCountPlan::Static;
+    };
+    if ms.topology != 2 || ms.threads > 128 || ms.max_vertices > 256 || ms.max_primitives > 256 {
+        return MeshCountPlan::Static;
+    }
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let Some(&entry) = order.first() else {
+        return MeshCountPlan::Static;
+    };
+    let mut rpo_idx = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        rpo_idx[b] = n;
+    }
+    let idom = crate::ir::idoms(&p.blocks, &order, &rpo_idx);
+    let Some(all_lanes) = all_lane_blocks(x.st) else {
+        return MeshCountPlan::Static;
+    };
+    let Some(branches) = branch_regions(x.st, true) else {
+        return MeshCountPlan::Static;
+    };
+    let mut in_loop = vec![false; p.blocks.len()];
+    for &b in &order {
+        let succs = match p.blocks[b].exit {
+            Exit::Jump(t) => [Some(t), None],
+            Exit::Branch { taken, not_taken } => [Some(taken), Some(not_taken)],
+            Exit::End | Exit::Indirect => [None, None],
+        };
+        for t in succs.into_iter().flatten() {
+            if rpo_idx[t] <= rpo_idx[b] && mesh_dominates(&idom, t, b) {
+                in_loop[t] = true;
+                let mut stack = vec![b];
+                while let Some(cur) = stack.pop() {
+                    if in_loop[cur] {
+                        continue;
+                    }
+                    in_loop[cur] = true;
+                    for &pred in &p.blocks[cur].preds {
+                        if rpo_idx[pred] != usize::MAX && mesh_dominates(&idom, t, pred) {
+                            stack.push(pred);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let export_blocks: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&b| p.blocks[b].insts.iter().any(|i| matches!(i.fields, Fields::Exp { .. })))
+        .collect();
+    if export_blocks.is_empty() {
+        return MeshCountPlan::Static;
+    }
+    let mut export_lca = export_blocks[0];
+    for &eb in &export_blocks[1..] {
+        let (mut a, mut b) = (export_lca, eb);
+        while a != b {
+            while rpo_idx[a] > rpo_idx[b] {
+                a = idom[a];
+            }
+            while rpo_idx[b] > rpo_idx[a] {
+                b = idom[b];
+            }
+        }
+        export_lca = a;
+    }
+    let mut live_allocs = Vec::new();
+    for &b in &order {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if inst.name() == "s_sendmsg"
+                && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+                && let Some(m0) = inst.read(Reg::S(crate::ir::M0))
+                && mesh_can_reach(&p.blocks, b, &export_blocks)
+            {
+                live_allocs.push((b, i, m0));
+            }
+        }
+    }
+    if live_allocs.is_empty() {
+        return MeshCountPlan::Static;
+    }
+    let mut defs: HashMap<Value, MeshValDef<'_>> = HashMap::new();
+    for &(reg, v) in &p.inputs {
+        defs.insert(v, MeshValDef::Input(reg));
+    }
+    for &b in &order {
+        for phi in &p.blocks[b].phis {
+            defs.insert(phi.value, MeshValDef::Phi);
+        }
+        for inst in &p.blocks[b].insts {
+            for &(_, w) in &inst.writes {
+                defs.insert(w, MeshValDef::Inst(inst));
+            }
+        }
+    }
+    let is_group_uniform_cf = |target_b: usize| -> bool {
+        if !all_lanes.get(target_b).copied().unwrap_or(false)
+            || in_loop.get(target_b).copied().unwrap_or(true)
+        {
+            return false;
+        }
+        for (d, region) in &branches {
+            if !region.get(target_b).copied().unwrap_or(false) {
+                continue;
+            }
+            if !all_lanes.get(*d).copied().unwrap_or(false) || x.st.wide.contains(d) {
+                return false;
+            }
+            let LaneExit::Branch { when, .. } = x.st.exits[*d] else {
+                return false;
+            };
+            let atoms = x.st.bools.support(when);
+            if !atoms.iter().all(|a| matches!(a, Atom::Uniform(_))) {
+                return false;
+            }
+            for a in atoms {
+                if let Atom::Uniform(scc) = a
+                    && !mesh_is_group_uniform_val(p, x.io, &defs, scc)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    if let [(ab, ai, m0)] = live_allocs[..]
+        && mesh_dominates(&idom, ab, export_lca)
+        && is_group_uniform_cf(ab)
+        && !p.blocks[ab].insts[..ai]
+            .iter()
+            .any(|inst| matches!(inst.fields, Fields::Exp { .. }))
+        && (ms.threads <= 32 || mesh_is_group_uniform_val(p, x.io, &defs, m0))
+    {
+        return MeshCountPlan::Direct {
+            alloc_block: ab,
+            alloc_inst: ai,
+            m0,
+        };
+    }
+    if *lds_dwords < 8192 && live_allocs.iter().all(|&(ab, _, _)| !in_loop[ab]) {
+        let mut cand = export_lca;
+        loop {
+            let no_alloc_dominated = !live_allocs
+                .iter()
+                .any(|&(ab, _, _)| mesh_dominates(&idom, cand, ab));
+            let all_reach = live_allocs
+                .iter()
+                .all(|&(ab, _, _)| mesh_can_reach(&p.blocks, ab, &[cand]));
+            if no_alloc_dominated && all_reach && is_group_uniform_cf(cand) {
+                let slot = *lds_dwords;
+                *lds_dwords += 1;
+                return MeshCountPlan::LdsBroadcast {
+                    place_block: cand,
+                    slot,
+                    alloc_sites: live_allocs,
+                };
+            }
+            if cand == entry || idom[cand] == cand || idom[cand] == usize::MAX {
+                break;
+            }
+            cand = idom[cand];
+        }
+    }
+    MeshCountPlan::Static
+}
 
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
@@ -609,6 +959,10 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh: how dynamic `GS_ALLOC_REQ` counts are lowered into `setMeshOutputCounts`.
+    mesh_plan: MeshCountPlan,
+    /// Mesh: runtime dynamic `(vertices, primitives)` once `setMeshOutputCounts` is emitted.
+    mesh_counts: Option<(V, V)>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -1046,6 +1400,21 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
         tests[d] = again && rejoin;
     }
     Some(tests)
+}
+
+/// Per IR block: the test of a loop each lane leaves on its own (`own_loop_tests`),
+/// or a block of its region. Threads pass through these a different number of times.
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
 }
 
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
@@ -2680,6 +3049,11 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Whether this thread translates for lane pairs (`LANE_PAIRS`).
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
 /// Whether an instruction of this name samples with implicit derivatives, which the console
 /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
 fn implicit_derivatives(name: &str) -> bool {
@@ -3214,6 +3588,11 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let mesh_plan = if matches!(x.native.io, StageIo::Ms(_)) {
+            plan_mesh_counts(p, x, &mut s.lds_dwords, mesh_exact_enabled())
+        } else {
+            MeshCountPlan::Static
+        };
         let own_bits: super::own_bits::OwnBits = match &exchange {
             Some((_, false, _)) if !LOCAL_WAVES.get() => {
                 super::own_bits::find(p, x.st)
@@ -3379,6 +3758,8 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            mesh_plan,
+            mesh_counts: None,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -4097,6 +4478,16 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            if let MeshCountPlan::LdsBroadcast { place_block, slot, .. } = self.mesh_plan
+                && b == place_block
+            {
+                self.group_sync(self.cur);
+                let lds = self.s.lds();
+                let k = self.s.m.i32(slot);
+                let ptr = self.s.m.element(self.cur, lds, k);
+                let m0_v = self.s.m.load(self.cur, ptr);
+                self.emit_mesh_counts(m0_v);
+            }
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
@@ -4139,6 +4530,28 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        // LarpCity #6131 / VODKA v0.7.1: a split 64-lane console wave with a
+        // barrier inside a divergent loop can deadlock on 32-lane hosts.
+        let loop_barriers = self.halves.is_some()
+            && !self.meets.is_empty()
+            && super::one_console_wave(self.x.native)
+            && own_loop_blocks(self.x.st)
+                .is_some_and(|blocks| self.meets.iter().any(|&b| blocks.get(b) == Some(&true)));
+        // Two 32-lane host waves running one 64-lane console wave race on
+        // successive returning LDS counter atomics (e.g. CS_Visibility particle
+        // emitter prefixes), causing blinking / wrong-textured particle cards.
+        let split_lds_atomics = self.halves.is_some()
+            && self.split_lds
+            && super::one_console_wave(self.x.native)
+            && self
+                .x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.insts)
+                .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+                .count()
+                >= 2;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4152,6 +4565,8 @@ impl<'a> Lower<'a> {
         };
         Ok(Lowered {
             wave_size,
+            loop_barriers,
+            split_lds_atomics,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -5293,6 +5708,75 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
+    /// Bit-exact SM 6.6 `f32 -> f16` narrowing (integer/bitcast + exact `Round_ne`/`Round_z`
+    /// + `fptoui` for subnormals, normals, overflow, infinities, and NaNs).
+    fn f16_bits_exact(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let f32t = self.s.t.f32;
+        let u = self.as_int(f);
+        let k16 = self.s.m.i32(16);
+        let sign_mask = self.s.m.i32(0x8000);
+        let sign_shifted = self.s.m.bin(c, Bin::LShr, u, k16);
+        let sign = self.s.m.bin(c, Bin::And, sign_shifted, sign_mask);
+        let abs_mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs_u = self.s.m.bin(c, Bin::And, u, abs_mask);
+
+        // Subnormals and zero (|f| < 2^-14): scale by 2^24 -> exact float round -> fptoui.
+        let sub_limit = self.s.m.i32(0x3880_0000);
+        let is_sub = self.s.m.cmp(c, pred::IULT, abs_u, sub_limit);
+        let abs_f = self.as_float(abs_u);
+        let fzero = self.s.m.f32(0);
+        let sub_f = self.s.m.select(c, is_sub, abs_f, fzero);
+        let scale = self.s.m.f32(16_777_216.0f32.to_bits());
+        let scaled = self.s.m.bin(c, Bin::Mul, sub_f, scale);
+        let round_op = if rtz { 29 } else { 26 };
+        let rounded = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, round_op, &[scaled]);
+        let sub = self.s.m.cast(c, Cast::FpToUi, rounded, i32t);
+
+        // Normals: exact RNE tie-to-even increment or RTZ truncation.
+        let exp_bias = self.s.m.i32(0x3800_0000);
+        let norm_base = self.s.m.bin(c, Bin::Sub, abs_u, exp_bias);
+        let k13 = self.s.m.i32(13);
+        let norm = if rtz {
+            self.s.m.bin(c, Bin::LShr, norm_base, k13)
+        } else {
+            let lsb_shifted = self.s.m.bin(c, Bin::LShr, abs_u, k13);
+            let k1 = self.s.m.i32(1);
+            let odd = self.s.m.bin(c, Bin::And, lsb_shifted, k1);
+            let half_ulp = self.s.m.i32(0x0FFF);
+            let biased = self.s.m.bin(c, Bin::Add, norm_base, half_ulp);
+            let rounded_u = self.s.m.bin(c, Bin::Add, biased, odd);
+            self.s.m.bin(c, Bin::LShr, rounded_u, k13)
+        };
+        let fin = self.s.m.select(c, is_sub, sub, norm);
+
+        // Overflow, infinity, and quieted NaN with top 10 payload bits preserved.
+        let payload_hi = self.s.m.bin(c, Bin::LShr, abs_u, k13);
+        let payload_mask = self.s.m.i32(0x03FF);
+        let payload = self.s.m.bin(c, Bin::And, payload_hi, payload_mask);
+        let qnan_tag = self.s.m.i32(0x7E00);
+        let nan_bits = self.s.m.bin(c, Bin::Or, qnan_tag, payload);
+        let inf_bits = self.s.m.i32(0x7C00);
+        let f32_inf = self.s.m.i32(0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, abs_u, f32_inf);
+        let mag = if rtz {
+            let ovf_limit = self.s.m.i32(0x4780_0000);
+            let is_ovf = self.s.m.cmp(c, pred::IUGE, abs_u, ovf_limit);
+            let is_inf = self.s.m.cmp(c, pred::EQ, abs_u, f32_inf);
+            let max_f16 = self.s.m.i32(0x7BFF);
+            let non_nan_hi = self.s.m.select(c, is_inf, inf_bits, max_f16);
+            let hi = self.s.m.select(c, is_nan, nan_bits, non_nan_hi);
+            self.s.m.select(c, is_ovf, hi, fin)
+        } else {
+            let inf_limit = self.s.m.i32(0x477F_F000);
+            let is_inf = self.s.m.cmp(c, pred::IUGE, abs_u, inf_limit);
+            let non_nan = self.s.m.select(c, is_inf, inf_bits, fin);
+            self.s.m.select(c, is_nan, nan_bits, non_nan)
+        };
+        self.s.m.bin(c, Bin::Or, sign, mag)
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
@@ -5300,16 +5784,19 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        if self.fast_fp() || rtz {
+        if self.fast_fp() {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
         }
-        let half = self.s.m.half();
-        let i16t = self.s.m.int(16);
-        let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
-        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
-        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
+        if f16_native_enabled() && !rtz {
+            let half = self.s.m.half();
+            let i16t = self.s.m.int(16);
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+            let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            return self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
+        }
+        self.f16_bits_exact(f, rtz)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -6660,15 +7147,90 @@ impl<'a> Lower<'a> {
         mesh.max_vertices = mesh.max_vertices.min(threads);
         mesh.max_primitives = mesh.max_primitives.min(threads);
         self.s.mesh = Some(mesh);
-        let e = self.s.entry;
+        match &self.mesh_plan {
+            MeshCountPlan::Direct { .. } => {}
+            MeshCountPlan::LdsBroadcast { slot, .. } => {
+                let slot = *slot;
+                let e = self.s.entry;
+                let lds = self.s.lds();
+                let k = self.s.m.i32(slot);
+                let ptr = self.s.m.element(e, lds, k);
+                let zero = self.s.m.i32(0);
+                self.s.m.store(e, ptr, zero);
+                self.group_sync(e);
+            }
+            MeshCountPlan::Static => {
+                let (v, p) = (
+                    self.s.m.i32(mesh.max_vertices),
+                    self.s.m.i32(mesh.max_primitives),
+                );
+                self.emit_static_mesh_counts(v, p);
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_gs_alloc_req(&mut self, b: usize, i: usize) -> Result<(), Why> {
+        match self.mesh_plan.clone() {
+            MeshCountPlan::Direct { alloc_block, alloc_inst, m0 }
+                if b == alloc_block && i == alloc_inst =>
+            {
+                let m0_v = self.i32_of(m0)?;
+                self.emit_mesh_counts(m0_v);
+            }
+            MeshCountPlan::LdsBroadcast { slot, alloc_sites, .. }
+                if alloc_sites.iter().any(|&(ab, ai, _)| ab == b && ai == i) =>
+            {
+                let (_, _, m0) = alloc_sites
+                    .into_iter()
+                    .find(|&(ab, ai, _)| ab == b && ai == i)
+                    .expect("alloc site");
+                let m0_v = self.i32_of(m0)?;
+                let g = self.guard(b, i)?;
+                let at = self.begin_guarded(g);
+                let lds = self.s.lds();
+                let k = self.s.m.i32(slot);
+                let ptr = self.s.m.element(self.cur, lds, k);
+                let _ = self.s.m.atomic(self.cur, Rmw::Xchg, ptr, m0_v);
+                self.end_guarded(at, &[]);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn emit_mesh_counts(&mut self, m0_v: V) {
+        let Some(mesh) = self.s.mesh else {
+            return;
+        };
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let mask = self.s.m.i32(0xFFF);
+        let k12 = self.s.m.i32(12);
+        let raw_v = self.s.m.bin(c, Bin::And, m0_v, mask);
+        let shifted = self.s.m.bin(c, Bin::LShr, m0_v, k12);
+        let raw_p = self.s.m.bin(c, Bin::And, shifted, mask);
+        let max_v = self.s.m.i32(mesh.max_vertices);
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        let v = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_v, max_v]);
+        let p = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_p, max_p]);
+        self.emit_mesh_counts_values(v, p, true);
+        self.mesh_counts = Some((v, p));
+    }
+
+    fn emit_static_mesh_counts(&mut self, v: V, p: V) {
+        self.emit_mesh_counts_values(v, p, false);
+    }
+
+    fn emit_mesh_counts_values(&mut self, v: V, p: V, dynamic_p: bool) {
+        let Some(mesh) = self.s.mesh else {
+            return;
+        };
         let void = self.s.t.void;
-        let (v, p) = (
-            self.s.m.i32(mesh.max_vertices),
-            self.s.m.i32(mesh.max_primitives),
-        );
         self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+            .op(self.cur, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         let flat = self.mesh_thread();
+        let threads = self.s.threads.expect("mesh")[0];
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
         // past the lanes (a count of 256 with 128 lanes): lane n culls
@@ -6683,7 +7245,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (dynamic_p || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -6696,7 +7258,6 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -7683,6 +8244,11 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
+            }
+            Fields::Sopp { imm } if name == "s_sendmsg" && imm & 0xF == GS_ALLOC_REQ => {
+                return self
+                    .lower_gs_alloc_req(b, i)
+                    .map_err(|why| unsupported(offset, why));
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
@@ -13284,7 +13850,13 @@ impl<'a> Lower<'a> {
                     for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                         let n = l.s.m.extract(c, d, k as u32);
                         let n = l.s.m.cast(c, Cast::UiToFp, n, l.s.t.f32);
-                        *slot = l.s.m.bin(c, Bin::SDiv, *slot, n);
+                        *slot = l.s.m.bin_fast(
+                            c,
+                            Bin::SDiv,
+                            *slot,
+                            n,
+                            super::bitcode::ALLOW_RECIPROCAL,
+                        );
                     }
                 }
                 cs
@@ -14495,25 +15067,36 @@ impl<'a> Lower<'a> {
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
-            let limit = if let Some(m) = self.s.mesh {
-                if primitive {
-                    m.max_primitives
-                } else {
-                    m.max_vertices
-                }
-            } else {
-                0
-            };
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
+            let dyn_limit = self
+                .mesh_counts
+                .map(|(v, p)| if primitive { p } else { v });
+            let mesh_guard = if let Some(lim) = dyn_limit {
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
                     Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
                     None => Some(in_bounds),
                 }
             } else {
-                guard
+                let limit = if let Some(m) = self.s.mesh {
+                    if primitive {
+                        m.max_primitives
+                    } else {
+                        m.max_vertices
+                    }
+                } else {
+                    0
+                };
+                let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+                if limit > 0 && threads > limit {
+                    let lim = self.s.m.i32(limit);
+                    let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                    match guard {
+                        Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                        None => Some(in_bounds),
+                    }
+                } else {
+                    guard
+                }
             };
             self.begin_guarded(mesh_guard)
         } else {
@@ -14581,7 +15164,13 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let guard = if let Some((_, dp)) = self.mesh_counts {
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, dp);
+            match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                None => Some(in_bounds),
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -14603,17 +15192,23 @@ impl<'a> Lower<'a> {
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
-        });
+        let written = self
+            .mesh_counts
+            .map(|(dv, _)| dv)
+            .or_else(|| {
+                self.s.mesh.map(|m| {
+                    let n = m
+                        .max_vertices
+                        .min(self.s.threads.map_or(u32::MAX, |t| t[0]));
+                    self.s.m.i32(n)
+                })
+            });
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
-                let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
@@ -16196,4 +16791,526 @@ pub(super) fn med3_f32(s: &mut Shader, c: usize, a: V, b: V, third: V, fast: boo
     let nan_ab = s.m.bin(c, Bin::Or, nan_a, nan_b);
     let nan = s.m.bin(c, Bin::Or, nan_ab, nan_3);
     s.m.select(c, nan, least, median)
+}
+
+#[cfg(test)]
+mod mesh_exact_tests {
+    use super::super::validator::Validator;
+    use super::*;
+    use crate::native::{MeshIo, NativeProgram, RootParam, RootType, StageIo, Usage, VsOutput};
+    use crate::{io, ir, resource, structure};
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | ((sdst as u32) << 16) | (0x03 << 8) | (src0 as u32)
+    }
+
+    const fn s_lshr_b32(sdst: u8, src0: u8, src1: u8) -> u32 {
+        0x9000_0000 | ((sdst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32)
+    }
+
+    const fn s_cmp_eq_u32(src0: u8, src1: u8) -> u32 {
+        0xBF00_0000 | (0x06 << 16) | ((src1 as u32) << 8) | (src0 as u32)
+    }
+
+    const fn s_cbranch_scc0(rel_dwords: i16) -> u32 {
+        0xBF80_0000 | (0x04 << 16) | (rel_dwords as u16) as u32
+    }
+
+    const fn s_cbranch_scc1(rel_dwords: i16) -> u32 {
+        0xBF80_0000 | (0x05 << 16) | (rel_dwords as u16) as u32
+    }
+
+    const fn s_branch(rel_dwords: i16) -> u32 {
+        0xBF80_0000 | (0x02 << 16) | (rel_dwords as u16) as u32
+    }
+
+    const fn s_sendmsg_gs_alloc_req() -> u32 {
+        0xBF80_0000 | (0x10 << 16) | (super::GS_ALLOC_REQ as u32)
+    }
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn exp_pos0(done: bool) -> [u32; 2] {
+        [0xF800_10CF | (if done { 1 << 11 } else { 0 }), 0]
+    }
+
+    const fn exp_prim0(done: bool) -> [u32; 2] {
+        [0xF800_1141 | (if done { 1 << 11 } else { 0 }), 0]
+    }
+
+    fn build_mesh_parts(
+        words: &[u32],
+        threads: u32,
+        max_vertices: u32,
+        max_primitives: u32,
+        lds_bytes: u32,
+    ) -> (NativeProgram, Program, Structured, Io, Resources, Vec<SigElement>, Vec<SigElement>) {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Ms(MeshIo {
+                outputs: vec![VsOutput {
+                    usage: Usage::Other(0),
+                    row: 0,
+                    param: 0,
+                    fp16: false,
+                    pack2: false,
+                }],
+                clip_cntl: 0,
+                threads,
+                max_vertices,
+                max_primitives,
+                topology: 2,
+                lds_bytes,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let outputs = vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 1,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        }];
+        (native, p, st, stage_io, res, outputs, Vec::new())
+    }
+
+    fn lower_and_validate(
+        words: &[u32],
+        threads: u32,
+        max_vertices: u32,
+        max_primitives: u32,
+        lds_bytes: u32,
+        exact: bool,
+    ) -> (MeshCountPlan, u32, Vec<u8>) {
+        let (native, p, st, stage_io, res, outputs, prims) =
+            build_mesh_parts(words, threads, max_vertices, max_primitives, lds_bytes);
+        let x = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs,
+            prims,
+            mesh_stride: threads.max(max_vertices).max(max_primitives),
+        };
+        let mut plan_lds = lds_bytes.div_ceil(4);
+        let plan = super::plan_mesh_counts(&p, &x, &mut plan_lds, exact);
+        let lowered = super::with_mesh_exact(exact, || super::lower(&x)).expect("lower");
+        let mut dxil = lowered.dxil;
+        if let Some(path) = Validator::default_path()
+            && let Ok(mut validator) = Validator::load(Some(&path))
+        {
+            validator.validate(&mut dxil).expect("dxil.dll validate");
+        }
+        (plan, plan_lds, dxil)
+    }
+
+    fn dxil_int_constants(dxil: &[u8]) -> Vec<u32> {
+        let start = dxil
+            .windows(4)
+            .position(|w| w == b"BC\xc0\xde")
+            .expect("BC magic");
+        let bc = &dxil[start + 4..];
+        struct Bits<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Bits<'_> {
+            fn read(&mut self, n: usize) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n {
+                    let bit = (self.data[self.pos / 8] >> (self.pos % 8)) & 1;
+                    v |= u64::from(bit) << i;
+                    self.pos += 1;
+                }
+                v
+            }
+            fn vbr(&mut self, width: usize) -> u64 {
+                let mask = (1u64 << (width - 1)) - 1;
+                let (mut v, mut shift) = (0u64, 0);
+                loop {
+                    let chunk = self.read(width);
+                    v |= (chunk & mask) << shift;
+                    if chunk >> (width - 1) == 0 {
+                        return v;
+                    }
+                    shift += width - 1;
+                }
+            }
+            fn align32(&mut self) {
+                let rem = self.pos % 32;
+                if rem != 0 {
+                    self.pos += 32 - rem;
+                }
+            }
+        }
+        let mut b = Bits { data: bc, pos: 0 };
+        let mut stack: Vec<(u64, usize)> = Vec::new();
+        let mut ks = Vec::new();
+        while b.pos + 2 <= bc.len() * 8 {
+            let width = stack.last().map_or(2, |s| s.1);
+            match b.read(width) {
+                0 => {
+                    b.align32();
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                1 => {
+                    let id = b.vbr(8);
+                    let nw = b.vbr(4) as usize;
+                    b.align32();
+                    let _ = b.read(32);
+                    stack.push((id, nw));
+                }
+                3 => {
+                    let code = b.vbr(6);
+                    let n = b.vbr(6) as usize;
+                    let mut ops = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        ops.push(b.vbr(6));
+                    }
+                    if stack.last().map(|s| s.0) == Some(11) && code == 4 && !ops.is_empty() {
+                        let v = ops[0] >> 1;
+                        ks.push(if ops[0] & 1 != 0 { v.wrapping_neg() } else { v } as u32);
+                    }
+                }
+                _ => break,
+            }
+        }
+        ks
+    }
+
+    #[test]
+    fn parse_mesh_exact_toggle() {
+        assert!(super::parse_mesh_exact(None));
+        assert!(super::parse_mesh_exact(Some("1")));
+        assert!(super::parse_mesh_exact(Some("on")));
+        assert!(!super::parse_mesh_exact(Some("0")));
+        assert!(!super::parse_mesh_exact(Some("off")));
+        assert!(!super::parse_mesh_exact(Some("FALSE")));
+    }
+
+    #[test]
+    fn dynamic_mesh_counts_direct_ssa_and_opt_out() {
+        let mut words = vec![
+            s_mov_b32(ir::M0, 8),
+            s_sendmsg_gs_alloc_req(),
+        ];
+        words.extend_from_slice(&exp_pos0(false));
+        words.extend_from_slice(&exp_prim0(true));
+        words.push(S_ENDPGM);
+
+        let (plan, lds_after, dxil_exact) = lower_and_validate(&words, 64, 48, 32, 0, true);
+        assert!(matches!(plan, MeshCountPlan::Direct { .. }), "got {plan:?}");
+        assert_eq!(lds_after, 0, "Direct path needs no LDS");
+        let ks = dxil_int_constants(&dxil_exact);
+        assert!(ks.contains(&0xFFF), "must unpack 12-bit count: {ks:x?}");
+        assert!(ks.contains(&12), "must shift prim count by 12: {ks:x?}");
+        assert!(ks.contains(&48) && ks.contains(&32), "must clamp to max_v/max_p: {ks:x?}");
+
+        let (plan_off, _, dxil_static) = lower_and_validate(&words, 64, 48, 32, 0, false);
+        assert_eq!(plan_off, MeshCountPlan::Static);
+        let ks_off = dxil_int_constants(&dxil_static);
+        assert!(!ks_off.contains(&0xFFF));
+    }
+
+    #[test]
+    fn dynamic_mesh_counts_wave0_branch_uses_lds_broadcast() {
+        // s3 >> 24 == 0 -> only wave 0 executes s_sendmsg; converges before exports.
+        let mut words = vec![
+            s_lshr_b32(2, 3, 128 + 24), // s2 = wave_id
+            s_cmp_eq_u32(2, 128),       // scc = (wave_id == 0)
+            s_cbranch_scc0(2),          // skip next 2 dwords to export block
+            s_mov_b32(ir::M0, 8),
+            s_sendmsg_gs_alloc_req(),
+        ];
+        words.extend_from_slice(&exp_pos0(false));
+        words.extend_from_slice(&exp_prim0(true));
+        words.push(S_ENDPGM);
+
+        let (plan, lds_after, _) = lower_and_validate(&words, 128, 96, 64, 0, true);
+        assert!(
+            matches!(plan, MeshCountPlan::LdsBroadcast { slot: 0, .. }),
+            "expected LdsBroadcast slot 0, got {plan:?}"
+        );
+        assert_eq!(lds_after, 1, "LdsBroadcast reserves 1 LDS dword");
+    }
+
+    #[test]
+    fn dynamic_mesh_counts_ignores_culled_early_out_alloc() {
+        // if (s8 == 0) { m0 = 0; s_sendmsg; s_endpgm; } else { m0 = s9; s_sendmsg; exp; }
+        let mut words = vec![
+            s_cmp_eq_u32(8, 128),       // scc = (s8 == 0)
+            s_cbranch_scc0(3),          // skip culled block (3 dwords) to live block
+            s_mov_b32(ir::M0, 128),     // m0 = 0
+            s_sendmsg_gs_alloc_req(),
+            S_ENDPGM,
+            s_mov_b32(ir::M0, 9),       // m0 = s9
+            s_sendmsg_gs_alloc_req(),
+        ];
+        words.extend_from_slice(&exp_pos0(false));
+        words.extend_from_slice(&exp_prim0(true));
+        words.push(S_ENDPGM);
+
+        let (plan, lds_after, _) = lower_and_validate(&words, 64, 64, 64, 0, true);
+        assert!(
+            matches!(plan, MeshCountPlan::Direct { alloc_block: 2, .. }),
+            "expected Direct at live block, got {plan:?}"
+        );
+        assert_eq!(lds_after, 0);
+    }
+
+    #[test]
+    fn dynamic_mesh_counts_falls_back_when_alloc_is_in_loop() {
+        // Preheader + loop header containing GS_ALLOC_REQ must fall back to Static.
+        let mut words = vec![
+            s_mov_b32(4, 128), // preheader (fallthrough creates block 1 for loop)
+            s_mov_b32(ir::M0, 8),
+            s_sendmsg_gs_alloc_req(),
+            s_cmp_eq_u32(8, 128),
+            s_cbranch_scc1(-4), // loop back to block 1 (preheader stays entry block 0)
+        ];
+        words.extend_from_slice(&exp_pos0(false));
+        words.extend_from_slice(&exp_prim0(true));
+        words.push(S_ENDPGM);
+
+        let (plan, lds_after, _) = lower_and_validate(&words, 64, 32, 32, 0, true);
+        assert_eq!(plan, MeshCountPlan::Static);
+        assert_eq!(lds_after, 0);
+
+        let _ = s_branch(0);
+    }
+}
+
+#[cfg(test)]
+mod f16_exact_tests {
+    use super::super::validator::Validator;
+    use super::*;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    fn ref_f32_to_f16(u: u32, rtz: bool) -> u16 {
+        let sign = ((u >> 16) & 0x8000) as u16;
+        let abs = u & 0x7FFF_FFFF;
+        if abs > 0x7F80_0000 {
+            return sign | 0x7E00 | (((abs >> 13) & 0x03FF) as u16);
+        }
+        if abs == 0x7F80_0000 {
+            return sign | 0x7C00;
+        }
+        if abs < 0x3880_0000 {
+            let f = f32::from_bits(abs) * 16_777_216.0f32;
+            let r = if rtz { f.trunc() } else { f.round_ties_even() };
+            return sign | (r as u16);
+        }
+        if rtz {
+            if abs >= 0x4780_0000 {
+                return sign | 0x7BFF;
+            }
+            return sign | (((abs - 0x3800_0000) >> 13) as u16);
+        }
+        if abs >= 0x477F_F000 {
+            return sign | 0x7C00;
+        }
+        let base = abs - 0x3800_0000;
+        let odd = (abs >> 13) & 1;
+        sign | (((base + 0x0FFF + odd) >> 13) as u16)
+    }
+
+    /// Exact step-by-step CPU model of `Lower::f16_bits_exact` IR instructions
+    /// (verifying both integer bit arithmetic and subnormal float/fptoui path).
+    fn model_f16_bits_exact(u: u32, rtz: bool) -> u16 {
+        let sign = (u >> 16) & 0x8000;
+        let abs_u = u & 0x7FFF_FFFF;
+        let is_sub = abs_u < 0x3880_0000;
+        let sub_f = if is_sub { f32::from_bits(abs_u) } else { 0.0f32 };
+        let scaled = sub_f * 16_777_216.0f32;
+        let rounded = if rtz { scaled.trunc() } else { scaled.round_ties_even() };
+        let sub = rounded as u32;
+        let norm_base = abs_u.wrapping_sub(0x3800_0000);
+        let norm = if rtz {
+            norm_base >> 13
+        } else {
+            let odd = (abs_u >> 13) & 1;
+            norm_base.wrapping_add(0x0FFF).wrapping_add(odd) >> 13
+        };
+        let fin = if is_sub { sub } else { norm };
+        let nan_bits = 0x7E00 | ((abs_u >> 13) & 0x03FF);
+        let is_nan = abs_u > 0x7F80_0000;
+        let mag = if rtz {
+            let is_ovf = abs_u >= 0x4780_0000;
+            let is_inf = abs_u == 0x7F80_0000;
+            let hi = if is_nan {
+                nan_bits
+            } else if is_inf {
+                0x7C00
+            } else {
+                0x7BFF
+            };
+            if is_ovf { hi } else { fin }
+        } else {
+            let is_inf = abs_u >= 0x477F_F000;
+            if is_nan {
+                nan_bits
+            } else if is_inf {
+                0x7C00
+            } else {
+                fin
+            }
+        };
+        (sign | mag) as u16
+    }
+
+    #[test]
+    fn parse_f16_native_toggle() {
+        assert!(super::parse_f16_native(None));
+        assert!(super::parse_f16_native(Some("1")));
+        assert!(!super::parse_f16_native(Some("0")));
+        assert!(!super::parse_f16_native(Some("off")));
+        assert!(!super::parse_f16_native(Some("False")));
+    }
+
+    #[test]
+    fn f16_bits_exact_matches_ieee_and_rdna2_across_all_bands() {
+        let mut samples = Vec::new();
+        // Signs x special zero / subnormal / normal / overflow / inf / NaN bands.
+        for sign in [0u32, 0x8000_0000u32] {
+            // Zeroes and f32 subnormals
+            for m in [0u32, 1, 0x3F_FFFF, 0x7F_FFFF] {
+                samples.push(sign | m);
+            }
+            // Subnormal->smallest-f16 ties around 2^-25 (exp=102) and 2^-24 (exp=103)
+            for exp in 100u32..=114 {
+                for mant in [
+                    0u32,
+                    1,
+                    0x001F_FFFF,
+                    0x0020_0000,
+                    0x003F_FFFF,
+                    0x0040_0000,
+                    0x0040_0001,
+                    0x005F_EFFF,
+                    0x005F_F000,
+                    0x005F_FFFF,
+                    0x0060_0000,
+                    0x007F_DFFF,
+                    0x007F_E000,
+                    0x007F_EFF0,
+                    0x007F_F000,
+                    0x007F_F001,
+                    0x007F_FFFF,
+                ] {
+                    samples.push(sign | (exp << 23) | mant);
+                }
+            }
+            // Normal exponents and tie/carry edges
+            for exp in 115u32..=145 {
+                for mant in [
+                    0u32, 1, 0x0FFF, 0x1000, 0x1001, 0x2FFF, 0x3000, 0x3001, 0x7FDFFF, 0x7FE000,
+                    0x7FEFFF, 0x7FF000, 0x7FF001, 0x7FFFFE, 0x7FFFFF,
+                ] {
+                    samples.push(sign | (exp << 23) | mant);
+                }
+            }
+            // Exhaustive sweep across overflow boundary 65472..65552
+            for u in 0x477F_D000u32..=0x4780_1000u32 {
+                samples.push(sign | u);
+            }
+            // Large finite, Inf, sNaN, qNaN
+            for bits in [
+                0x7F7F_FFFF,
+                0x7F80_0000,
+                0x7F80_0001,
+                0x7F80_2000,
+                0x7FA0_0000,
+                0x7FC0_0000,
+                0x7FFF_FFFF,
+            ] {
+                samples.push(sign | bits);
+            }
+        }
+        for &u in &samples {
+            for rtz in [false, true] {
+                let got = model_f16_bits_exact(u, rtz);
+                let expected = ref_f32_to_f16(u, rtz);
+                assert_eq!(got, expected, "mismatch for bits={u:#010x} rtz={rtz}");
+            }
+        }
+    }
+
+    #[test]
+    fn f16_narrowing_dxil_validates_in_native_and_exact_modes() {
+        // Compute shader executing v_cvt_f16_f32 (RNE, v0 <- v0) and v_cvt_pkrtz_f16_f32 (RTZ, v1 <- v0, v0)
+        // followed by s_endpgm.
+        let v_cvt_f16_f32 = 0x7E00_0000u32 | (0x00A << 9) | (256 + 0); // v0 = f16(v0)
+        let v_cvt_pkrtz = [
+            0xD500_0000u32 | (0x368 << 16) | 1, // v_cvt_pkrtz_f16_f32 v1
+            0x0200_0000u32 | ((256 + 0) << 9) | (256 + 0),
+        ];
+        let mut words = vec![v_cvt_f16_f32];
+        words.extend_from_slice(&v_cvt_pkrtz);
+        words.push(0xBF81_0000); // s_endpgm
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 1),
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let mut validator = Validator::default_path()
+            .and_then(|path| Validator::load(Some(&path)).ok());
+        for native_on in [true, false] {
+            let lowered = super::with_f16_native(native_on, || super::lower(&parts))
+                .expect("lower f16");
+            let mut dxil = lowered.dxil;
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut dxil).expect("dxil.dll validate f16");
+            }
+        }
+    }
 }

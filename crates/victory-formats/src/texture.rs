@@ -157,6 +157,24 @@ pub struct Tail {
     pub y: u32,
 }
 
+/// Bit-permutation parameters for GPU compute detiling of one non-XOR
+/// block-compressed subresource (`mip`, `slice`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuDetileParams {
+    pub element_bytes: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bw: u32,
+    pub bh: u32,
+    pub block_log2: u32,
+    pub tail_x: u32,
+    pub tail_y: u32,
+    pub slice_base: u64,
+    pub x_masks: [u32; 8],
+    pub y_masks: [u32; 8],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub desc: Desc,
@@ -732,6 +750,56 @@ impl Layout {
             }
         }
         Ok(())
+    }
+
+    /// Addressing parameters for GPU compute detiling of one non-XOR
+    /// single-sampled 1D/2D block-compressed subresource (`mip`, `slice`).
+    pub fn gpu_detile_params(&self, mip: u32, slice: u32) -> Option<GpuDetileParams> {
+        if self.desc.block != 4
+            || !matches!(self.desc.element_bytes, 8 | 16)
+            || self.desc.swizzle == Swizzle::LINEAR
+            || self.desc.swizzle.xor()
+            || self.desc.samples != 1
+            || self.thick
+            || self.desc.dimension == Dimension::Tex3d
+            || !self.addressable()
+        {
+            return None;
+        }
+        let m = self.mips.get(mip as usize)?;
+        if slice >= self.slices || m.depth != 1 {
+            return None;
+        }
+        if self.pattern[0].len() > 256 || self.pattern[1].len() > 256 {
+            return None;
+        }
+        let (s, inner) = self.split(slice);
+        let z_off = *self.pattern[2].get(inner as usize)?;
+        let mut x_masks = [0u32; 8];
+        let mut y_masks = [0u32; 8];
+        for b in 0..8usize {
+            let bit = 1usize << b;
+            if bit < self.pattern[0].len() {
+                x_masks[b] = self.pattern[0][bit];
+            }
+            if bit < self.pattern[1].len() {
+                y_masks[b] = self.pattern[1][bit];
+            }
+        }
+        Some(GpuDetileParams {
+            element_bytes: self.desc.element_bytes,
+            width: m.width,
+            height: m.height,
+            pitch: m.pitch,
+            bw: self.block[0],
+            bh: self.block[1],
+            block_log2: self.alignment.trailing_zeros(),
+            tail_x: m.tail.map_or(0, |t| t.x),
+            tail_y: m.tail.map_or(0, |t| t.y),
+            slice_base: u64::from(s) * self.slice_size + m.offset + u64::from(z_off),
+            x_masks,
+            y_masks,
+        })
     }
 }
 

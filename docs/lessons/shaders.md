@@ -128,3 +128,26 @@ See [`README.md`](./README.md) for the workflow, entry template, and asset polic
 - **Fix & invariant:** Rolled `shaders/replace/` cleanly back to the verified `v0.9.22` (`95df637`) baseline in `v0.9.30`, keeping all `victory-gpu` architecture gains, safe `victory-shader` DXIL passes, and launcher stale-shader pruning. Re-adding any post-`v0.9.22` replacement requires per-shader `.ll` parity audit + full visual verification across day/night/motion/props.
 - **Verification:** `git diff 95df637 -- shaders/replace/` verified empty; launcher auto-prunes removed `.dxil` files on update.
 - **Avoid:** Carrying unverified or partially audited `shaders/replace/` overrides in Stable releases.
+
+---
+
+## 2026-12-13 — Local RT shadow `8x8` square edges (`+ 608u` / `tl_1_288` poolTex1 encoding)
+
+- **Symptom:** With `VICTORY_RT_LOCAL_SHADOWS >= medium` (including vehicle headlights when mounting a car) and DLSS OFF, local RT shadow penumbras showed blocky `8x8` staircase squares on pillars, characters, vehicle doors/mirrors, and ground shadows, while thin shadows nearly vanished.
+- **Root cause:** The deferred lighting pixel shader (`48e74d16cbfa45e3`) decodes local shadow pool `poolTex1` strictly as 8-bit linear `0..255` (when `(cbv[128].z & 1u) == 0u`) or `4:4` nibble-packed (when `(cbv[128].z & 1u) == 1u`), never `2:6` packed. The 5 `CS_TraceShadowRays_*` replacements (`96ccb14ef981fd85`, `002e93a6cc2aa355`, `0e64f14fae060d04`, `dbdbf36298727135`, `07c93bfb77fecebb`) and 2 shadow denoisers (`b1eb5db361c10621`, `c07823591d4c66c0`) were writing `2:6` packed (`(min(3, count) << 6) | round(63 * sqrt(v))`) to **both** `poolTex0` (`+ 576u` / `tl_1_128`, also sampled next frame as temporal history `+ 224u`) and `poolTex1` (`+ 608u` / `tl_1_288`). Shadowed edge-tile pixels (`v = 0, count = 3`) encoded as `192` (`~0.753`), erasing edge shadows inside allocated `8x8` tiles.
+- **Fix & invariant:** Added `od_pack_local_shadow_u8` / `od_pack_local_shadow_f01` in all 7 replacement shaders so **only** `poolTex1` (`+ 608u` in tracers, `tl_1_288` in denoisers) writes 8-bit linear `0..255` or `4:4` nibble-packed values matching `(pair_flag & 1u)`, while keeping `poolTex0` (`+ 576u`) and `tl_1_128` / `+ 224u` reads strictly `2:6` packed.
+- **Verification:** `cargo build --profile dist -p victory --offline` compiled all 7 `.dxil` replacements cleanly; live 4K RT runs (`VICTORY_RT_LOCAL_SHADOWS=ultra` and `medium`, `usable=111`, `refused=0`) confirmed smooth door/mirror/pillar/ground shadows, zero `8x8` squares, and `38.16 FPS` median / `26.204 ms` (`fps_1pct_low=33.38`).
+- **Avoid:** Switching `+ 576u` (`poolTex0`) to linear (breaks `2:6` mod-64 decoding in denoiser and `+ 224u` temporal history, causing a bright `8 px` penumbra bar), or altering `_1077.._1079` (`b1eb5db3`) / `_1078.._1080` (`c0782359`), which double as pixel coordinates on the `!_925` / `!_926` path.
+
+---
+
+## 2026-12-14 — Headlight checkerboard stipple & moving-light 9-tap denoiser clipping (`559d9f01`, `4e816e1e`, `b1eb5db3`, `c0782359`)
+
+- **Symptom:** Fine checkerboard / vertical striping and washed penumbras in dynamic car headlights under `VICTORY_RT_LOCAL_SHADOWS=ultra` (`(cbv[128].z & 1u) == 0u`).
+- **Root cause:**
+  1. `559d9f0184e15fe3` (`CS_TraceShadowRays_Checkerboard`) wrote its reconstructed checkerboard neighbor (`_5997`) to `_5952` and immediately overwrote `_5952` with `_5276`, leaving `_5952 ^ 1u` (50% of every tile) unwritten, lacked `GroupMemoryBarrier()` between `_67[]` LDS writes and reads, and skipped `+ 352u` (`poolTex1`) when `_5279 == 0u`.
+  2. `4e816e1ef600ddcf` (`TraceShadowRays_Fullres`) skipped `+ 352u` (`poolTex1`) when `_6296 == 0u`.
+  3. `b1eb5db361c10621` and `c07823591d4c66c0` summed 9 lanes (`_4913` / `_4915`, `class == 0 && radius > 10`) without multiplying by `1/9`, clipping soft moving-light penumbras above `1/9` to `1.0`.
+- **Fix & invariant:** Write reconstructed checkerboard pixels to `_5952 ^ 1u` with `GroupMemoryBarrier()` before `_67[]` reads and mirror `poolTex1` (`+ 352u`) in both `559d9f01` and `4e816e1e` when linear mode is active; multiply `_5347`/`_5349` by `1/9` in both denoisers.
+- **Verification:** Offline DXC compilation via `cargo build --profile dist -p victory --offline` and `cargo test -p victory-gpu --lib shader_replace --offline` passed cleanly; live visual verification deferred to user test per user request.
+- **Avoid:** Summing 9 neighbors into `[0..9]` before converting `[0..1]` shadow intensity, or overwriting traced pixel `_5952` with the reconstructed checkerboard neighbor instead of `_5952 ^ 1u`.

@@ -8,8 +8,6 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use smallvec::SmallVec;
-
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -600,7 +598,7 @@ fn constants(
 }
 
 /// The barriers around the dispatch, for the outputs made this frame only.
-fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (SmallVec<[Texture; 5]>, SmallVec<[Texture; 5]>) {
+fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (Vec<Texture>, Vec<Texture>) {
     outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
 }
 

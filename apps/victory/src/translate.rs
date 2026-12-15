@@ -186,8 +186,23 @@ pub fn run(
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
-    // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
+    // Align adapter selection, AMD/RDNA2 capability workarounds, and wave size
+    // with the live GPU path before translating any shaders.
+    let probe_host = Host::new().ok();
+    if let Some(h) = &probe_host {
+        let caps = victory_shader::emit::host::probe_device_caps(&h.device);
+        let is_amd = caps.vendor_id == 0x1002;
+        victory_shader::emit::set_host_amd(is_amd);
+        let rdna2 = is_amd
+            && match caps.device_id {
+                0x73a0..=0x73ff | 0x7420..=0x743f => true,
+                0x7440..=0x749f | 0x7500..=0x75ff => false,
+                _ => !caps.byte_offset_views,
+            };
+        victory_shader::emit::set_host_rdna2(rdna2);
+        victory_shader::emit::set_host_max_wave(caps.wave_max);
+    }
+    // `VICTORY_HOST_MAX_WAVE=32`: explicit override wins over probed wave max.
     if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         victory_shader::emit::set_host_max_wave(n);
     }
@@ -200,7 +215,7 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    if pipelines {
+    if pipelines && probe_host.is_none() {
         Host::new().map_err(anyhow::Error::msg)?;
     }
     let threads =

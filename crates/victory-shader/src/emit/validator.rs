@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
@@ -41,10 +42,27 @@ unsafe fn method<F: Copy>(obj: Object, slot: usize) -> F {
     unsafe { std::mem::transmute_copy(&*(*obj).add(slot)) }
 }
 
-unsafe fn release(obj: Object) {
-    if !obj.is_null() {
-        // SAFETY: slot 2 of every COM interface is Release.
-        unsafe { method::<unsafe extern "system" fn(Object) -> u32>(obj, 2)(obj) };
+/// Own the out parameter even when the callee returns a failing HRESULT.
+#[derive(Default)]
+struct ComRef(Object);
+
+impl Drop for ComRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: every non-null output owns one reference. Slot 2 is Release.
+            unsafe { method::<unsafe extern "system" fn(Object) -> u32>(self.0, 2)(self.0) };
+        }
+    }
+}
+
+struct Module(HMODULE);
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: we own the reference returned by LoadLibraryW.
+            unsafe { FreeLibrary(self.0) };
+        }
     }
 }
 
@@ -109,7 +127,9 @@ static BLOB_VTABLE: BlobVtable = BlobVtable {
 };
 
 pub struct Validator {
-    object: Object,
+    // Fields drop in declaration order: release COM object before unloading DLL.
+    object: ComRef,
+    _module: Module,
 }
 
 // SAFETY: the validator object is free-threaded (DXC's validator has no
@@ -143,21 +163,24 @@ impl Validator {
             .collect();
         // SAFETY: plain Win32 calls with a NUL-terminated name.
         unsafe {
-            let module = LoadLibraryW(name.as_ptr());
-            if module.is_null() {
+            let raw_module = LoadLibraryW(name.as_ptr());
+            if raw_module.is_null() {
                 return Err(format!("cannot load {}", String::from_utf16_lossy(&name)));
             }
-            let create = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())
+            let module = Module(raw_module);
+            let create = GetProcAddress(raw_module, c"DxcCreateInstance".as_ptr().cast())
                 .ok_or("dxil.dll lacks DxcCreateInstance")?;
             let create: CreateInstance = std::mem::transmute(create);
-            let mut object = std::ptr::null_mut();
-            let hr = create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object);
-            if hr < 0 || object.is_null() {
+            let mut object = ComRef::default();
+            let hr = create(
+                &CLSID_DXC_VALIDATOR,
+                &IID_IDXC_VALIDATOR,
+                std::ptr::from_mut(&mut object.0).cast(),
+            );
+            if hr < 0 || object.0.is_null() {
                 return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
             }
-            Ok(Validator {
-                object: object.cast(),
-            })
+            Ok(Validator { object, _module: module })
         }
     }
 
@@ -173,49 +196,43 @@ impl Validator {
         // IDxcOperationResult GetStatus (3) and GetErrorBuffer (5), and
         // IDxcBlob GetBufferPointer (3) / GetBufferSize (4).
         unsafe {
-            let mut result: Object = std::ptr::null_mut();
+            let mut result = ComRef::default();
             let validate: unsafe extern "system" fn(
                 Object,
                 *mut Blob,
                 u32,
                 *mut Object,
-            ) -> Hresult = method(self.object, 3);
-            let hr = validate(self.object, &mut blob, IN_PLACE_EDIT, &mut result);
-            if hr < 0 || result.is_null() {
+            ) -> Hresult = method(self.object.0, 3);
+            let hr = validate(self.object.0, &mut blob, IN_PLACE_EDIT, &mut result.0);
+            if hr < 0 || result.0.is_null() {
                 return Err(format!("Validate failed: {hr:#x}"));
             }
             let mut status = 0;
             let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
-                method(result, 3);
-            get_status(result, &mut status);
-            let mut text = String::new();
-            if status < 0 {
-                let mut errors: Object = std::ptr::null_mut();
-                let get_errors: unsafe extern "system" fn(Object, *mut Object) -> Hresult =
-                    method(result, 5);
-                if get_errors(result, &mut errors) >= 0 && !errors.is_null() {
-                    let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors, 3);
-                    let len: unsafe extern "system" fn(Object) -> usize = method(errors, 4);
-                    let bytes = std::slice::from_raw_parts(ptr(errors), len(errors));
-                    text = String::from_utf8_lossy(bytes)
-                        .trim_end_matches('\0')
-                        .trim()
-                        .into();
-                    release(errors);
-                }
-                if text.is_empty() {
-                    text = format!("rejected ({status:#x})");
+                method(result.0, 3);
+            let hr = get_status(result.0, &mut status);
+            if hr < 0 {
+                return Err(format!("GetStatus failed: {hr:#x}"));
+            }
+            if status >= 0 {
+                return Ok(());
+            }
+            let mut errors = ComRef::default();
+            let get_errors: unsafe extern "system" fn(Object, *mut Object) -> Hresult =
+                method(result.0, 5);
+            if get_errors(result.0, &mut errors.0) >= 0 && !errors.0.is_null() {
+                let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors.0, 3);
+                let len: unsafe extern "system" fn(Object) -> usize = method(errors.0, 4);
+                let bytes = std::slice::from_raw_parts(ptr(errors.0), len(errors.0));
+                let text: String = String::from_utf8_lossy(bytes)
+                    .trim_end_matches('\0')
+                    .trim()
+                    .into();
+                if !text.is_empty() {
+                    return Err(text);
                 }
             }
-            release(result);
-            if status < 0 { Err(text) } else { Ok(()) }
+            Err(format!("rejected ({status:#x})"))
         }
-    }
-}
-
-impl Drop for Validator {
-    fn drop(&mut self) {
-        // SAFETY: we own one reference.
-        unsafe { release(self.object) };
     }
 }

@@ -574,7 +574,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
- "smallvec",
  "tracing",
  "victory-formats",
  "victory-pipeline",

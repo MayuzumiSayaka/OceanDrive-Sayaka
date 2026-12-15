@@ -1286,7 +1286,21 @@ impl Module {
     }
 
     fn rounded_half_source(&self, v: V) -> Option<V> {
-        self.unary_arg(v, "dx.op.legacyF32ToF16", 130)
+        if let Some(x) = self.unary_arg(v, "dx.op.legacyF32ToF16", 130) {
+            return Some(x);
+        }
+        let &Op::Cast(Cast::ZExt, bits) = self.op_of(v)? else {
+            return None;
+        };
+        let &Op::Cast(Cast::Bitcast, h) = self.op_of(bits)? else {
+            return None;
+        };
+        let &Op::Cast(Cast::FpTrunc, f) = self.op_of(h)? else {
+            return None;
+        };
+        (self.types[self.type_of(h).0 as usize] == TypeDef::Half
+            && self.types[self.type_of(f).0 as usize] == TypeDef::Float)
+            .then_some(f)
     }
 
     /// The widening conversion consumes only the low half of its operand.
@@ -8031,11 +8045,10 @@ impl Module {
     /// Rewrites final lighting-atlas (`table1 + 44`) stores in the RT-Ultra
     /// ScreenSpaceOnly shadow passes (`eb9a057a81d18c42`, `e6ac855a4cddb16d`)
     /// from `(class << 6) | round(63 * sqrt(v))` to linear `round(255 * v)`,
-    /// matching GTA6's lighting readers while keeping transient Poisson input
+    /// matching the lighting readers while keeping transient Poisson input
     /// (`table1 + 40`) in native sqrt encoding.
     pub(crate) fn linearize_screenspace_shadow_atlas(&mut self) -> usize {
         let table_offset = |m: &Module, mut h: V| -> Option<u64> {
-            // annotateHandle(216, createHandleFromHeap(218, umin(extract(rawBufferLoad(139, _, add(_, k))), _), 0, 0), _)
             let V::Inst(i) = h else { return None };
             if let Op::Call(f, args) = &m.insts[i as usize].op
                 && m.funcs[*f as usize].name == "dx.op.annotateHandle"
@@ -12105,7 +12118,7 @@ mod tests {
     }
 
     #[test]
-    fn linearize_screenspace_shadow_atlas_rewrites_final_stores_only() {
+    fn linearize_screenspace_shadow_atlas_rewrites_only_final_atlas_stores() {
         let mut s = crate::emit::shader::Shader::new(false);
         let b = s.entry;
         let i32t = s.t.i32;
@@ -12199,10 +12212,8 @@ mod tests {
 
         let rewritten = s.m.linearize_screenspace_shadow_atlas();
         assert_eq!(rewritten, 1);
-        // Transient (+40) store keeps the original sqrt+class value.
         let Op::Call(_, a40) = instruction(&s.m, st40) else { panic!() };
         assert_eq!(a40[5], col_a_f);
-        // Final (+44) store uses a new linear value built from FMad(255.0, v, 0.5) with no class << 6.
         let Op::Call(_, a44) = instruction(&s.m, st44) else { panic!() };
         assert_ne!(a44[5], col_a_f);
         let Op::Cast(Cast::Bitcast, lin_sel) = *instruction(&s.m, a44[5]) else { panic!() };

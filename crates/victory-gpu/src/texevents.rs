@@ -835,6 +835,9 @@ enum Bytes {
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
     Read(Option<(ID3D12Resource, u64)>, u64),
+    /// Tiled source copied to upload memory for GPU compute detiling on the drain,
+    /// with the bytes counted against [`BOUND`].
+    GpuDetile((ID3D12Resource, u64, crate::detile_gpu::Plan), u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -899,13 +902,32 @@ fn read_late(late: &Late, by_drain: bool) {
         return;
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
-    let memory = footprints.and_then(|f| {
-        upload_then(
+    let gpu_plan = footprints.and_then(|f| {
+        if !crate::detile_gpu::available() || check_on() {
+            return None;
+        }
+        let span_start = late.shape.runs.first().map_or(0, |r| r.0);
+        let span_end = late.shape.runs.last().map_or(late.shape.size as u64, |r| r.0 + r.1);
+        let span_len = span_end.saturating_sub(span_start);
+        crate::detile_gpu::plan_parts(
+            &late.shape.layout,
+            &f.parts,
+            &f.subresources,
+            span_start,
+            span_len,
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+        )
+    });
+    let upload_bytes = gpu_plan
+        .as_ref()
+        .map_or_else(|| footprints.map_or(0, |f| f.total), |p| p.span_len);
+    let memory = footprints.and_then(|_| {
+        upload_then(
+            upload_bytes,
+            |q| by_drain || q.bytes == 0 || q.bytes + upload_bytes <= BOUND,
             |q, cut| {
                 if !by_drain {
-                    q.bytes += f.total;
+                    q.bytes += upload_bytes;
                 }
                 cut
             },
@@ -922,10 +944,33 @@ fn read_late(late: &Late, by_drain: bool) {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        if let Some(plan) = &gpu_plan {
+            for &(run_at, run_len) in &late.shape.runs {
+                let Some(rel) = run_at.checked_sub(plan.span_start) else { return false };
+                if (rel + run_len) > plan.span_len {
+                    return false;
+                }
+                // SAFETY: `at` holds `plan.span_len` bytes of mapped upload memory and `tiled` holds `late.shape.size`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        tiled.as_ptr().add(run_at as usize),
+                        at.add(rel as usize),
+                        run_len as usize,
+                    );
+                }
+            }
+            true
+        } else {
+            crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        }
     });
-    let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    let counted = if by_drain { 0 } else { upload_bytes };
+    let next_state = match (detiled, gpu_plan) {
+        (true, Some(plan)) => Bytes::GpuDetile((buffer, offset, plan), counted),
+        (true, None) => Bytes::Read(Some((buffer, offset)), counted),
+        (false, _) => Bytes::Read(None, counted),
+    };
+    if !settle(next_state) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;
@@ -1038,8 +1083,8 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
-            crate::host::name(&buffer, || "texture events' upload memory".into());
+            let crate::staging::RawArena { buffer, data } =
+                crate::staging::acquire_shared_arena(ARENA, "texture events' upload memory", |_, _| {})?;
             Made::Arena(Arena { buffer, data, used: 0 })
         }
     })
@@ -1070,7 +1115,11 @@ impl Queue {
         };
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
+        let half = ARENA / 2;
         a.used += len;
+        if at < half && a.used >= half {
+            crate::staging::prealloc_shared_arena(ARENA, "texture events' upload memory");
+        }
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
@@ -2650,7 +2699,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                 let mut state = p.late.state();
                 match std::mem::replace(&mut *state, Bytes::Dropped) {
                     Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
+                    Bytes::Read(_, bytes) | Bytes::GpuDetile(_, bytes) => freed += bytes,
                     Bytes::Waiting | Bytes::Reading => {}
                 }
                 drop(state);
@@ -3575,12 +3624,17 @@ pub(crate) fn take_objects() -> Vec<ObjectUpload> {
     with_queue(|q| std::mem::take(&mut q.objects))
 }
 
+enum UploadFrom {
+    Linear(ID3D12Resource, u64, Arc<Shape>),
+    GpuDetile(ID3D12Resource, u64, crate::detile_gpu::Plan),
+}
+
 /// An upload a drain records.
 pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
-    /// The upload memory and the offset of its bytes, with the shape that
+    /// The upload memory and the offset of its bytes, with the shape or GPU plan that
     /// lays them out; none: no copy.
-    from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    from: Option<UploadFrom>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -3589,13 +3643,17 @@ impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
     pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+        self.from.as_ref().map(|from| match from {
+            UploadFrom::Linear(buffer, _, _) | UploadFrom::GpuDetile(buffer, _, _) => buffer.clone(),
+        })
     }
 
     /// The upload buffer, and per subresource of the host texture the
-    /// footprint of its bytes in it.
+    /// footprint of its bytes in it (for CPU-detiled uploads).
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
-        let (buffer, offset, shape) = self.from.as_ref()?;
+        let UploadFrom::Linear(buffer, offset, shape) = self.from.as_ref()? else {
+            return None;
+        };
         let f = shape.footprints.get()?.as_ref()?;
         let copies = f
             .parts
@@ -3608,6 +3666,14 @@ impl Upload {
             })
             .collect();
         Some((buffer, copies))
+    }
+
+    /// The tiled upload buffer and GPU compute detile plan, if queued for GPU detiling.
+    pub(crate) fn gpu_detile(&self) -> Option<(&ID3D12Resource, u64, &crate::detile_gpu::Plan)> {
+        let UploadFrom::GpuDetile(buffer, offset, plan) = self.from.as_ref()? else {
+            return None;
+        };
+        Some((buffer, *offset, plan))
     }
 }
 
@@ -3674,13 +3740,16 @@ pub(crate) fn take() -> Option<Drained> {
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
+            Bytes::Read(Some((buffer, offset)), _) => Some(UploadFrom::Linear(buffer, offset, late.shape.clone())),
+            Bytes::GpuDetile((buffer, offset, plan), _) => Some(UploadFrom::GpuDetile(buffer, offset, plan)),
             _ => None,
         };
-        if let Some((_, _, shape)) = &from
+        if let Some(UploadFrom::Linear(_, _, shape)) = &from
             && let Some(Some(f)) = shape.footprints.get()
         {
             add(COPIES, f.parts.len() as u64);
+        } else if let Some(UploadFrom::GpuDetile(_, _, plan)) = &from {
+            add(COPIES, plan.parts.len() as u64);
         }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }

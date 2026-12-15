@@ -3,6 +3,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo:rerun-if-changed=src/pipeline/pso_seh.c");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -14,4 +15,8 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("victory_d3d12ma");
+    cc::Build::new()
+        .file("src/pipeline/pso_seh.c")
+        .warnings(false)
+        .compile("victory_pso_seh");
 }

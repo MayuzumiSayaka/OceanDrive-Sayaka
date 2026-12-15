@@ -1692,9 +1692,16 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
+        let warp = std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        let adapter_index = victory_shader::emit::host::parse_adapter_index(
+            std::env::var("VICTORY_ADAPTER_INDEX").ok().as_deref(),
+        );
+        let selected = victory_shader::emit::host::select_adapter(warp, adapter_index)
+            .map_err(|_| windows::core::Error::empty())?;
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        D3D12CreateDevice(&selected.0, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        let caps = victory_shader::emit::host::probe_device_caps(&device);
         // Before any swap chain is made.
         crate::streamline::init(&device);
         #[cfg(feature = "aftermath")]
@@ -1708,19 +1715,13 @@ fn create() -> windows::core::Result<Host> {
         // the card is slower with the shaders it then keeps is not known.
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
-        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
-            let max = std::env::var("VICTORY_HOST_MAX_WAVE")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&w| (w == 32 || w == 64) && w >= o1.WaveLaneCountMin && w <= o1.WaveLaneCountMax)
-                .unwrap_or(o1.WaveLaneCountMax);
-            tracing::info!(min = o1.WaveLaneCountMin, max, hw_max = o1.WaveLaneCountMax, "host device: wave lanes");
-            victory_shader::emit::set_host_max_wave(max);
-        }
+        let max_wave = std::env::var("VICTORY_HOST_MAX_WAVE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&w| (w == 32 || w == 64) && w >= caps.wave_min && w <= caps.wave_max)
+            .unwrap_or(caps.wave_max);
+        tracing::info!(min = caps.wave_min, max = max_wave, hw_max = caps.wave_max, "host device: wave lanes");
+        victory_shader::emit::set_host_max_wave(max_wave);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -6136,6 +6137,35 @@ impl Host {
         })
     }
 
+    /// Host Variable Rate Shading support: `(tier, image_tile_size)`.
+    pub(crate) fn vrs_support(&self) -> (u32, u32) {
+        static VRS: OnceLock<(u32, u32)> = OnceLock::new();
+        *VRS.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS6,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let (tier, tile_size, additional) = if ok {
+                (
+                    options.VariableShadingRateTier.0.max(0) as u32,
+                    options.ShadingRateImageTileSize,
+                    options.AdditionalShadingRatesSupported.as_bool(),
+                )
+            } else {
+                (0, 0, false)
+            };
+            tracing::info!(tier, tile_size, additional, "host device: variable rate shading");
+            (tier, tile_size)
+        })
+    }
+
     /// A new list, open for recording on one of this thread's allocators.
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
@@ -6637,6 +6667,26 @@ impl Host {
         }
     }
 
+    /// Waits for all queued GPU copy-queue work to complete (`VICTORY_AMD_REMAP_SYNC`).
+    pub(crate) fn wait_copies_idle(&self) {
+        let target = self.copy_sent.load(Ordering::Acquire);
+        if target == 0 {
+            return;
+        }
+        // SAFETY: `copy_fence` is live and initialized on `Host`; temporary event avoids contention.
+        unsafe {
+            if self.copy_fence.GetCompletedValue() >= target {
+                return;
+            }
+            if let Ok(event) = CreateEventW(None, false, false, None) {
+                if self.copy_fence.SetEventOnCompletion(target, event).is_ok() {
+                    WaitForSingleObject(event, u32::MAX);
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
+        }
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
     /// the copy queue's fence signalled behind what it was sent since its
@@ -6782,6 +6832,20 @@ impl Host {
                 .collect();
             let to_read: Vec<D3D12_RESOURCE_BARRIER> =
                 textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
+            let mut gpu_offsets = vec![None; drained.uploads.len()];
+            let mut gpu_jobs = Vec::new();
+            let mut gpu_total_linear = 0u64;
+            for (idx, upload) in drained.uploads.iter().enumerate() {
+                if upload.hosted.made().is_some()
+                    && let Some((src_buffer, src_offset, plan)) = upload.gpu_detile()
+                {
+                    let dst_base = gpu_total_linear.next_multiple_of(512);
+                    gpu_total_linear = dst_base + plan.linear_total;
+                    gpu_offsets[idx] = Some(dst_base);
+                    gpu_jobs.push(crate::detile_gpu::Job { src_buffer, src_offset, plan, dst_base });
+                }
+            }
+            let gpu_scratch = crate::detile_gpu::dispatch_batch(self, &list, &gpu_jobs, gpu_total_linear);
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
@@ -6790,21 +6854,40 @@ impl Host {
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
-                    for upload in &drained.uploads {
-                        let Some((buffer, copies)) = upload.copies() else { continue };
+                    for (idx, upload) in drained.uploads.iter().enumerate() {
                         let Some(texture) = upload.hosted.made() else { continue };
-                        for (subresource, footprint) in copies {
-                            let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(texture),
-                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                            };
-                            let from = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(buffer),
-                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                            };
-                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        if let Some((buffer, copies)) = upload.copies() {
+                            for (subresource, footprint) in copies {
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(buffer),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
+                        } else if let (Some(scratch), Some(dst_base), Some((_, _, plan))) =
+                            (&gpu_scratch, gpu_offsets[idx], upload.gpu_detile())
+                        {
+                            for part in &plan.parts {
+                                let mut footprint = part.footprint;
+                                footprint.Offset += dst_base;
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: part.subresource },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(scratch),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
                         }
                     }
                     if !to_read.is_empty() {
@@ -6827,6 +6910,9 @@ impl Host {
             }
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
+            if let Some(scratch) = gpu_scratch {
+                retire(scratch);
+            }
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -6892,13 +6978,27 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut gpu_offsets = vec![None; ops.len()];
+        let mut gpu_jobs = Vec::new();
+        let mut gpu_total_linear = 0u64;
+        for (idx, op) in ops.iter().enumerate() {
+            if let Op::GpuDetile { into, buffer, offset, plan } = op
+                && find(&mut seen, into).is_some()
+            {
+                let dst_base = gpu_total_linear.next_multiple_of(512);
+                gpu_total_linear = dst_base + plan.linear_total;
+                gpu_offsets[idx] = Some(dst_base);
+                gpu_jobs.push(crate::detile_gpu::Job { src_buffer: buffer, src_offset: *offset, plan, dst_base });
+            }
+        }
+        let gpu_scratch = crate::detile_gpu::dispatch_batch(self, &list, &gpu_jobs, gpu_total_linear);
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                for op in &ops {
+                for (idx, op) in ops.iter().enumerate() {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
@@ -6915,6 +7015,30 @@ impl Host {
                                 };
                                 let from = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(buffer),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
+                        }
+                        Op::GpuDetile { into, buffer, plan, .. } => {
+                            buffers.push(buffer.clone());
+                            let Some(i) = find(&mut seen, into) else { continue };
+                            let (Some(scratch), Some(dst_base)) = (&gpu_scratch, gpu_offsets[idx]) else { continue };
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            if !barriers.is_empty() {
+                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            }
+                            for part in &plan.parts {
+                                let mut footprint = part.footprint;
+                                footprint.Offset += dst_base;
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&seen[i].texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: part.subresource },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(scratch),
                                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                                 };
@@ -6987,6 +7111,9 @@ impl Host {
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
+        }
+        if let Some(scratch) = gpu_scratch {
+            retire(scratch);
         }
         drop(seen);
         drop(ops);
@@ -8398,6 +8525,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        crate::submit_ahead::flush();
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None);
     }
 
@@ -8469,6 +8597,7 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            crate::direct_gate::flush_wc();
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
@@ -8507,6 +8636,7 @@ impl Host {
         for action in actions {
             match action {
                 GroupAction::ExecuteAndSignal(a, b) => {
+                    crate::direct_gate::flush_wc();
                     crate::cardzones::sending(self, queue);
                     // SAFETY: closed lists and our queue.
                     unsafe { self.queues[queue].ExecuteCommandLists(&lists[a..b]) };
@@ -9360,6 +9490,8 @@ impl Host {
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
+        crate::heapfeed::on_submit(this_submission);
+        crate::shadow::on_direct_objects_submit(this_submission);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -10672,6 +10804,11 @@ impl HostList {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
+        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
+    }
+
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     ///
     /// Each copy is done at submission through the kernel, which reports a
@@ -11361,11 +11498,6 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
-        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -12677,9 +12809,7 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            let interval = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
-            self.intervals.push(interval);
-            crate::pipeline::make::adaptive::present(interval, crate::list::last_draws());
+            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "victory_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -13164,8 +13294,8 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let warped=crate::dlssfg::warp::present(copy,shown,format,read_now);
-            let texture=warped.as_ref().unwrap_or(texture);
+            let warped = crate::dlssfg::warp::present(copy, shown, format, read_now);
+            let texture = warped.as_ref().unwrap_or(texture);
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
@@ -13217,6 +13347,10 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            if crate::vrs::uses_sri() {
+                to(&mut state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                crate::vrs::update_from_present(self, copy, &back, width, height, format);
+            }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
@@ -13632,6 +13766,23 @@ impl Host {
         }
     }
 
+    /// Whether this adapter supports `D3D12_HEAP_TYPE_GPU_UPLOAD`.
+    pub(crate) fn supports_gpu_upload(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        })
+    }
+
     /// A buffer in the card's memory that the CPU maps (write-combined, over
     /// the bus: the CPU should write it and not read it) and shaders read,
     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
@@ -13648,20 +13799,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        });
-        if !supported {
+        if !self.supports_gpu_upload() {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
@@ -13844,6 +13982,48 @@ impl Host {
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
+    }
+
+    /// As [`Host::uav_buffer_in_heap`], backed by CPU-mapped
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM (`VICTORY_HEAP_DIRECT=1`) when supported.
+    #[track_caller]
+    pub(crate) fn gpu_upload_uav_buffer_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !self.supports_gpu_upload() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size, "host buffers: no GPU_UPLOAD heap for in-place fed buffer");
+                return None;
+            }
+        };
+        crate::hostmem::heap(pool, &heap);
+        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: persistently mapping a placed buffer over a CPU-visible GPU_UPLOAD heap.
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "host buffers: failed to map GPU_UPLOAD heap buffer");
+            return None;
+        }
+        note_buffer("unordered access, GPU_UPLOAD in-place heap", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte

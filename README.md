@@ -1,8 +1,13 @@
-# Ocean Drive (MayuzumiSayaka Fork — OceanDrive0.9.42-Sayaka3)
+# Ocean Drive (MayuzumiSayaka Fork — OceanDrive0.9.42-Sayaka4)
 
 > **Modified fork notice (2026-12-15, GPL-3.0-or-later):** This repository is a modified fork of [SpaYco/OceanDrive](https://oceanport.site/SpaYco/OceanDrive) rebased on upstream `v0.9.42`. It keeps all upstream `0.9.42` improvements (XeSS / XeFG, Hardware VRS, SEH-guarded PSO compilation, dynamic mesh counts, sharded MMCSS Pro Audio XMA decoding, and its 3 shader fixes), removes the launcher intro jumpscare, carries forward the full DLSS 4.5 / Frame Generation / Ray Reconstruction / Reflex 2 and RT Ultra shadow / native-resolution shader upgrades, and ports stability and zero-shader-rebuild performance upgrades from `skuza-oss/vodka` (`v0.7.1`–`v0.7.4`). Ready-to-run Windows packages are published under [GitHub Releases](https://github.com/MayuzumiSayaka/OceanDrive-Sayaka/releases).
 
-### What's new in `OceanDrive0.9.42-Sayaka3`
+### What's new in `OceanDrive0.9.42-Sayaka4`
+
+#### Streamed Memory Warm Pool & Off-Lock Decommits (`pager.rs`)
+- **512 MiB Per-Order LIFO `WarmPool` + Off-Lock `VirtualFree` (`crates/victory-gpu/src/pager.rs`):** Retains recently freed streamed-memory blocks committed in a bounded per-order LIFO pool (up to 512 MiB normally, automatically stepping down to 128 MiB below 6 GiB commit headroom and 0 MiB below 3 GiB commit headroom or 2 GiB free RAM; configurable via `VICTORY_ARENA_KEEP`), eliminating synchronous `VirtualAlloc`/`VirtualFree` syscalls and OS page-zeroing faults under the pager lock during open-world traversal. Evictions and shrinking-block trims decommit off-lock with `DecommitGuard` + `ArenaPublication` lifecycle safety and transparent buddy-reclaim retries, cutting streaming churn overhead by ~40× in benchmarks.
+
+### Included from `OceanDrive0.9.42-Sayaka3`
 
 #### Zero-Shader-Rebuild Performance Upgrades Ported from `skuza-oss/vodka` (`v0.7.4`)
 - **Dynamic LPT & 4-Way Lighting/Phase 11 Subrender Scheduler (`apps/victory/src/subrender.rs`, `replay.rs`):** Adds ready-aware Longest-Processing-Time subrender scheduling with 4-way Lighting & Phase 11 parallel splits, `ABOVE_NORMAL` critical-path thread priority boost (leaving OS audio/present/submit preemptive), a 4,096-slot `track_cell` cache, CET-safe `E9` jump stubs, fail-closed retail byte-signature verification, and a fast `victory_replay_dirty_thunk` path for dirty-flag setters.

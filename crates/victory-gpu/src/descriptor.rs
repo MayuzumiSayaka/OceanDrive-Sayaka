@@ -1163,19 +1163,35 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Spin iterations before yielding under burst descriptor write contention:
+/// keeps fast cache-miss retries without burning SMT sibling cores on <=16T
+/// CPUs when a writer is preempted.
+const READ_RECORD_YIELD: u32 = 64;
+const READ_RECORD_SPINS: u32 = 128;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
+#[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    read_striped(handle, || read_words::<N>(handle))
+}
+
+/// Keep the guest's aligned load width separate from the retry protocol.
+/// Tests can exercise the same protocol with concurrently updated Rust atomics.
+#[inline]
+fn read_striped<const N: usize>(handle: u64, mut read: impl FnMut() -> [u32; N]) -> [u32; N] {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
+    let mut spins: u32 = 0;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before.is_multiple_of(STRIPE_DONE) {
-            let words = read_words::<N>(handle);
-            // The words are read before the stripe is read again.
+            let words = read();
+            // Pair with writing's release fence before checking the stripe.
+            // On x86-64 this acquire fence compiles to a compiler barrier.
             fence(Ordering::Acquire);
             if stripe.load(Ordering::Relaxed) == before {
                 #[cfg(feature = "diagnostics")]
@@ -1189,7 +1205,15 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        spins = spins.saturating_add(1);
+        if spins >= READ_RECORD_SPINS {
+            std::thread::yield_now();
+            spins = 0;
+        } else if spins == READ_RECORD_YIELD {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -1821,5 +1845,56 @@ mod placed_view_tests {
         let uav = normalize_placed_desc(true, &desc);
         assert_eq!(uav[3], u32::MAX); // Part of FirstElement in a UAV.
         assert_eq!(uav[9..], [0, u32::MAX, u32::MAX, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn read_record_spin_budget_yields_and_concurrent_reads_never_tear() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        assert_eq!(READ_RECORD_SPINS, 128);
+        assert_eq!(READ_RECORD_YIELD, 64);
+        let slot = [VIEW_TAG, 1, 1, 1, 1, 1, 1, 1].map(AtomicU32::new);
+        let handle = slot.as_ptr() as u64;
+        let overlap = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                overlap.wait();
+                for v in 2..=2000 {
+                    {
+                        let _guard = writing(handle);
+                        for word in &slot[1..] {
+                            word.store(v, Relaxed);
+                        }
+                    }
+                    if v == 2 {
+                        overlap.wait();
+                    }
+                }
+            });
+            let mut attempts = 0;
+            loop {
+                let words = read_striped::<8>(handle, || {
+                    attempts += 1;
+                    std::array::from_fn(|i| {
+                        if attempts == 1 && i == 2 {
+                            // Force the very first snapshot to straddle a write.
+                            overlap.wait();
+                            overlap.wait();
+                        }
+                        slot[i].load(Relaxed)
+                    })
+                });
+                assert!(attempts >= 2);
+                assert_eq!(words[0], VIEW_TAG);
+                let v = words[1];
+                assert!((2..=2000).contains(&v));
+                assert_eq!(&words[1..], &[v; 7]);
+                if writer.is_finished() {
+                    break;
+                }
+            }
+            writer.join().unwrap();
+        });
     }
 }
